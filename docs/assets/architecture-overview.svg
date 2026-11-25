@@ -1,0 +1,204 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="632" viewBox="0 0 1280 632" role="img" aria-labelledby="title desc">
+  <title id="title">Wolong Control Plane Architecture</title>
+  <desc id="desc">Headless multi-harness autopilot control plane with decoupled connector worker, external portal via ViewDoc v1, break-glass CLI, and asymmetric multi-host execution.</desc>
+  <defs>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1.1" fill="#e6e7ee"/>
+    </pattern>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <filter id="shadow-strong" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#b45309" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#0284c7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#d97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#e11d48" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <clipPath id="frame">
+      <rect width="1280" height="632" rx="20"/>
+    </clipPath>
+  </defs>
+
+  <!-- Canvas -->
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="632" fill="#fafafb"/>
+    <rect width="1280" height="632" fill="url(#dots)"/>
+  </g>
+  <rect x="0.5" y="0.5" width="1279" height="631" rx="19.5" fill="none" stroke="#e5e7eb"/>
+
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+    <!-- Header -->
+    <text x="40" y="42" fill="#0f172a" font-size="18" font-weight="700">Wolong — Control Plane Architecture</text>
+    <rect x="928" y="22" width="312" height="28" rx="14" fill="#fef3c7" stroke="#f59e0b" stroke-opacity="0.45"/>
+    <circle cx="944" cy="36" r="4" fill="#d97706"/>
+    <text x="956" y="40.5" fill="#92400e" font-size="12" font-weight="600">100% Headless Core · Zero Vendor Branching</text>
+
+    <!-- LAYER 1: External Platforms -->
+    <g filter="url(#shadow)">
+      <rect x="220" y="68" width="252" height="54" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="234" y="81" width="28" height="28" rx="8" fill="#0284c7" fill-opacity="0.10"/>
+      <rect x="242" y="88" width="12" height="14" rx="2" fill="none" stroke="#0284c7" stroke-width="1.6"/>
+      <path d="M245 92h6M245 96h6" stroke="#0284c7" stroke-width="1.4" stroke-linecap="round"/>
+      <text x="272" y="92" fill="#0f172a" font-size="14" font-weight="600">Issue Trackers</text>
+      <text x="272" y="109" fill="#64748b" font-size="11.5">Jira · Linear · GitHub Issues</text>
+    </g>
+
+    <g filter="url(#shadow)">
+      <rect x="514" y="68" width="252" height="54" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="528" y="81" width="28" height="28" rx="8" fill="#0284c7" fill-opacity="0.10"/>
+      <circle cx="542" cy="95" r="6.5" fill="none" stroke="#0284c7" stroke-width="1.6"/>
+      <path d="M539.5 95l1.8 1.8 3.5-3.8" fill="none" stroke="#0284c7" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="566" y="92" fill="#0f172a" font-size="14" font-weight="600">CI / VCS</text>
+      <text x="566" y="109" fill="#64748b" font-size="11.5">GitHub Actions · PRs · Checks</text>
+    </g>
+
+    <g filter="url(#shadow)">
+      <rect x="808" y="68" width="252" height="54" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="822" y="81" width="28" height="28" rx="8" fill="#0284c7" fill-opacity="0.10"/>
+      <path d="M829 90h14a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-7l-4 3v-3h-3a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2z" fill="none" stroke="#0284c7" stroke-width="1.5" stroke-linejoin="round"/>
+      <text x="860" y="92" fill="#0f172a" font-size="14" font-weight="600">Chat Channels</text>
+      <text x="860" y="109" fill="#64748b" font-size="11.5">Slack · Telegram</text>
+    </g>
+
+    <!-- Arrows Layer 1 -> Layer 2 -->
+    <path d="M346 122V138q0 6 6 6H640V154" fill="none" stroke="#94a3b8" stroke-width="1.6"/>
+    <path d="M640 122V154" fill="none" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arrow-slate)"/>
+    <path d="M934 122V138q0 6-6 6H640" fill="none" stroke="#94a3b8" stroke-width="1.6"/>
+
+    <!-- LAYER 2: Shared Connector Worker -->
+    <g filter="url(#shadow)">
+      <rect x="270" y="158" width="740" height="66" rx="14" fill="#ffffff" stroke="#0284c7" stroke-opacity="0.5" stroke-width="1.4"/>
+      <rect x="288" y="175" width="32" height="32" rx="9" fill="#0284c7" fill-opacity="0.10"/>
+      <path d="M297 191h14M304 184l7 7-7 7" fill="none" stroke="#0284c7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="332" y="187" fill="#0f172a" font-size="15" font-weight="700">Shared Connector Worker (v1)</text>
+      <text x="332" y="209" fill="#475569" font-size="11.8">Per-connection durable queues · Webhook verification &amp; credentials · Isolated 429 &amp; circuit breakers</text>
+      <rect x="860" y="168" width="134" height="22" rx="11" fill="#e0f2fe"/>
+      <text x="927" y="183" text-anchor="middle" fill="#0369a1" font-size="11" font-weight="600">Type × Binding</text>
+    </g>
+
+    <!-- Connector <-> Core bidirectional link -->
+    <path d="M640 227V272" fill="none" stroke="#0284c7" stroke-width="1.8" marker-start="url(#arrow-cyan)" marker-end="url(#arrow-cyan)"/>
+    <rect x="396" y="238" width="488" height="24" rx="12" fill="#ffffff" stroke="#0284c7" stroke-opacity="0.35"/>
+    <text x="640" y="254" text-anchor="middle" fill="#0369a1" font-size="11.5" font-weight="600">Canonical Connector Contract (v1) · Inbound Envelopes ↔ Outbound Intents</text>
+
+    <!-- LAYER 3 LEFT: External Portal -->
+    <g filter="url(#shadow)">
+      <rect x="40" y="286" width="268" height="124" rx="14" fill="#ffffff" stroke="#0284c7" stroke-opacity="0.45" stroke-width="1.3"/>
+      <rect x="56" y="302" width="30" height="30" rx="8" fill="#0284c7" fill-opacity="0.10"/>
+      <rect x="63" y="309" width="16" height="16" rx="3" fill="none" stroke="#0284c7" stroke-width="1.6"/>
+      <path d="M63 314h16M69 314v11" stroke="#0284c7" stroke-width="1.4"/>
+      <text x="96" y="317" fill="#0f172a" font-size="15" font-weight="700">External Portal</text>
+      <text x="96" y="332" fill="#0284c7" font-size="11.5" font-weight="600">Team Web UI · IdP AuthN</text>
+      <text x="56" y="358" fill="#475569" font-size="12">• Renders server-computed ViewDoc v1</text>
+      <text x="56" y="376" fill="#475569" font-size="12">• Write-Through Config &amp; Decision API</text>
+      <text x="56" y="394" fill="#475569" font-size="12">• Forwards end-user human credentials</text>
+    </g>
+
+    <!-- LAYER 3 CENTER: Wolong Control Plane -->
+    <g filter="url(#shadow-strong)">
+      <rect x="394" y="276" width="492" height="146" rx="16" fill="#ffffff" stroke="#d97706" stroke-width="2"/>
+      <rect x="394" y="276" width="492" height="40" rx="16" fill="#fffbeb"/>
+      <rect x="394" y="302" width="492" height="14" fill="#fffbeb"/>
+      <line x1="394" y1="316" x2="886" y2="316" stroke="#fde68a" stroke-width="1"/>
+      <text x="414" y="301" fill="#78350f" font-size="15.5" font-weight="700">Wolong Control Plane</text>
+      <rect x="708" y="284" width="162" height="24" rx="12" fill="#fef3c7" stroke="#f59e0b" stroke-opacity="0.5"/>
+      <text x="789" y="300" text-anchor="middle" fill="#92400e" font-size="11" font-weight="600">Single Brain · AuthZ</text>
+
+      <!-- 2x2 internal chips -->
+      <rect x="412" y="328" width="222" height="38" rx="9" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="424" y="345" fill="#0f172a" font-size="12.5" font-weight="600">Single Ledger of Truth</text>
+      <text x="424" y="360" fill="#64748b" font-size="10.5">Tasks · Facts · Outbound Receipts</text>
+
+      <rect x="646" y="328" width="222" height="38" rx="9" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="658" y="345" fill="#0f172a" font-size="12.5" font-weight="600">Decision Inbox</text>
+      <text x="658" y="360" fill="#64748b" font-size="10.5">needs_decision · blocked · Single Close</text>
+
+      <rect x="412" y="374" width="222" height="38" rx="9" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="424" y="391" fill="#0f172a" font-size="12.5" font-weight="600">Quotas, Floor &amp; Leases</text>
+      <text x="424" y="406" fill="#64748b" font-size="10.5">Blast Radius · Epochs · Fail-Closed</text>
+
+      <rect x="646" y="374" width="222" height="38" rx="9" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="658" y="391" fill="#0f172a" font-size="12.5" font-weight="600">Main Bot (Pull-Based)</text>
+      <text x="658" y="406" fill="#64748b" font-size="10.5">Replaceable · In-Envelope Routing</text>
+    </g>
+
+    <!-- LAYER 3 RIGHT: Break-Glass CLI / TUI -->
+    <g filter="url(#shadow)">
+      <rect x="972" y="286" width="268" height="124" rx="14" fill="#ffffff" stroke="#e11d48" stroke-opacity="0.45" stroke-width="1.3"/>
+      <rect x="988" y="302" width="30" height="30" rx="8" fill="#e11d48" fill-opacity="0.10"/>
+      <path d="M997 313l4 4-4 4M1003 321h6" fill="none" stroke="#e11d48" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="1028" y="317" fill="#0f172a" font-size="15" font-weight="700">wolong CLI / TUI</text>
+      <text x="1028" y="332" fill="#e11d48" font-size="11.5" font-weight="600">Break-Glass Operator Surface</text>
+      <text x="988" y="358" fill="#475569" font-size="12">• Independent human credentials</text>
+      <text x="988" y="376" fill="#475569" font-size="12">• top · ps · tail · why · doctor</text>
+      <text x="988" y="394" fill="#475569" font-size="12">• decide · stop · drain · declare-dead</text>
+    </g>
+
+    <!-- Portal <-> Core & Core <-> CLI arrows -->
+    <path d="M312 348H390" fill="none" stroke="#0284c7" stroke-width="1.7" marker-start="url(#arrow-cyan)" marker-end="url(#arrow-cyan)"/>
+    <text x="351" y="338" text-anchor="middle" fill="#0369a1" font-size="11" font-weight="600">ViewDoc v1</text>
+    <text x="351" y="365" text-anchor="middle" fill="#64748b" font-size="10.5">HTTP API</text>
+
+    <path d="M890 348H968" fill="none" stroke="#e11d48" stroke-width="1.7" marker-start="url(#arrow-rose)" marker-end="url(#arrow-rose)"/>
+    <text x="929" y="338" text-anchor="middle" fill="#be123c" font-size="11" font-weight="600">Operator API</text>
+    <text x="929" y="365" text-anchor="middle" fill="#64748b" font-size="10.5">Break-Glass</text>
+
+    <!-- Branching arrows Core -> Execution Fleet -->
+    <path d="M540 422V446q0 8-8 8H378q-8 0-8 8V472" fill="none" stroke="#d97706" stroke-width="1.8" marker-end="url(#arrow-amber)"/>
+    <path d="M740 422V446q0 8 8 8H902q8 0 8 8V472" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-emerald)"/>
+    <rect x="404" y="438" width="116" height="22" rx="11" fill="#fffbeb" stroke="#f59e0b" stroke-opacity="0.45"/>
+    <text x="462" y="453" text-anchor="middle" fill="#92400e" font-size="11" font-weight="600">Fenced Lease</text>
+    <rect x="752" y="438" width="134" height="22" rx="11" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.45"/>
+    <text x="819" y="453" text-anchor="middle" fill="#047857" font-size="11" font-weight="600">Fixed Snapshot</text>
+
+    <!-- LAYER 4 LEFT: Home Host (Write) -->
+    <g filter="url(#shadow)">
+      <rect x="130" y="476" width="480" height="104" rx="14" fill="#ffffff" stroke="#d97706" stroke-opacity="0.5" stroke-width="1.4"/>
+      <text x="150" y="502" fill="#0f172a" font-size="15" font-weight="700">Home Host (Write Authority)</text>
+      <rect x="466" y="486" width="128" height="22" rx="11" fill="#fef3c7"/>
+      <text x="530" y="501" text-anchor="middle" fill="#92400e" font-size="11" font-weight="600">1 Host per Task</text>
+      <text x="150" y="522" fill="#64748b" font-size="12">Exclusive write &amp; acceptance anchor · Local quota &amp; WIP branch</text>
+      <rect x="150" y="536" width="106" height="28" rx="8" fill="#fffbeb" stroke="#fcd34d"/>
+      <text x="203" y="554" text-anchor="middle" fill="#92400e" font-size="12" font-weight="600">Task Lead</text>
+      <rect x="268" y="536" width="122" height="28" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+      <text x="329" y="554" text-anchor="middle" fill="#334155" font-size="12" font-weight="600">Builder Seat</text>
+      <rect x="402" y="536" width="192" height="28" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+      <text x="498" y="554" text-anchor="middle" fill="#334155" font-size="11.5" font-weight="500">Claude · Codex · DSH</text>
+    </g>
+
+    <!-- LAYER 4 RIGHT: Peer Hosts (Read-Only) -->
+    <g filter="url(#shadow)">
+      <rect x="670" y="476" width="480" height="104" rx="14" fill="#ffffff" stroke="#059669" stroke-opacity="0.5" stroke-width="1.4"/>
+      <text x="690" y="502" fill="#0f172a" font-size="15" font-weight="700">Peer Host(s) (Read-Only Offload)</text>
+      <rect x="1000" y="486" width="134" height="22" rx="11" fill="#d1fae5"/>
+      <text x="1067" y="501" text-anchor="middle" fill="#065f46" font-size="11" font-weight="600">Quota-Scheduled</text>
+      <text x="690" y="522" fill="#64748b" font-size="12">Ephemeral seats dispatched freely to idle hosts · Archived on handback</text>
+      <rect x="690" y="536" width="96" height="28" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+      <text x="738" y="554" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">Scout</text>
+      <rect x="798" y="536" width="106" height="28" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+      <text x="851" y="554" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">Verifier</text>
+      <rect x="916" y="536" width="218" height="28" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+      <text x="1025" y="554" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">Team of Reviewers (Cross-Harness)</text>
+    </g>
+
+    <!-- Legend -->
+    <text x="40" y="610" fill="#64748b" font-size="12">
+      <tspan fill="#d97706">●</tspan><tspan dx="6">Control Plane &amp; Write Authority</tspan>
+      <tspan dx="24" fill="#0284c7">●</tspan><tspan dx="6">Connectors &amp; External Portal</tspan>
+      <tspan dx="24" fill="#059669">●</tspan><tspan dx="6">Read-Only Verification</tspan>
+      <tspan dx="24" fill="#e11d48">●</tspan><tspan dx="6">Break-Glass Ops</tspan>
+    </text>
+  </g>
+</svg>

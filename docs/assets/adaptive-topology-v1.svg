@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="444" viewBox="0 0 1280 444" role="img" aria-labelledby="title desc">
+  <title id="title">Wolong Adaptive Topology v1</title>
+  <desc id="desc">Minimal-first reactive topology in v1 bounded above by Host Quota ceiling and below by measurable Blast Radius evidence floor, with a 2-cycle stuck-loop circuit breaker.</desc>
+  <defs>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1.1" fill="#e6e7ee"/>
+    </pattern>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#e11d48" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <clipPath id="frame">
+      <rect width="1280" height="444" rx="20"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="444" fill="#fafafb"/>
+    <rect width="1280" height="444" fill="url(#dots)"/>
+  </g>
+  <rect x="0.5" y="0.5" width="1279" height="443" rx="19.5" fill="none" stroke="#e5e7eb"/>
+
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+    <!-- UPPER BOUND: Host Quota Ceiling -->
+    <rect x="36" y="24" width="1208" height="48" rx="12" fill="#f0f9ff" stroke="#0284c7" stroke-opacity="0.45" stroke-dasharray="6 4" stroke-width="1.3"/>
+    <rect x="52" y="36" width="118" height="24" rx="12" fill="#0284c7"/>
+    <text x="111" y="52" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="700">UPPER BOUND</text>
+    <text x="184" y="53" fill="#0c4a6e" font-size="13.5" font-weight="700">Host Quota Ceiling</text>
+    <text x="330" y="53" fill="#0369a1" font-size="12.5">Caps concurrency &amp; review breadth · Insufficient quota waits visibly — never thins the evidence floor</text>
+
+    <!-- MAIN FLOW -->
+    <!-- Incoming Signal -->
+    <g filter="url(#shadow)">
+      <rect x="36" y="146" width="136" height="64" rx="32" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
+      <text x="104" y="174" text-anchor="middle" fill="#0f172a" font-size="14" font-weight="700">Signal</text>
+      <text x="104" y="193" text-anchor="middle" fill="#64748b" font-size="11.5">Read-only start</text>
+    </g>
+
+    <!-- Read-Only Scout -->
+    <g filter="url(#shadow)">
+      <rect x="202" y="122" width="166" height="112" rx="14" fill="#ffffff" stroke="#059669" stroke-opacity="0.55" stroke-dasharray="5 4" stroke-width="1.4"/>
+      <rect x="216" y="135" width="78" height="20" rx="10" fill="#d1fae5"/>
+      <text x="255" y="149" text-anchor="middle" fill="#065f46" font-size="10.5" font-weight="600">If ambiguous</text>
+      <text x="216" y="176" fill="#0f172a" font-size="14.5" font-weight="700">Read-Only Scout</text>
+      <text x="216" y="196" fill="#475569" font-size="11.5">Resolve repo facts</text>
+      <text x="216" y="213" fill="#475569" font-size="11.5">Flag value gaps → ask</text>
+    </g>
+
+    <!-- [1] Single -->
+    <g filter="url(#shadow)">
+      <rect x="400" y="122" width="184" height="112" rx="14" fill="#ffffff" stroke="#6366f1" stroke-opacity="0.45" stroke-width="1.4"/>
+      <rect x="414" y="135" width="66" height="20" rx="10" fill="#e0e7ff"/>
+      <text x="447" y="149" text-anchor="middle" fill="#3730a3" font-size="10.5" font-weight="700">STAGE 1</text>
+      <text x="414" y="176" fill="#0f172a" font-size="15" font-weight="700">Single</text>
+      <text x="414" y="196" fill="#475569" font-size="11.5">1 Builder under Lead</text>
+      <text x="414" y="213" fill="#475569" font-size="11.5">Lead reviews handback</text>
+    </g>
+
+    <!-- [2] Builder + Verifier -->
+    <g filter="url(#shadow)">
+      <rect x="616" y="122" width="194" height="112" rx="14" fill="#ffffff" stroke="#6366f1" stroke-opacity="0.65" stroke-width="1.5"/>
+      <rect x="630" y="135" width="66" height="20" rx="10" fill="#e0e7ff"/>
+      <text x="663" y="149" text-anchor="middle" fill="#3730a3" font-size="10.5" font-weight="700">STAGE 2</text>
+      <text x="630" y="176" fill="#0f172a" font-size="15" font-weight="700">Builder + Verifier</text>
+      <text x="630" y="196" fill="#475569" font-size="11.5">Fresh read-only verifier</text>
+      <text x="630" y="213" fill="#475569" font-size="11.5">Independent check context</text>
+    </g>
+
+    <!-- [3] Team of Reviewers -->
+    <g filter="url(#shadow)">
+      <rect x="842" y="122" width="224" height="112" rx="14" fill="#fffbeb" stroke="#d97706" stroke-width="1.8"/>
+      <rect x="856" y="135" width="124" height="20" rx="10" fill="#fef3c7" stroke="#f59e0b" stroke-opacity="0.45"/>
+      <text x="918" y="149" text-anchor="middle" fill="#92400e" font-size="10.5" font-weight="700">STAGE 3 · FLOOR</text>
+      <text x="856" y="176" fill="#78350f" font-size="15" font-weight="700">Team of Reviewers</text>
+      <text x="856" y="196" fill="#92400e" font-size="11.5">Parallel read-only fault axes</text>
+      <text x="856" y="213" fill="#92400e" font-size="11.5">Cross-harness preferred</text>
+    </g>
+
+    <!-- Accepted -->
+    <g filter="url(#shadow)">
+      <rect x="1098" y="146" width="146" height="64" rx="32" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+      <text x="1171" y="174" text-anchor="middle" fill="#065f46" font-size="14.5" font-weight="700">Accepted</text>
+      <text x="1171" y="193" text-anchor="middle" fill="#047857" font-size="11.5">External facts</text>
+    </g>
+
+    <!-- Forward Arrows -->
+    <path d="M174 178H198" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+    <path d="M370 178H396" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+    <path d="M586 178H612" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+    <path d="M812 178H838" fill="none" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+    <path d="M1068 178H1094" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-emerald)"/>
+
+    <!-- Escalation transition labels above arrows -->
+    <text x="383" y="106" text-anchor="middle" fill="#64748b" font-size="10.5" font-weight="600">Start gate</text>
+    <text x="600" y="106" text-anchor="middle" fill="#64748b" font-size="10.5" font-weight="600">Non-trivial</text>
+    <text x="825" y="106" text-anchor="middle" fill="#b45309" font-size="10.5" font-weight="700">Blast radius</text>
+
+    <!-- 2-Cycle Stuck-Loop Circuit Breaker -->
+    <path d="M713 236V278q0 10-10 10H502q-10 0-10-10V239" fill="none" stroke="#e11d48" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrow-rose)"/>
+    <rect x="394" y="274" width="516" height="28" rx="14" fill="#fff1f2" stroke="#e11d48" stroke-opacity="0.45"/>
+    <circle cx="414" cy="288" r="4" fill="#e11d48"/>
+    <text x="426" y="292.5" fill="#9f1239" font-size="12" font-weight="600">2-Cycle Stuck-Loop Breaker → Mandatory Lead Ruling or needs_decision</text>
+
+    <!-- Floor enforcement arrow up to Team of Reviewers -->
+    <path d="M954 334V238" fill="none" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 3"/>
+
+    <!-- LOWER BOUND: Evidence Floor (Blast Radius) -->
+    <rect x="36" y="334" width="1208" height="54" rx="12" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+    <rect x="52" y="349" width="118" height="24" rx="12" fill="#d97706"/>
+    <text x="111" y="365" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="700">LOWER BOUND</text>
+    <text x="184" y="358" fill="#78350f" font-size="13.5" font-weight="700">Evidence Floor (Measurable Blast Radius)</text>
+    <text x="184" y="376" fill="#92400e" font-size="12">Auth · Billing · Schema/Data · Public API/UI · CI/Secrets — Lead may raise above floor, never lower; must be satisfied before acceptance</text>
+
+    <!-- Legend -->
+    <text x="36" y="418" fill="#64748b" font-size="12">
+      <tspan fill="#059669">●</tspan><tspan dx="6">Read-only / Verified</tspan>
+      <tspan dx="24" fill="#6366f1">●</tspan><tspan dx="6">Execution stage</tspan>
+      <tspan dx="24" fill="#d97706">●</tspan><tspan dx="6">Mandatory floor gate</tspan>
+      <tspan dx="24" fill="#e11d48">●</tspan><tspan dx="6">Circuit breaker</tspan>
+      <tspan dx="28" fill="#94a3b8">Deferred post-v1: Write Lanes · Best of N · Council of Models</tspan>
+    </text>
+  </g>
+</svg>
