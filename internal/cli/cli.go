@@ -1,0 +1,168 @@
+// Package cli implements the single-binary wolong operator CLI.
+package cli
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+const defaultAPIURL = "http://127.0.0.1:7420"
+
+// Main is the cmd/wolong entry point.
+func Main() { os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+type globalOptions struct {
+	api   string
+	token string
+}
+
+// Run executes one CLI invocation and returns its process exit code.
+func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		usage(stdout)
+		return 0
+	}
+	rest, globals, err := splitGlobalFlags(args)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		usage(stderr)
+		return 2
+	}
+	if len(rest) == 0 {
+		usage(stderr)
+		return 2
+	}
+	cmd, args := rest[0], rest[1:]
+	switch cmd {
+	case "serve":
+		return runServe(args, stdout, stderr)
+	case "ps":
+		return runPS(args, globals, stdout, stderr)
+	case "why":
+		return runWhy(args, globals, stdout, stderr)
+	case "decide":
+		return runDecide(args, globals, stdout, stderr)
+	case "doctor":
+		return runDoctor(args, globals, stdout, stderr)
+	case "ingest-signal":
+		return runIngestSignal(args, globals, stdout, stderr)
+	case "help":
+		usage(stdout)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "error: unknown command %q\n", cmd)
+		usage(stderr)
+		return 2
+	}
+}
+
+func usage(w io.Writer) {
+	fmt.Fprint(w, `wolong - local isolated Wolong operator CLI
+
+Usage:
+  wolong [--api URL] [--token TOKEN] <command> [arguments]
+
+Commands:
+  serve --db PATH [--listen ADDR] [--bootstrap-local]
+  ps [--json|--view]
+  why <taskId|decisionId>
+  decide <decisionId> --choice <choiceId> [--rev N]
+  doctor
+  ingest-signal [--sample | --file PATH]
+
+Connection flags may also follow the command. Defaults come from WOLONG_API
+(default http://127.0.0.1:7420) and WOLONG_TOKEN.
+`)
+}
+
+func splitGlobalFlags(args []string) ([]string, globalOptions, error) {
+	var g globalOptions
+	for len(args) > 0 {
+		a := args[0]
+		if a == "--" {
+			return args[1:], g, nil
+		}
+		if len(a) < 2 || a[0] != '-' {
+			return args, g, nil
+		}
+		nameval := strings.TrimLeft(a, "-")
+		name, value, hasValue := strings.Cut(nameval, "=")
+		if name != "api" && name != "token" {
+			return nil, g, fmt.Errorf("unknown global flag --%s", name)
+		}
+		args = args[1:]
+		if !hasValue {
+			if len(args) == 0 {
+				return nil, g, fmt.Errorf("global flag --%s requires a value", name)
+			}
+			value, args = args[0], args[1:]
+		}
+		if name == "api" {
+			g.api = value
+		} else {
+			g.token = value
+		}
+	}
+	return args, g, nil
+}
+
+func connectionDefaults(g globalOptions) (api, token string) {
+	api = firstNonEmpty(g.api, os.Getenv("WOLONG_API"), defaultAPIURL)
+	token = firstNonEmpty(g.token, os.Getenv("WOLONG_TOKEN"))
+	return api, token
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+// parseInterspersed lets commands use the documented form
+// `wolong decide <id> --choice <choice>` even though flag.Parse normally
+// stops at the first positional argument.
+func parseInterspersed(fs *flag.FlagSet, args []string, boolFlags ...string) ([]string, error) {
+	bools := map[string]bool{"h": true, "help": true}
+	for _, name := range boolFlags {
+		bools[name] = true
+	}
+	flagArgs := make([]string, 0, len(args))
+	positional := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(a) < 2 || a[0] != '-' {
+			positional = append(positional, a)
+			continue
+		}
+		nameval := strings.TrimLeft(a, "-")
+		name, _, hasValue := strings.Cut(nameval, "=")
+		flagArgs = append(flagArgs, a)
+		if !hasValue && !bools[name] {
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("flag --%s requires a value", name)
+			}
+			i++
+			flagArgs = append(flagArgs, args[i])
+		}
+	}
+	if err := fs.Parse(append(flagArgs, positional...)); err != nil {
+		return nil, err
+	}
+	return positional, nil
+}
