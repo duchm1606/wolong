@@ -66,7 +66,14 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		cfg.ClaimTTL = DefaultClaimTTL
 	}
 	if cfg.AttemptTimeout <= 0 {
-		cfg.AttemptTimeout = DefaultAttemptTimeout
+		// Unset: the default, kept safely inside a short lease so the attempt
+		// always times out (and reports) before Core's lease expiry would.
+		cfg.AttemptTimeout = min(DefaultAttemptTimeout, cfg.ClaimTTL/10*9)
+	}
+	if cfg.AttemptTimeout <= 0 || cfg.ClaimTTL <= cfg.AttemptTimeout {
+		// A claim that outlives its attempt is the invariant that lets a live
+		// worker's own timeout, not Core's lease expiry, end a stuck attempt.
+		return nil, fmt.Errorf("connector: ClaimTTL (%s) must exceed AttemptTimeout (%s)", cfg.ClaimTTL, cfg.AttemptTimeout)
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = DefaultPollInterval
@@ -131,8 +138,12 @@ func (w *Worker) applyConfig(cfg ConnectionConfig) {
 	w.conn = cfg
 	now := w.cfg.Now()
 	if !w.configuredYet {
+		// Resume the breaker Core last heard of: a restarted worker must honor an
+		// open circuit's cooldown rather than reset to closed and hammer the
+		// platform (and report a closed state it has not earned).
 		w.bucket, w.breaker = newBucket(cfg.RateLimit, now), newBreaker(cfg.CircuitBreaker)
-		w.reported, w.haveReported, w.configuredYet = cfg.Health, true, true
+		w.breaker.restore(cfg.Health, cfg.CircuitChangedAt)
+		w.reported, w.haveReported, w.configuredYet = w.breaker.health(), true, true
 		return
 	}
 	w.bucket.configure(cfg.RateLimit)
@@ -190,6 +201,9 @@ type attemptResult struct {
 	DeliveryOutcome
 	// touched is false when no call reached the platform, so the breaker learns nothing.
 	touched bool
+	// retriesStopped marks a delivery_uncertain the worker will not retry blindly
+	// (CONNECTOR-CONTRACT.md section 5.2.2); it is reported so Core parks the intent.
+	retriesStopped bool
 }
 
 func (w *Worker) handle(ctx context.Context, intent contract.OutboundIntent) {
@@ -220,7 +234,7 @@ func (w *Worker) handle(ctx context.Context, intent contract.OutboundIntent) {
 	if res.RetryAfter > 0 {
 		w.pausedUntil = w.cfg.Now().Add(res.RetryAfter)
 	}
-	w.postReceipt(ctx, key, started, res.DeliveryOutcome)
+	w.postReceipt(ctx, key, started, res)
 }
 
 func (w *Worker) deliverDecision(ctx context.Context, d contract.DecisionDelivery) attemptResult {
@@ -245,7 +259,7 @@ func (w *Worker) deliverWriteback(ctx context.Context, wb contract.ExternalWrite
 	}
 	if wb.IsRetry && !m.Idempotent(wb.Action) {
 		if !m.Reconcilable(wb.Action) {
-			return attemptResult{DeliveryOutcome: DeliveryOutcome{Status: contract.DeliveryUncertain,
+			return attemptResult{retriesStopped: true, DeliveryOutcome: DeliveryOutcome{Status: contract.DeliveryUncertain,
 				Error: fmt.Sprintf("retry of %s refused: the action is neither idempotent nor reconcilable, so the earlier attempt may have landed; inspect and reconcile upstream", wb.Action)}}
 		}
 		var rr ReconcileResult
@@ -311,11 +325,12 @@ func (w *Worker) call(ctx context.Context, fn func(context.Context) (DeliveryOut
 // postReceipt records the attempt with Core, retrying transport failures and
 // 5xx answers a few times. A receipt that cannot be delivered is left to Core's
 // lease expiry (delivery_uncertain), which is the safe direction.
-func (w *Worker) postReceipt(ctx context.Context, key string, attempted time.Time, out DeliveryOutcome) {
+func (w *Worker) postReceipt(ctx context.Context, key string, attempted time.Time, res attemptResult) {
+	out := res.DeliveryOutcome
 	rec := contract.DeliveryReceipt{
 		SchemaVersion: contract.SchemaVersion, DeliveryKey: key, ConnectionID: w.cfg.ConnectionID, Status: out.Status,
 		ExternalMessageID: out.ExternalMessageID, ExternalThreadID: out.ExternalThreadID,
-		AttemptedAt: attempted.Format(time.RFC3339Nano),
+		AttemptedAt: attempted.Format(time.RFC3339Nano), RetriesStopped: res.retriesStopped,
 	}
 	if out.Status != contract.DeliveryDelivered {
 		msg := out.Error

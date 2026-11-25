@@ -418,7 +418,10 @@ func TestDeliveryStatusProgression(t *testing.T) {
 
 // Connection health reflects only live deliveries: an open decision at the
 // revision the delivery was written for (the set PendingDeliveries serves).
+// The task's latest status card is a queued ExternalWriteback on its origin
+// connection and is part of queueDepth (card), whatever happens to the prompts.
 func TestConnectionHealthIgnoresClosedAndSupersededDeliveries(t *testing.T) {
+	const card = 1
 	conn := func(d view.Doc, id string) view.Connection {
 		for _, c := range d.Connections {
 			if c.ConnectionID == id {
@@ -437,14 +440,14 @@ func TestConnectionHealthIgnoresClosedAndSupersededDeliveries(t *testing.T) {
 		_, dec := v.Decision("CORE-130", contract.TierRoutine)
 		uncertain(v, PrimaryKey(dec, 1))
 		c := conn(build(t, v, Alice), ConnA)
-		if c.QueueDepth != 1 || c.DeliveryUncertain != 1 || c.Status != "degraded" {
+		if c.QueueDepth != 1+card || c.DeliveryUncertain != 1 || c.Status != "degraded" {
 			t.Fatalf("open decision: %+v", c)
 		}
 		_, err := v.E.ResolveDecision(bg, core.Caller{PrincipalID: Alice}, core.ResolveRequest{DecisionID: dec, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
 		must(t, err)
 		d := build(t, v, Alice)
 		c = conn(d, ConnA)
-		if c.QueueDepth != 0 || c.DeliveryUncertain != 0 || c.Status != "healthy" || d.Summary.DeliveryUncertain != 0 {
+		if c.QueueDepth != card || c.DeliveryUncertain != 0 || c.Status != "healthy" || d.Summary.DeliveryUncertain != 0 {
 			t.Fatalf("closed decision left phantom backlog: %+v summary=%+v", c, d.Summary)
 		}
 		if m := conn(d, ConnM); m.QueueDepth != 0 {
@@ -461,7 +464,7 @@ func TestConnectionHealthIgnoresClosedAndSupersededDeliveries(t *testing.T) {
 		must(t, err)
 		c := conn(build(t, v, Alice), ConnA)
 		// Only the revision-2 primary delivery is live; the uncertain revision-1 one is superseded.
-		if c.QueueDepth != 1 || c.DeliveryUncertain != 0 || c.Status != "healthy" {
+		if c.QueueDepth != 1+card || c.DeliveryUncertain != 0 || c.Status != "healthy" {
 			t.Fatalf("amended decision: %+v", c)
 		}
 	})

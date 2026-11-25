@@ -200,3 +200,226 @@ func TestLastErrorClearsWhenDeliveryClosesSupersedesOrRecovers(t *testing.T) {
 		}
 	})
 }
+
+func alertKinds(d view.Doc, kind, subject string) int {
+	n := 0
+	for _, a := range d.Alerts {
+		if a.Kind == kind && a.SubjectID == subject {
+			n++
+		}
+	}
+	return n
+}
+
+func resolve(t *testing.T, v *Env, dec string) {
+	t.Helper()
+	_, err := v.E.ResolveDecision(bg, core.Caller{PrincipalID: Alice}, core.ResolveRequest{DecisionID: dec, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
+	must(t, err)
+}
+
+// delivery_uncertain, circuit_open and no_fallback_channel are raised once; the
+// view must stop showing them when the condition resolved, or `wolong doctor`
+// prints a stale alert next to a healthy connection.
+func TestAlertsAreFilteredByLivenessOnRecovery(t *testing.T) {
+	t.Run("delivery_uncertain clears on delivery", func(t *testing.T) {
+		v := New(t)
+		_, dec := v.Decision("AL-1", contract.TierRoutine)
+		key := PrimaryKey(dec, 1)
+		rcpt(t, v, ConnA, key, contract.DeliveryUncertain, "HTTP 504")
+		if alertKinds(build(t, v, Alice), "delivery_uncertain", key) != 1 {
+			t.Fatal("a live delivery_uncertain alert must be shown")
+		}
+		v.Clk.Advance(time.Minute)
+		rcpt(t, v, ConnA, key, contract.DeliveryDelivered, "")
+		if n := alertKinds(build(t, v, Alice), "delivery_uncertain", key); n != 0 {
+			t.Fatalf("alert for a delivered key still shown (%d)", n)
+		}
+		// The ledger keeps the alert; only the view is liveness-filtered.
+		if v.Count(`SELECT COUNT(*) FROM alerts WHERE kind='delivery_uncertain' AND subject_id=?`, key) != 1 {
+			t.Fatal("the stored alert must not be deleted")
+		}
+	})
+	t.Run("delivery_uncertain clears when the decision closes", func(t *testing.T) {
+		v := New(t)
+		_, dec := v.Decision("AL-2", contract.TierRoutine)
+		key := PrimaryKey(dec, 1)
+		rcpt(t, v, ConnA, key, contract.DeliveryUncertain, "HTTP 504")
+		resolve(t, v, dec)
+		if n := alertKinds(build(t, v, Alice), "delivery_uncertain", key); n != 0 {
+			t.Fatalf("alert for a closed decision still shown (%d)", n)
+		}
+	})
+	t.Run("delivery_uncertain clears when a newer revision supersedes", func(t *testing.T) {
+		v := New(t)
+		_, dec := v.Decision("AL-3", contract.TierRoutine)
+		key := PrimaryKey(dec, 1)
+		rcpt(t, v, ConnA, key, contract.DeliveryUncertain, "HTTP 504")
+		_, err := v.E.AmendDecision(bg, core.Caller{PrincipalID: Lead}, core.AmendRequest{DecisionID: dec, ExpectedDecisionRevision: 1,
+			Summary: "revised?", Evidence: []string{"e"}, Choices: Choices(), DefaultChoiceID: "opt_keep", CostOfWaiting: "blocks"})
+		must(t, err)
+		if n := alertKinds(build(t, v, Alice), "delivery_uncertain", key); n != 0 {
+			t.Fatalf("alert for a superseded revision still shown (%d)", n)
+		}
+		// An uncertain delivery of the current revision is still shown.
+		key2 := PrimaryKey(dec, 2)
+		rcpt(t, v, ConnA, key2, contract.DeliveryUncertain, "HTTP 504")
+		if alertKinds(build(t, v, Alice), "delivery_uncertain", key2) != 1 {
+			t.Fatal("live alert of the current revision missing")
+		}
+	})
+	t.Run("circuit_open clears once the circuit closes", func(t *testing.T) {
+		v := New(t)
+		must(t, v.E.ReportConnectionHealth(bg, ConnA, contract.ConnectionHealth{CircuitState: contract.CircuitOpen, ConsecutiveFailures: 5}))
+		count := func() int {
+			n := 0
+			for _, a := range build(t, v, Alice).Alerts {
+				if a.Kind == "circuit_open" && strings.HasPrefix(a.SubjectID, ConnA+"@") {
+					n++
+				}
+			}
+			return n
+		}
+		if count() != 1 {
+			t.Fatal("open circuit must be alerted")
+		}
+		v.Clk.Advance(time.Minute)
+		must(t, v.E.ReportConnectionHealth(bg, ConnA, contract.ConnectionHealth{CircuitState: contract.CircuitHalfOpen}))
+		if count() != 1 {
+			t.Fatal("a half_open circuit has not recovered yet")
+		}
+		v.Clk.Advance(time.Minute)
+		must(t, v.E.ReportConnectionHealth(bg, ConnA, contract.ConnectionHealth{CircuitState: contract.CircuitClosed}))
+		if count() != 0 {
+			t.Fatal("circuit_open alert still shown after the circuit closed")
+		}
+		if v.Count(`SELECT COUNT(*) FROM alerts WHERE kind='circuit_open'`) != 1 {
+			t.Fatal("the stored alert must not be deleted")
+		}
+	})
+	t.Run("no_fallback_channel clears when the decision closes", func(t *testing.T) {
+		v := New(t)
+		r, err := v.E.IngestSignal(bg, v.Signal(ConnB, contract.WorkRequested, "issue", "AL-4"))
+		must(t, err)
+		key := PrimaryKey(r.DecisionID, 1)
+		rcpt(t, v, ConnB, key, contract.DeliveryPermanentError, "revoked")
+		_, err = v.E.SweepOutbound(bg)
+		must(t, err)
+		if alertKinds(build(t, v, Alice), "no_fallback_channel", key) != 1 {
+			t.Fatal("no_fallback_channel must be shown while the decision is open")
+		}
+		choice := v.Str(`SELECT json_extract(choices,'$[0].choiceId') FROM decision_revisions WHERE decision_id=? AND revision=1`, r.DecisionID)
+		_, err = v.E.ResolveDecision(bg, core.Caller{PrincipalID: Alice}, core.ResolveRequest{DecisionID: r.DecisionID, ExpectedDecisionRevision: 1, ChoiceID: choice})
+		must(t, err)
+		if n := alertKinds(build(t, v, Alice), "no_fallback_channel", key); n != 0 {
+			t.Fatalf("no_fallback_channel for a closed decision still shown (%d)", n)
+		}
+	})
+	t.Run("no_fallback_channel clears once a fallback delivery exists", func(t *testing.T) {
+		v := New(t)
+		// The only secondary starts disabled, so the sweep alerts; enabling it lets the next sweep fall back.
+		bind := func(enabled bool) {
+			must(t, v.E.BindConnection(bg, core.Caller{PrincipalID: Alice}, core.ConnectionBinding{ConnectionID: ConnM, ConnectorType: "typeY", ProjectID: ProjA, ExternalTenantID: "tenant_2", Enabled: enabled, MirrorDecisionStatus: true}))
+		}
+		bind(false)
+		_, dec := v.Decision("AL-5", contract.TierRoutine)
+		key := PrimaryKey(dec, 1)
+		rcpt(t, v, ConnA, key, contract.DeliveryPermanentError, "revoked")
+		_, err := v.E.SweepOutbound(bg)
+		must(t, err)
+		if alertKinds(build(t, v, Alice), "no_fallback_channel", key) != 1 {
+			t.Fatal("no_fallback_channel missing")
+		}
+		bind(true)
+		_, err = v.E.SweepOutbound(bg)
+		must(t, err)
+		if n := alertKinds(build(t, v, Alice), "no_fallback_channel", key); n != 0 {
+			t.Fatalf("no_fallback_channel still shown with a fallback delivery queued (%d)", n)
+		}
+	})
+}
+
+// A mirror "Closed" update or a status card that is stuck (parked
+// delivery_uncertain, or permanent_error) is a failed delivery like any other:
+// connection health, lastError and the summary count must show it.
+func TestStuckExternalWritebackDegradesConnectionHealth(t *testing.T) {
+	cardKey := func(v *Env, task string) string {
+		return v.Str(`SELECT delivery_key FROM outbox WHERE task_id=? AND intent_type='ExternalWriteback' ORDER BY rowid DESC LIMIT 1`, task)
+	}
+	for _, tc := range []struct {
+		name    string
+		status  contract.DeliveryStatus
+		stopped bool
+	}{
+		{"parked delivery_uncertain", contract.DeliveryUncertain, true},
+		{"permanent_error", contract.DeliveryPermanentError, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := New(t)
+			task := v.Task("WB-V1")
+			key := cardKey(v, task)
+			if key == "" {
+				t.Fatal("task has no status card")
+			}
+			d := build(t, v, Alice)
+			if c := connOf(t, d, ConnA); c.QueueDepth != 1 || c.DeliveryUncertain != 0 || c.Status != "healthy" {
+				t.Fatalf("a queued card is queueDepth but not a failure: %+v", c)
+			}
+			msg := "retry refused: neither idempotent nor reconcilable"
+			must(t, v.E.RecordReceipt(bg, contract.DeliveryReceipt{SchemaVersion: 1, DeliveryKey: key, ConnectionID: ConnA, Status: tc.status, AttemptedAt: v.Ts(), Error: &msg, RetriesStopped: tc.stopped}))
+			d = build(t, v, Alice)
+			c := connOf(t, d, ConnA)
+			if c.Status != "degraded" || c.DeliveryUncertain != 1 || c.LastError != msg || c.QueueDepth != 0 || d.Summary.DeliveryUncertain != 1 {
+				t.Fatalf("stuck writeback not surfaced: %+v summary=%+v", c, d.Summary)
+			}
+			if alertKinds(d, "delivery_uncertain", key) != 1 {
+				t.Fatal("the stuck writeback's alert must stay visible")
+			}
+			// A reconciliation that finds it landed (a delivered receipt) clears everything.
+			v.Clk.Advance(time.Minute)
+			rcpt(t, v, ConnA, key, contract.DeliveryDelivered, "")
+			d = build(t, v, Alice)
+			if c := connOf(t, d, ConnA); c.Status != "healthy" || c.DeliveryUncertain != 0 || c.LastError != "" || d.Summary.DeliveryUncertain != 0 || alertKinds(d, "delivery_uncertain", key) != 0 {
+				t.Fatalf("recovered writeback still shown: %+v summary=%+v", c, d.Summary)
+			}
+		})
+	}
+
+	t.Run("a superseded status card is not live", func(t *testing.T) {
+		v := New(t)
+		// Opening a decision parks the task, which queues a second (newer) card.
+		task, _ := v.Decision("WB-V2", contract.TierRoutine)
+		old := v.Str(`SELECT delivery_key FROM outbox WHERE task_id=? AND intent_type='ExternalWriteback' ORDER BY rowid LIMIT 1`, task)
+		newest := cardKey(v, task)
+		if old == newest {
+			t.Fatal("expected a newer status card after the task parked")
+		}
+		rcpt(t, v, ConnA, old, contract.DeliveryPermanentError, "gone")
+		if c := connOf(t, build(t, v, Alice), ConnA); c.DeliveryUncertain != 0 || c.Status != "healthy" || c.LastError != "" {
+			t.Fatalf("a replaced card still degrades the connection: %+v", c)
+		}
+		// The newest card failing does degrade it.
+		rcpt(t, v, ConnA, newest, contract.DeliveryPermanentError, "gone")
+		if c := connOf(t, build(t, v, Alice), ConnA); c.DeliveryUncertain != 1 || c.Status != "degraded" || c.LastError != "gone" {
+			t.Fatalf("%+v", c)
+		}
+	})
+
+	t.Run("a closed-decision Closed update that fails is surfaced", func(t *testing.T) {
+		v := New(t)
+		_, dec := v.Decision("WB-V3", contract.TierRoutine)
+		rcpt(t, v, ConnM, "del_"+dec+"_r1_mirror_"+ConnM, contract.DeliveryDelivered, "")
+		v.Clk.Advance(time.Minute)
+		must(t, v.E.RecordReceipt(bg, contract.DeliveryReceipt{SchemaVersion: 1, DeliveryKey: "del_" + dec + "_r1_mirror_" + ConnM, ConnectionID: ConnM, Status: contract.DeliveryDelivered, ExternalMessageID: "m1", AttemptedAt: v.Ts()}))
+		resolve(t, v, dec)
+		wb := "wb_closed_del_" + dec + "_r1_mirror_" + ConnM
+		if v.Count(`SELECT COUNT(*) FROM outbox WHERE delivery_key=?`, wb) != 1 {
+			t.Fatal("no Closed update queued")
+		}
+		msg := "message_not_found"
+		must(t, v.E.RecordReceipt(bg, contract.DeliveryReceipt{SchemaVersion: 1, DeliveryKey: wb, ConnectionID: ConnM, Status: contract.DeliveryPermanentError, AttemptedAt: v.Ts(), Error: &msg}))
+		d := build(t, v, Alice)
+		if c := connOf(t, d, ConnM); c.Status != "degraded" || c.DeliveryUncertain != 1 || c.LastError != msg || d.Summary.DeliveryUncertain != 1 {
+			t.Fatalf("failed Closed update not surfaced: %+v summary=%+v", c, d.Summary)
+		}
+	})
+}

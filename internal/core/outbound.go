@@ -520,27 +520,64 @@ func (t *tc) enqueueMirrorClosed(d decisionRow, choiceID string, w who) error {
 	if len(msgs) == 0 {
 		return nil
 	}
-	label := choiceID
-	if rev, err := t.loadRevision(d.ID, d.Revision); err == nil {
-		for _, c := range rev.Choices {
-			if c.ChoiceID == choiceID {
-				label = c.Label
-			}
-		}
-	}
+	label := t.choiceLabel(d, choiceID)
 	for _, m := range msgs {
-		wb := contract.ExternalWriteback{
-			SchemaVersion: contract.SchemaVersion, IntentType: contract.IntentExternalWriteback,
-			DeliveryKey: "wb_closed_" + m.key, ConnectionID: m.conn, Action: contract.ActionUpdateMessage,
-			ExternalRef: contract.ExternalRef{Kind: "message", ID: m.id},
-			Payload: contract.WritebackPayload{
-				CanonicalState: "closed", Headline: "Closed",
-				BodyMarkdown: fmt.Sprintf("Decision `%s` is **closed**: %s (by %s via %s).", d.ID, label, w.principalID, w.channel), Artifacts: []contract.Artifact{},
-			},
-		}
-		if _, err := t.insertOutbox(wb.DeliveryKey, m.conn, contract.IntentExternalWriteback, contract.RoleWriteback, nil, nil, d.TaskID, wb, true); err != nil {
+		if err := t.insertClosedWriteback(d, label, w.principalID, w.channel, m.conn, m.key, m.id); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// choiceLabel is the display label of choiceID in the decision's current revision.
+func (t *tc) choiceLabel(d decisionRow, choiceID string) string {
+	if rev, err := t.loadRevision(d.ID, d.Revision); err == nil {
+		for _, c := range rev.Choices {
+			if c.ChoiceID == choiceID {
+				return c.Label
+			}
+		}
+	}
+	return choiceID
+}
+
+// insertClosedWriteback idempotently queues the update_message writeback
+// (wb_closed_<promptKey>) that marks one delivered mirror/fallback prompt message closed.
+func (t *tc) insertClosedWriteback(d decisionRow, label, principal, channel, conn, promptKey, messageID string) error {
+	wb := contract.ExternalWriteback{
+		SchemaVersion: contract.SchemaVersion, IntentType: contract.IntentExternalWriteback,
+		DeliveryKey: "wb_closed_" + promptKey, ConnectionID: conn, Action: contract.ActionUpdateMessage,
+		ExternalRef: contract.ExternalRef{Kind: "message", ID: messageID},
+		Payload: contract.WritebackPayload{
+			CanonicalState: "closed", Headline: "Closed",
+			BodyMarkdown: fmt.Sprintf("Decision `%s` is **closed**: %s (by %s via %s).", d.ID, label, principal, channel), Artifacts: []contract.Artifact{},
+		},
+	}
+	_, err := t.insertOutbox(wb.DeliveryKey, conn, contract.IntentExternalWriteback, contract.RoleWriteback, nil, nil, d.TaskID, wb, true)
+	return err
+}
+
+// enqueueLateClosed handles a mirror/fallback prompt whose delivered receipt
+// (with a message id) arrives after its decision already closed: the closure
+// found no message to update then, so the Closed update is queued now.
+func (t *tc) enqueueLateClosed(conn, key string, r contract.DeliveryReceipt) error {
+	if r.Status != contract.DeliveryDelivered || r.ExternalMessageID == "" {
+		return nil
+	}
+	var intent, role string
+	var decisionID sql.NullString
+	if err := t.tx.QueryRowContext(t.ctx, `SELECT intent_type, delivery_role, decision_id FROM outbox WHERE delivery_key=? AND connection_id=?`, key, conn).Scan(&intent, &role, &decisionID); err != nil {
+		return err
+	}
+	if intent != contract.IntentDecisionDelivery || !decisionID.Valid || (role != contract.RoleMirror && role != contract.RoleFallback) {
+		return nil
+	}
+	d, err := t.loadDecision(decisionID.String)
+	if err != nil {
+		return err
+	}
+	if d.Status != "closed" {
+		return nil
+	}
+	return t.insertClosedWriteback(d, t.choiceLabel(d, d.ClosedChoice.String), d.ClosedPrincipal.String, d.ClosedChannel.String, conn, key, r.ExternalMessageID)
 }

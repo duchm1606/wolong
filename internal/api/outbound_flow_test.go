@@ -294,14 +294,18 @@ func TestWritebackRetryRulesEndToEnd(t *testing.T) {
 			m := ad.Manifest()
 			m.IdempotentActions, m.ReconcilableActions = c.idempotent, c.reconcilable
 			ad.SetManifest(m)
-			w := r.worker(coretest.ConnA, ad, &wclock{t: time.Now()})
+			wc := &wclock{t: time.Now()}
+			w := r.worker(coretest.ConnA, ad, wc)
+			// Receipts are idempotent per (key, status, attemptedAt), so a worker clock
+			// that moves with Core's is what makes each round a distinct attempt.
+			advance := func() { env.Clk.Advance(10 * time.Minute); wc.Advance(10 * time.Minute) }
 
 			taskID := env.Task("WB-1")
 			cardKey := env.Str(`SELECT delivery_key FROM outbox WHERE task_id=? AND intent_type='ExternalWriteback' ORDER BY rowid DESC LIMIT 1`, taskID)
 			ad.Script(cardKey, c.first)
 			for round := 0; round < 4; round++ {
 				r.drain(w)
-				env.Clk.Advance(10 * time.Minute) // past Core's backoff
+				advance() // past Core's backoff
 			}
 			if got := len(ad.CallsFor("writeback", cardKey)); got != c.wantWrites {
 				t.Fatalf("Writeback calls=%d, want %d (%+v)", got, c.wantWrites, ad.Calls())
@@ -312,18 +316,49 @@ func TestWritebackRetryRulesEndToEnd(t *testing.T) {
 			if got := r.receiptStatus(cardKey); got != c.wantFinal {
 				t.Fatalf("final receipt=%q, want %s", got, c.wantFinal)
 			}
-			if c.wantFinal == "delivery_uncertain" {
-				if env.Count(`SELECT COUNT(*) FROM alerts WHERE kind='delivery_uncertain' AND subject_id=?`, cardKey) == 0 {
-					t.Fatal("a stopped writeback must be visible as a delivery_uncertain alert")
+			// footprint is everything a re-claim loop would keep growing for this key.
+			type footprint struct{ receipts, events, attempts, terminal, alerts int }
+			measure := func() footprint {
+				return footprint{
+					receipts: env.Count(`SELECT COUNT(*) FROM delivery_receipts WHERE delivery_key=?`, cardKey),
+					events:   env.Count(`SELECT COUNT(*) FROM events WHERE summary LIKE ? OR detail LIKE ?`, "%"+cardKey+"%", "%"+cardKey+"%"),
+					attempts: env.Count(`SELECT attempt_count FROM outbox WHERE delivery_key=?`, cardKey),
+					terminal: env.Count(`SELECT terminal FROM outbox WHERE delivery_key=?`, cardKey),
+					alerts:   env.Count(`SELECT COUNT(*) FROM alerts WHERE kind='delivery_uncertain' AND subject_id=?`, cardKey),
 				}
-				// It stays parked: more rounds never touch the platform.
-				for round := 0; round < 3; round++ {
-					r.drain(w)
-					env.Clk.Advance(10 * time.Minute)
+			}
+			settled := measure()
+			if c.wantFinal == "delivered" {
+				if settled.terminal != 1 {
+					t.Fatalf("a delivered writeback must be terminal: %+v", settled)
 				}
-				if got := len(ad.CallsFor("writeback", cardKey)); got != 1 {
-					t.Fatalf("a parked writeback was blindly retried: %d calls", got)
-				}
+				return
+			}
+			// Blind retries stopped: the intent is parked (terminal), visible as an alert
+			// and as a delivery_uncertain connection, and the very first retry was the last.
+			if settled.terminal != 1 || settled.alerts != 1 {
+				t.Fatalf("a stopped writeback must be parked and visible as one delivery_uncertain alert: %+v", settled)
+			}
+			if settled.attempts != 2 || settled.receipts != 2 {
+				t.Fatalf("want exactly the original attempt and the one refused retry, got %+v", settled)
+			}
+			if c := r.connection(coretest.ConnA); c.DeliveryUncertain == 0 || c.Status != "degraded" {
+				t.Fatalf("a parked writeback must degrade the connection: %+v", c)
+			}
+			// It stays parked: many more backoff rounds never touch the platform and
+			// never grow receipts, events or attempts.
+			for round := 0; round < 12; round++ {
+				r.drain(w)
+				advance()
+			}
+			if got := len(ad.CallsFor("writeback", cardKey)); got != 1 {
+				t.Fatalf("a parked writeback was blindly retried: %d calls", got)
+			}
+			if after := measure(); after != settled {
+				t.Fatalf("a parked writeback keeps growing: before %+v, after %+v", settled, after)
+			}
+			if got := r.receiptStatus(cardKey); got != "delivery_uncertain" {
+				t.Fatalf("parked receipt=%q", got)
 			}
 		})
 	}
@@ -339,6 +374,56 @@ func bindBreaker(t *testing.T, env *coretest.Env, failures, cooldownSec int) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A worker process restarted while Core holds an open circuit resumes its
+// cooldown (measured from Core's circuitChangedAt) instead of resetting to
+// closed, hammering the platform and reporting a bogus open -> closed.
+func TestRestartedWorkerHonorsCoresOpenCircuit(t *testing.T) {
+	r := newRig(t)
+	env := r.env
+	bindBreaker(t, env, 2, 30)
+	clk := &wclock{t: env.Clk.Now()}
+	down := fake.New()
+	down.SetDefault(fake.Retryable("503 upstream"))
+	w1 := r.worker(coretest.ConnA, down, clk)
+	for _, ref := range []string{"RS-1", "RS-2", "RS-3"} {
+		env.Decision(ref, contract.TierRoutine)
+	}
+	r.drain(w1) // two failures open the circuit; Core persists it
+	if c := r.connection(coretest.ConnA); c.CircuitState != "open" {
+		t.Fatalf("setup: circuit not open in Core: %+v", c)
+	}
+	changes := env.Count(`SELECT COUNT(*) FROM events WHERE kind='connection.circuit_changed'`)
+
+	// The process dies and restarts; the platform has recovered.
+	up := fake.New()
+	w2 := r.worker(coretest.ConnA, up, clk)
+	env.Clk.Advance(10 * time.Second)
+	clk.Advance(10 * time.Second)
+	if n := r.drain(w2); n != 0 || len(up.Calls()) != 0 {
+		t.Fatalf("a restarted worker attempted %d deliveries (%d adapter calls) while Core's circuit was open", n, len(up.Calls()))
+	}
+	if c := r.connection(coretest.ConnA); c.CircuitState != "open" {
+		t.Fatalf("restart reset Core's open circuit: %+v", c)
+	}
+	if got := env.Count(`SELECT COUNT(*) FROM events WHERE kind='connection.circuit_changed'`); got != changes {
+		t.Fatalf("restart recorded %d bogus circuit transitions", got-changes)
+	}
+
+	// After the cooldown the restarted worker probes and recovers through half_open.
+	env.Clk.Advance(25 * time.Second)
+	clk.Advance(25 * time.Second)
+	r.drain(w2)
+	if len(up.Calls()) == 0 {
+		t.Fatal("the restarted worker never probed after the cooldown")
+	}
+	if c := r.connection(coretest.ConnA); c.CircuitState != "closed" {
+		t.Fatalf("circuit did not recover: %+v", c)
+	}
+	if env.Count(`SELECT COUNT(*) FROM events WHERE kind='connection.circuit_changed' AND summary LIKE '% circuit open -> closed'`) != 0 {
+		t.Fatal("recovery must pass through half_open, never open -> closed")
 	}
 }
 

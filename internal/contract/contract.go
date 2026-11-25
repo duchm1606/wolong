@@ -243,6 +243,15 @@ type DeliveryReceipt struct {
 	ExternalThreadID  string         `json:"externalThreadId,omitempty"`
 	AttemptedAt       string         `json:"attemptedAt"`
 	Error             *string        `json:"error"`
+	// RetriesStopped is an additive, optional extension of the section 4.3
+	// receipt (omitted when false, so receipts of other connectors are
+	// unchanged). A connector sets it on a delivery_uncertain receipt for an
+	// ExternalWriteback when it refused to retry blindly (section 5.2.2: the
+	// action is neither idempotent nor reconcilable). Core then parks the
+	// intent instead of re-leasing it; the delivery_uncertain receipt and alert
+	// stay visible for reconciliation. Core ignores it on any other status and
+	// on a DecisionDelivery, which is always retried (at-least-once).
+	RetriesStopped bool `json:"retriesStopped,omitempty"`
 }
 
 // Decode strictly decodes one inbound envelope of a known type. Unknown

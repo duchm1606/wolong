@@ -38,9 +38,9 @@ func (a WritebackAction) Valid() bool {
 	return false
 }
 
-// Artifact is a named link attached to a writeback.
+// Artifact is a labelled link attached to a writeback (CONNECTOR-CONTRACT.md §4.2).
 type Artifact struct {
-	Name      string `json:"name"`
+	Label     string `json:"label"`
 	URL       string `json:"url"`
 	MediaType string `json:"mediaType,omitempty"`
 }

@@ -421,14 +421,115 @@ func TestWorkerSendsItsConnectorToken(t *testing.T) {
 	}
 }
 
-func TestStartupReportsLocalStateWhenCoreHoldsStaleOpen(t *testing.T) {
+// A worker restarted while Core holds an open circuit resumes that breaker: it
+// claims nothing during the cooldown (measured from when Core says the circuit
+// opened) and never reports a closed state it has not earned.
+func TestRestartedWorkerHonorsCoresOpenCircuitCooldown(t *testing.T) {
 	core, cl := newStubCore(t, conn)
-	core.setConfig(func(c *connector.ConnectionConfig) { c.Health.CircuitState = contract.CircuitOpen })
-	w := newWorker(t, core, cl, fake.New(), newClock())
+	clk := newClock()
+	core.setConfig(func(c *connector.ConnectionConfig) {
+		c.Health = contract.ConnectionHealth{CircuitState: contract.CircuitOpen, ConsecutiveFailures: 3}
+		c.CircuitChangedAt = clk.Now().Add(-10 * time.Second).UnixMilli() // cooldown is 30s
+	})
+	ad := fake.New()
+	w := newWorker(t, core, cl, ad, clk)
+	core.push(decision(conn, "k", false))
+
+	if step(t, w) || core.claimCount() != 0 {
+		t.Fatal("a restarted worker claimed work while Core's circuit was still open")
+	}
+	if h := w.Health(); h.CircuitState != contract.CircuitOpen || h.ConsecutiveFailures != 3 {
+		t.Fatalf("restarted breaker did not resume Core's state: %+v", h)
+	}
+	if hs := core.healthList(); len(hs) != 0 {
+		t.Fatalf("a restarted worker must not report a state change during the cooldown: %+v", hs)
+	}
+	clk.Advance(15 * time.Second) // 25s since Core opened it: still cooling down
+	if step(t, w) || core.claimCount() != 0 {
+		t.Fatal("claimed before the cooldown since Core's circuitChangedAt had passed")
+	}
+	clk.Advance(6 * time.Second) // 31s: half_open, exactly one probe
+	if !step(t, w) || core.claimCount() != 1 {
+		t.Fatalf("no half_open probe after the cooldown (claims=%d)", core.claimCount())
+	}
+	var states []contract.CircuitState
+	for _, h := range core.healthList() {
+		states = append(states, h.CircuitState)
+	}
+	if len(states) < 2 || states[0] != contract.CircuitHalfOpen || states[len(states)-1] != contract.CircuitClosed {
+		t.Fatalf("reported %v, want half_open ... closed and never a direct open -> closed", states)
+	}
+	for _, s := range states {
+		if s == contract.CircuitOpen {
+			t.Fatalf("unexpected open report: %v", states)
+		}
+	}
+}
+
+func TestRestartedWorkerResumesCoresFailureCountAndHalfOpen(t *testing.T) {
+	core, cl := newStubCore(t, conn)
+	clk := newClock()
+	// Core holds 2 of 3 failures while closed: one more failure opens the circuit.
+	core.setConfig(func(c *connector.ConnectionConfig) {
+		c.Health = contract.ConnectionHealth{CircuitState: contract.CircuitClosed, ConsecutiveFailures: 2}
+	})
+	ad := fake.New()
+	ad.SetDefault(fake.Retryable("503"))
+	w := newWorker(t, core, cl, ad, clk)
+	core.push(decision(conn, "k", false))
 	step(t, w)
-	hs := core.healthList()
-	if len(hs) != 1 || hs[0].CircuitState != contract.CircuitClosed {
-		t.Fatalf("a restarted worker must replace a stale open state: %+v", hs)
+	if h := w.Health(); h.CircuitState != contract.CircuitOpen || h.ConsecutiveFailures != 3 {
+		t.Fatalf("failure count was not resumed from Core: %+v", h)
+	}
+
+	// A worker restarted in half_open resumes probing: one failure re-opens it.
+	core2, cl2 := newStubCore(t, conn)
+	core2.setConfig(func(c *connector.ConnectionConfig) {
+		c.Health = contract.ConnectionHealth{CircuitState: contract.CircuitHalfOpen, ConsecutiveFailures: 3}
+	})
+	w2 := newWorker(t, core2, cl2, ad, clk)
+	core2.push(decision(conn, "k2", false))
+	if !step(t, w2) {
+		t.Fatal("half_open must admit its probe")
+	}
+	if h := w2.Health(); h.CircuitState != contract.CircuitOpen {
+		t.Fatalf("a failed probe must re-open the breaker: %+v", h)
+	}
+}
+
+// ClaimTTL must outlive AttemptTimeout, or Core's lease expires under a worker
+// that is still (legitimately) delivering.
+func TestNewWorkerRequiresClaimTTLToExceedAttemptTimeout(t *testing.T) {
+	_, cl := newStubCore(t, conn)
+	mk := func(claim, attempt time.Duration) (*connector.Worker, error) {
+		return connector.NewWorker(connector.WorkerConfig{ConnectionID: conn, Client: cl, Adapter: fake.New(), ClaimTTL: claim, AttemptTimeout: attempt})
+	}
+	for _, c := range []struct{ claim, attempt time.Duration }{
+		{time.Second, time.Second}, {time.Second, 5 * time.Second}, {time.Minute, 2 * time.Minute},
+	} {
+		if _, err := mk(c.claim, c.attempt); err == nil || !strings.Contains(err.Error(), "ClaimTTL") {
+			t.Errorf("ClaimTTL=%s AttemptTimeout=%s accepted (err=%v)", c.claim, c.attempt, err)
+		}
+	}
+	if _, err := mk(time.Minute, 20*time.Second); err != nil {
+		t.Errorf("valid pair rejected: %v", err)
+	}
+	if _, err := mk(0, 0); err != nil {
+		t.Errorf("defaults rejected: %v", err)
+	}
+	// Unset AttemptTimeout: the default, which must itself fit under a short explicit lease.
+	if _, err := mk(time.Second, 0); err != nil {
+		t.Errorf("a short explicit ClaimTTL with the default AttemptTimeout was rejected: %v", err)
+	}
+	// An explicit AttemptTimeout at or above the default lease must come with a longer ClaimTTL.
+	if _, err := mk(0, 2*time.Minute); err == nil {
+		t.Error("AttemptTimeout longer than the default ClaimTTL accepted")
+	}
+	// The pool builds workers through the same check.
+	_, err := connector.NewPool(connector.PoolConfig{Client: cl, Connections: []string{conn}, ClaimTTL: time.Second, AttemptTimeout: 2 * time.Second,
+		NewAdapter: func(string) (connector.Adapter, error) { return fake.New(), nil }})
+	if err == nil {
+		t.Error("pool accepted ClaimTTL <= AttemptTimeout")
 	}
 }
 

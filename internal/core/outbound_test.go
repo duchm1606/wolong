@@ -887,6 +887,73 @@ func TestMirrorClosedUpdateMessageWriteback(t *testing.T) {
 	}
 }
 
+// A mirror (or fallback) prompt claimed before the decision closed can be delivered
+// after it. The closure found no message id then, so the delivered receipt itself
+// must queue the Closed update, or the prompt stays "open" in the mirror forever.
+func TestLateDeliveredMirrorAndFallbackPromptGetClosedUpdate(t *testing.T) {
+	v := New(t)
+	_, dec := v.Decision("M2-LATE1", contract.TierRoutine)
+	mk := mirrorKey(dec, 1, ConnM)
+	// The mirror worker leases the prompt while the decision is still open.
+	got := byKey(claim(t, v, ConnM, 20, time.Minute))
+	if _, ok := got[mk]; !ok {
+		t.Fatalf("mirror prompt was not claimed: %v", got)
+	}
+	// Primary prompt failed permanently -> fallback on the mirror connection, also leased.
+	must(t, receipt(v, ConnA, PrimaryKey(dec, 1), contract.DeliveryPermanentError, "", "gone"))
+	_, err := v.E.SweepOutbound(bg)
+	must(t, err)
+	fk := fallbackKey(dec, 1, ConnM)
+	if _, ok := byKey(claim(t, v, ConnM, 20, time.Minute))[fk]; !ok {
+		t.Fatal("fallback prompt was not claimed")
+	}
+	// The decision closes while both deliveries are in flight (no message ids yet).
+	_, err = v.E.ResolveDecision(bg, core.Caller{PrincipalID: Alice}, core.ResolveRequest{DecisionID: dec, ExpectedDecisionRevision: 1, ChoiceID: "opt_drop"})
+	must(t, err)
+	if n := v.Count(`SELECT COUNT(*) FROM outbox WHERE delivery_key LIKE 'wb_closed_%'`); n != 0 {
+		t.Fatalf("closure had no message to update, got %d writebacks", n)
+	}
+	// Both prompts land after the close.
+	must(t, receipt(v, ConnM, mk, contract.DeliveryDelivered, "late_mirror_msg", ""))
+	must(t, receipt(v, ConnM, fk, contract.DeliveryDelivered, "late_fb_msg", ""))
+	for key, msg := range map[string]string{mk: "late_mirror_msg", fk: "late_fb_msg"} {
+		row := v.Str(`SELECT payload FROM outbox WHERE delivery_key=?`, "wb_closed_"+key)
+		if row == "" {
+			t.Fatalf("no Closed update queued for late-delivered %s", key)
+		}
+		wb := mustDecode(t, row).ExternalWriteback
+		if wb == nil || wb.Action != contract.ActionUpdateMessage || wb.ConnectionID != ConnM || wb.ExternalRef.Kind != "message" || wb.ExternalRef.ID != msg ||
+			wb.Payload.CanonicalState != "closed" || wb.Payload.BodyMarkdown == "" {
+			t.Fatalf("%s: %+v", key, wb)
+		}
+	}
+	// Re-posting the receipt, or a second delivered receipt, is idempotent.
+	must(t, receipt(v, ConnM, mk, contract.DeliveryDelivered, "late_mirror_msg", ""))
+	if n := v.Count(`SELECT COUNT(*) FROM outbox WHERE delivery_key LIKE 'wb_closed_%'`); n != 2 {
+		t.Fatalf("want exactly 2 Closed updates, got %d", n)
+	}
+	// The writebacks are claimable on the mirror connection.
+	got = byKey(claim(t, v, ConnM, 20, time.Minute))
+	for _, k := range []string{"wb_closed_" + mk, "wb_closed_" + fk} {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("%s not claimable", k)
+		}
+	}
+
+	// Negative cases: no message id, a non-delivered receipt, and delivery while the
+	// decision is still open queue nothing.
+	_, d2 := v.Decision("M2-LATE2", contract.TierRoutine)
+	k2 := mirrorKey(d2, 1, ConnM)
+	claim(t, v, ConnM, 20, time.Minute)
+	_, err = v.E.ResolveDecision(bg, core.Caller{PrincipalID: Alice}, core.ResolveRequest{DecisionID: d2, ExpectedDecisionRevision: 1, ChoiceID: "opt_drop"})
+	must(t, err)
+	must(t, receipt(v, ConnM, k2, contract.DeliveryRetryableError, "ghost", "x"))
+	must(t, receipt(v, ConnM, k2, contract.DeliveryDelivered, "", ""))
+	if v.Count(`SELECT COUNT(*) FROM outbox WHERE delivery_key=?`, "wb_closed_"+k2) != 0 {
+		t.Fatal("Closed update queued without a message id")
+	}
+}
+
 // ---- 8. echo filtering on chat turns ----------------------------------------------
 
 func TestChatTurnEchoAndSelfBotFiltering(t *testing.T) {

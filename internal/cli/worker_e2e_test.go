@@ -198,6 +198,10 @@ func TestWorkerAndServeFlagValidation(t *testing.T) {
 		{"unknown adapter", []string{"worker", "--token", "t", "--connection", "c", "--adapter", "slack"}, "unknown adapter"},
 		{"bad script", []string{"worker", "--token", "t", "--connection", "c", "--fake-script", "explode"}, "unknown scripted outcome"},
 		{"bad poll", []string{"worker", "--token", "t", "--connection", "c", "--poll-interval", "0s"}, "must be positive"},
+		{"claim-ttl equals attempt-timeout", []string{"worker", "--token", "t", "--connection", "c", "--claim-ttl", "5s", "--attempt-timeout", "5s"}, "--claim-ttl (5s) must exceed --attempt-timeout (5s)"},
+		{"claim-ttl below attempt-timeout", []string{"worker", "--token", "t", "--connection", "c", "--claim-ttl", "1s", "--attempt-timeout", "30s"}, "must exceed --attempt-timeout"},
+		{"attempt-timeout beyond the default claim-ttl", []string{"worker", "--token", "t", "--connection", "c", "--attempt-timeout", "2m"}, "must exceed --attempt-timeout"},
+		{"negative attempt-timeout", []string{"worker", "--token", "t", "--connection", "c", "--attempt-timeout", "-1s"}, "must not be negative"},
 		{"bad sweep", []string{"serve", "--db", "x.db", "--outbound-sweep-interval", "0s"}, "--outbound-sweep-interval"},
 	}
 	for _, c := range cases {

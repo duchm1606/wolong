@@ -12,7 +12,7 @@ const writebackJSON = `{
   "schemaVersion": 1, "intentType": "ExternalWriteback", "deliveryKey": "wb_task_1_status_2", "connectionId": "conn_x",
   "action": "upsert_status_card", "externalRef": {"kind": "issue", "id": "ENG-1", "url": "https://example.invalid/ENG-1"},
   "payload": {"canonicalState": "needs_decision", "headline": "issue ENG-1: Needs a decision", "bodyMarkdown": "**Status:** x",
-              "artifacts": [{"name": "log", "url": "https://example.invalid/log"}]},
+              "artifacts": [{"label": "log", "url": "https://example.invalid/log"}]},
   "isRetry": false
 }`
 
@@ -160,5 +160,31 @@ func TestCapabilityManifestValidate(t *testing.T) {
 		if err := m.Validate(); err == nil {
 			t.Errorf("%s: invalid manifest accepted", name)
 		}
+	}
+}
+
+// CONNECTOR-CONTRACT.md §4.2 names the artifact's display text "label".
+func TestArtifactWireKeyIsLabel(t *testing.T) {
+	raw, err := json.Marshal(contract.Artifact{Label: "Draft PR #412", URL: "https://example.invalid/pr/412", MediaType: "text/html"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["label"] != "Draft PR #412" {
+		t.Fatalf("artifact must marshal its text under \"label\": %s", raw)
+	}
+	if _, ok := m["name"]; ok {
+		t.Fatalf("artifact must not marshal a \"name\" key: %s", raw)
+	}
+	o, err := contract.DecodeOutbound([]byte(writebackJSON))
+	if err != nil || o.ExternalWriteback.Payload.Artifacts[0].Label != "log" {
+		t.Fatalf("label not decoded: %+v %v", o, err)
+	}
+	// The pre-fix key is no longer part of the contract; strict decoding rejects it.
+	if _, err := contract.DecodeOutbound([]byte(strings.Replace(writebackJSON, `"label": "log"`, `"name": "log"`, 1))); err == nil {
+		t.Fatal(`artifact with the non-normative "name" key accepted`)
 	}
 }

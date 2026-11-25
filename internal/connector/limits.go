@@ -71,6 +71,19 @@ func newBreaker(cfg contract.CircuitBreakerConfig) *breaker {
 	return &breaker{cfg: cfg, state: contract.CircuitClosed}
 }
 
+// restore seeds the breaker from the state Core persisted for the connection.
+// changedAtMs is when that state last changed (unix ms, Core's clock); an open
+// circuit's cooldown runs from then. An unknown state is treated as closed.
+func (b *breaker) restore(h contract.ConnectionHealth, changedAtMs int64) {
+	if !h.CircuitState.Valid() {
+		return
+	}
+	b.state, b.failures, b.lastErr = h.CircuitState, h.ConsecutiveFailures, h.LastError
+	if h.CircuitState == contract.CircuitOpen {
+		b.openedAt = time.UnixMilli(changedAtMs)
+	}
+}
+
 // allow reports whether an attempt may start now, moving open -> half_open when
 // the cooldown has elapsed. A half_open breaker admits one probe at a time; the
 // worker is sequential, so every call between outcomes is that one probe.

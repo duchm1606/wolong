@@ -448,20 +448,32 @@ func (b *builder) hosts() ([]Host, error) {
 	return out, rs.Err()
 }
 
-// liveOutbox restricts an outbox alias to deliveries that still matter: the
-// decision is open AND still at the revision the delivery was written for,
-// exactly the set engine.PendingDeliveries serves. Closing or amending a
-// decision therefore clears its backlog, any delivery_uncertain degradation
-// and any lastError that came from it.
-const liveOutbox = `o.intent_type='DecisionDelivery' AND EXISTS (SELECT 1 FROM decisions d WHERE d.decision_id=o.decision_id AND d.status='open' AND d.revision=o.decision_revision)`
+// liveOutbox restricts an outbox alias to deliveries that still matter.
+//
+//   - A DecisionDelivery is live while its decision is open AND still at the
+//     revision the delivery was written for, exactly the set
+//     engine.PendingDeliveries serves. Closing or amending a decision therefore
+//     clears its backlog, any delivery_uncertain degradation and any lastError
+//     that came from it.
+//   - An ExternalWriteback is live unless it is an upsert_status_card that a
+//     newer card of the same task on the same connection replaced (latest wins,
+//     as in Core's claim). A writeback that failed or was parked stays live
+//     until it is delivered: nothing else resolves it, so it must stay visible.
+const liveOutbox = `((o.intent_type='DecisionDelivery' AND EXISTS (SELECT 1 FROM decisions d WHERE d.decision_id=o.decision_id AND d.status='open' AND d.revision=o.decision_revision))
+	OR (o.intent_type='ExternalWriteback' AND NOT (json_extract(o.payload,'$.action')='upsert_status_card' AND o.rowid < COALESCE((SELECT MAX(n.rowid) FROM outbox n
+		WHERE n.connection_id=o.connection_id AND n.task_id=o.task_id AND n.intent_type='ExternalWriteback' AND json_extract(n.payload,'$.action')='upsert_status_card'),0))))`
 
 // undelivered is true for an outbox alias whose key has no delivered receipt.
 // delivered is terminal, so such a key never counts as uncertain or errored.
 const undelivered = `NOT EXISTS (SELECT 1 FROM delivery_receipts d WHERE d.delivery_key=o.delivery_key AND d.connection_id=o.connection_id AND d.status='delivered')`
 
+// pending is a live, undelivered outbox row that is still queued: not terminal,
+// so a worker may yet claim it. A parked or permanently failed row is not queued.
+const pending = `(o.intent_type='DecisionDelivery' OR o.terminal=0)`
+
 func (b *builder) connections(inScope func(string) bool) ([]Connection, int, error) {
 	rs, err := b.tx.QueryContext(b.ctx, `SELECT c.connection_id, c.connector_type, c.project_id, c.enabled, c.circuit_state,
-		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND `+undelivered+`),
+		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND `+undelivered+` AND `+pending+`),
 		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND `+undelivered+` AND (SELECT r.status FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key AND r.connection_id=o.connection_id ORDER BY r.receipt_id DESC LIMIT 1) IN ('delivery_uncertain','permanent_error')),
 		COALESCE((SELECT r.error FROM delivery_receipts r JOIN outbox o ON o.delivery_key=r.delivery_key AND o.connection_id=r.connection_id
 			WHERE r.connection_id=c.connection_id AND r.error IS NOT NULL AND `+liveOutbox+` AND `+undelivered+` ORDER BY r.receipt_id DESC LIMIT 1),'')
@@ -494,26 +506,82 @@ func (b *builder) connections(inScope func(string) bool) ([]Connection, int, err
 	return out, total, rs.Err()
 }
 
+// alerts lists the alerts that are still true. delivery_uncertain,
+// circuit_open and no_fallback_channel are raised once, when the trouble starts;
+// they stop being shown once the condition they describe has resolved, so a
+// recovered system never prints a stale alert next to a healthy connection.
 func (b *builder) alerts(inScope func(string) bool) ([]Alert, error) {
 	rs, err := b.tx.QueryContext(b.ctx, `SELECT alert_id, COALESCE(project_id,''), severity, kind, subject_id, message, created_at FROM alerts ORDER BY created_at DESC, alert_id LIMIT 200`)
 	if err != nil {
 		return nil, err
 	}
-	defer rs.Close()
-	out := []Alert{}
+	var list []Alert
+	var projects []string
 	for rs.Next() {
 		var a Alert
 		var project string
 		if err := rs.Scan(&a.AlertID, &project, &a.Severity, &a.Kind, &a.SubjectID, &a.Message, &a.CreatedAt); err != nil {
+			rs.Close()
 			return nil, err
 		}
-		if project != "" && !inScope(project) {
+		list = append(list, a)
+		projects = append(projects, project)
+	}
+	rs.Close()
+	if err := rs.Err(); err != nil {
+		return nil, err
+	}
+	out := []Alert{}
+	for i, a := range list {
+		if projects[i] != "" && !inScope(projects[i]) {
 			continue
 		}
-		out = append(out, a)
+		live, err := b.alertLive(a)
+		if err != nil {
+			return nil, err
+		}
+		if live {
+			out = append(out, a)
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
-	return out, rs.Err()
+	return out, nil
+}
+
+// alertLive reports whether the condition an alert describes still holds.
+// Kinds without a recovery notion (and subjects that no longer resolve) stay.
+//
+//   - delivery_uncertain (subject: the delivery key): resolved once the key has
+//     a delivered receipt, once its DecisionDelivery's decision closed or moved
+//     to a newer revision, or once a status card was replaced by a newer one.
+//   - circuit_open (subject: <connectionId>@<unix ms>): resolved once the
+//     connection's circuit is closed again.
+//   - no_fallback_channel (subject: the primary delivery key): resolved once the
+//     decision closed or moved on, or a fallback delivery exists for the revision.
+func (b *builder) alertLive(a Alert) (bool, error) {
+	switch a.Kind {
+	case "delivery_uncertain":
+		var rows, live int
+		err := b.tx.QueryRowContext(b.ctx, `SELECT COUNT(*), COALESCE(SUM(`+liveOutbox+` AND `+undelivered+`),0) FROM outbox o WHERE o.delivery_key=?`, a.SubjectID).Scan(&rows, &live)
+		return rows == 0 || live > 0, err
+	case "circuit_open":
+		conn := a.SubjectID
+		if i := strings.LastIndexByte(conn, '@'); i >= 0 {
+			conn = conn[:i]
+		}
+		var state string
+		err := b.tx.QueryRowContext(b.ctx, `SELECT circuit_state FROM connections WHERE connection_id=?`, conn).Scan(&state)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil
+		}
+		return state != string(contract.CircuitClosed), err
+	case "no_fallback_channel":
+		var rows, live int
+		err := b.tx.QueryRowContext(b.ctx, `SELECT COUNT(*), COALESCE(SUM(`+liveOutbox+` AND NOT EXISTS (SELECT 1 FROM outbox f WHERE f.decision_id=o.decision_id AND f.decision_revision=o.decision_revision AND f.delivery_role='fallback')),0)
+			FROM outbox o WHERE o.delivery_key=?`, a.SubjectID).Scan(&rows, &live)
+		return rows == 0 || live > 0, err
+	}
+	return true, nil
 }
 
 func (b *builder) recentEvents(taskID string) ([]Event, error) {

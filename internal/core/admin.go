@@ -359,6 +359,9 @@ func (e *Engine) AdmitSeat(ctx context.Context, taskID, driverID string, a harne
 //   - permanent_error closes the row (no more attempts; fallback may follow);
 //     retryable_error and delivery_uncertain release the claim and schedule
 //     the next attempt after the backoff.
+//   - A delivery_uncertain receipt flagged RetriesStopped on an ExternalWriteback
+//     parks the row (terminal): the connector refused a blind retry, so Core
+//     must not lease it again. The receipt and the alert remain.
 func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) error {
 	if r.SchemaVersion != contract.SchemaVersion || r.DeliveryKey == "" || r.ConnectionID == "" || !r.Status.Valid() {
 		return invalid("bad_receipt", "schemaVersion, deliveryKey, connectionId and a valid status are required")
@@ -372,9 +375,9 @@ func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) 
 		if !attemptedAt.IsZero() {
 			attempted = attemptedAt.UnixMilli()
 		}
-		var project string
+		var project, intentType string
 		var attempts int
-		err := t.tx.QueryRowContext(t.ctx, `SELECT c.project_id, o.attempt_count FROM outbox o JOIN connections c ON c.connection_id=o.connection_id WHERE o.delivery_key=? AND o.connection_id=?`, r.DeliveryKey, r.ConnectionID).Scan(&project, &attempts)
+		err := t.tx.QueryRowContext(t.ctx, `SELECT c.project_id, o.attempt_count, o.intent_type FROM outbox o JOIN connections c ON c.connection_id=o.connection_id WHERE o.delivery_key=? AND o.connection_id=?`, r.DeliveryKey, r.ConnectionID).Scan(&project, &attempts, &intentType)
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound("unknown_delivery", "no outbox delivery %q on connection %q", r.DeliveryKey, r.ConnectionID)
 		}
@@ -414,7 +417,23 @@ func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) 
 			if _, err := t.tx.ExecContext(t.ctx, `UPDATE outbox SET terminal=1, claimed_at=NULL, claim_owner='', claim_expires_at=NULL WHERE delivery_key=?`, r.DeliveryKey); err != nil {
 				return err
 			}
+			if err := t.enqueueLateClosed(r.ConnectionID, r.DeliveryKey, r); err != nil {
+				return err
+			}
 		default:
+			if r.Status == contract.DeliveryUncertain && r.RetriesStopped && intentType == contract.IntentExternalWriteback {
+				// The connector refused a blind retry (neither idempotent nor
+				// reconcilable): park the intent. It is never claimed again, so
+				// receipts, events and attempts stop growing; the receipt and the
+				// alert below stay visible for reconciliation.
+				if _, err := t.tx.ExecContext(t.ctx, `UPDATE outbox SET terminal=1, claimed_at=NULL, claim_owner='', claim_expires_at=NULL WHERE delivery_key=?`, r.DeliveryKey); err != nil {
+					return err
+				}
+				if _, err := t.event("", project, "delivery.parked", fmt.Sprintf("%s parked after attempt %d: blind retries stopped, reconciliation needed", r.DeliveryKey, attempts), sys, "info", map[string]any{"deliveryKey": r.DeliveryKey, "attempts": attempts}); err != nil {
+					return err
+				}
+				break
+			}
 			next := t.now + t.e.backoff(attempts).Milliseconds()
 			if _, err := t.tx.ExecContext(t.ctx, `UPDATE outbox SET claimed_at=NULL, claim_owner='', claim_expires_at=NULL, next_attempt_at=MAX(next_attempt_at, ?) WHERE delivery_key=? AND terminal=0`, next, r.DeliveryKey); err != nil {
 				return err

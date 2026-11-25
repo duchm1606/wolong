@@ -42,7 +42,8 @@ func runWorker(args []string, globals globalOptions, stdout, stderr io.Writer) i
 	adapterName := fs.String("adapter", "fake", "platform adapter; only the local isolated \"fake\" adapter exists")
 	script := fs.String("fake-script", "delivered", "fake adapter outcomes in order, last repeating: delivered, retryable_error, rate_limited, permanent_error, delivery_uncertain, timeout, hang, panic")
 	poll := fs.Duration("poll-interval", connector.DefaultPollInterval, "idle wait between claim polls")
-	claimTTL := fs.Duration("claim-ttl", connector.DefaultClaimTTL, "how long a claimed delivery stays leased to this worker; Core reports it delivery_uncertain if no receipt arrives in time")
+	claimTTL := fs.Duration("claim-ttl", connector.DefaultClaimTTL, "how long a claimed delivery stays leased to this worker; Core reports it delivery_uncertain if no receipt arrives in time; must exceed --attempt-timeout")
+	attemptTimeout := fs.Duration("attempt-timeout", 0, fmt.Sprintf("bound on one platform call, after which the attempt is delivery_uncertain; must be shorter than --claim-ttl (default: %s, or 90%% of --claim-ttl when that is shorter)", connector.DefaultAttemptTimeout))
 	positional, err := parseInterspersed(fs, args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -64,6 +65,14 @@ func runWorker(args []string, globals globalOptions, stdout, stderr io.Writer) i
 	}
 	if *poll <= 0 || *claimTTL <= 0 {
 		fmt.Fprintln(stderr, "error: --poll-interval and --claim-ttl must be positive")
+		return 2
+	}
+	if *attemptTimeout < 0 {
+		fmt.Fprintln(stderr, "error: --attempt-timeout must not be negative")
+		return 2
+	}
+	if *attemptTimeout > 0 && *claimTTL <= *attemptTimeout {
+		fmt.Fprintf(stderr, "error: --claim-ttl (%s) must exceed --attempt-timeout (%s): a lease shorter than an attempt expires while the worker is still delivering\n", *claimTTL, *attemptTimeout)
 		return 2
 	}
 	if *adapterName != "fake" {
@@ -92,7 +101,7 @@ func runWorker(args []string, globals globalOptions, stdout, stderr io.Writer) i
 		}
 	}
 	pool, err := connector.NewPool(connector.PoolConfig{
-		Client: client, Connections: connections, PollInterval: *poll, ClaimTTL: *claimTTL,
+		Client: client, Connections: connections, PollInterval: *poll, ClaimTTL: *claimTTL, AttemptTimeout: *attemptTimeout,
 		NewAdapter: func(string) (connector.Adapter, error) { return fake.FromScript(*script) },
 		Logf:       func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) },
 	})

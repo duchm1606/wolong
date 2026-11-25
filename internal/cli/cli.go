@@ -70,7 +70,7 @@ Usage:
 Commands:
   serve --db PATH [--listen ADDR] [--bootstrap-local] [--expiry-interval D] [--decision-ttl D]
         [--outbound-sweep-interval D]
-  worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D]
+  worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D] [--attempt-timeout D]
   ps [--json|--view]
   why <taskId|decisionId>
   decide <decisionId> --choice <choiceId> [--rev N]
