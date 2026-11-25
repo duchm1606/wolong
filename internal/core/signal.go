@@ -70,7 +70,7 @@ func (e *Engine) IngestSignal(ctx context.Context, s contract.NormalizedSignal) 
 		return res, err
 	}
 	err := e.run(ctx, func(t *tc) error {
-		conn, err := t.connection(s.ConnectionID, "signal.ingest")
+		conn, err := t.ingressConnection(s.ConnectionID, "signal.ingest", s.SourceEventID)
 		if err != nil {
 			return err
 		}
@@ -269,8 +269,10 @@ func (t *tc) openTask(conn connection, s contract.NormalizedSignal, sys who, res
 	}
 	res.Created, res.TaskID, res.WriteAuthority, res.GateReason = true, taskID, grant, reason
 	if grant {
-		_, err := t.event(taskID, conn.ProjectID, "lease.granted", "Write lease granted by start gate (epoch 1)", sys, "ok", map[string]any{"reason": reason})
-		return err
+		if _, err := t.event(taskID, conn.ProjectID, "lease.granted", "Write lease granted by start gate (epoch 1)", sys, "ok", map[string]any{"reason": reason}); err != nil {
+			return err
+		}
+		return t.enqueueStatusCard(taskID)
 	}
 	// Fail closed: read-only task, one needs_decision, delivered via the outbox.
 	d := decisionSpec{
@@ -309,7 +311,9 @@ const (
 )
 
 // IngestChatTurn stores a conversational turn on the pull surface. It never
-// opens tasks and never touches decisions.
+// opens tasks and never touches decisions. Echoes of our own outbound messages
+// and self-bot turns are filtered exactly as IngestSignal filters them: they
+// are audited but never stored as human turns.
 func (e *Engine) IngestChatTurn(ctx context.Context, c contract.HumanChatTurn) (IngestResult, error) {
 	var res IngestResult
 	if c.SchemaVersion != contract.SchemaVersion || c.EnvelopeType != contract.EnvelopeHumanChatTurn {
@@ -325,7 +329,7 @@ func (e *Engine) IngestChatTurn(ctx context.Context, c contract.HumanChatTurn) (
 		return res, err
 	}
 	err := e.run(ctx, func(t *tc) error {
-		conn, err := t.connection(c.ConnectionID, "chat.ingest")
+		conn, err := t.ingressConnection(c.ConnectionID, "chat.ingest", c.SourceEventID)
 		if err != nil {
 			return err
 		}
@@ -336,6 +340,21 @@ func (e *Engine) IngestChatTurn(ctx context.Context, c contract.HumanChatTurn) (
 		if !fresh {
 			res.Duplicate = true
 			return nil
+		}
+		// A turn that is our own outbound message echoed back (a stored receipt's
+		// externalMessageId) or comes from the bot itself is never a human turn.
+		echo, err := t.matchesReceipt(conn.ID, c.ExternalMessageID, "")
+		if err != nil {
+			return err
+		}
+		if echo || c.Actor.IsSelfBot {
+			res.Observation, res.Echo = true, echo
+			kind, why := "chat.self_bot_filtered", "self-bot chat turn"
+			if echo {
+				kind, why = "chat.echo_filtered", "matched a stored DeliveryReceipt"
+			}
+			_, err := t.event("", conn.ProjectID, kind, fmt.Sprintf("Chat turn on %s not stored as a human turn (%s)", conn.ID, why), who{surface: SurfaceConnector, channel: conn.ID}, "info", map[string]any{"conversationKey": c.ConversationKey, "sourceEventId": c.SourceEventID})
+			return err
 		}
 		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO chat_turns(connection_id, source_event_id, conversation_key, external_actor_id, untrusted_text, at) VALUES (?,?,?,?,?,?)`,
 			c.ConnectionID, c.SourceEventID, c.ConversationKey, c.Actor.ExternalActorID, c.UntrustedText, t.now); err != nil {

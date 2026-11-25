@@ -222,8 +222,15 @@ type DecisionDelivery struct {
 
 // Delivery roles.
 const (
+	// RolePrimary is the actionable prompt on the project's primary decision channel.
 	RolePrimary = "primary"
-	RoleMirror  = "mirror"
+	// RoleMirror is a read-only status copy; it never closes a decision.
+	RoleMirror = "mirror"
+	// RoleFallback is an actionable prompt Core emits on a secondary connection
+	// when the primary delivery failed; it closes a decision like a primary one.
+	RoleFallback = "fallback"
+	// RoleWriteback is the outbox role of an ExternalWriteback (not a decision prompt).
+	RoleWriteback = "writeback"
 )
 
 // DeliveryReceipt is the connector's record of an outbound attempt.

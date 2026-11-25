@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
 )
@@ -152,6 +151,9 @@ func (t *tc) openDecision(d decisionSpec, w who) (string, error) {
 	if err := t.enqueueDeliveries(id, 1, d.ProjectID, d.TaskID, d.Escalation, d.Tier, expires, false); err != nil {
 		return "", err
 	}
+	if err := t.enqueueStatusCard(d.TaskID); err != nil {
+		return "", err
+	}
 	return id, nil
 }
 
@@ -168,20 +170,16 @@ func (t *tc) enqueueDeliveries(decisionID string, rev int, projectID, taskID str
 	if err != nil {
 		return err
 	}
-	rows, err := t.tx.QueryContext(t.ctx, `SELECT connection_id, external_tenant_id, primary_decision_channel FROM connections
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT connection_id, external_tenant_id, target_channel_id, target_thread_id, primary_decision_channel FROM connections
 		WHERE project_id=? AND enabled=1 AND (primary_decision_channel=1 OR mirror_decision_status=1) ORDER BY connection_id`, projectID)
 	if err != nil {
 		return err
 	}
-	type target struct {
-		conn, tenant string
-		primary      bool
-	}
-	var targets []target
+	var targets []deliveryTarget
 	for rows.Next() {
-		var tg target
+		var tg deliveryTarget
 		var p int
-		if err := rows.Scan(&tg.conn, &tg.tenant, &p); err != nil {
+		if err := rows.Scan(&tg.conn, &tg.tenant, &tg.channel, &tg.thread, &p); err != nil {
 			rows.Close()
 			return err
 		}
@@ -192,23 +190,17 @@ func (t *tc) enqueueDeliveries(decisionID string, rev int, projectID, taskID str
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	m := decisionMeta{ID: decisionID, TaskID: taskID, Rev: rev, Esc: esc, Tier: tier, Expires: expires}
 	hasPrimary := false
 	for _, tg := range targets {
 		role, key := contract.RoleMirror, fmt.Sprintf("del_%s_r%d_mirror_%s", decisionID, rev, tg.conn)
 		if tg.primary {
 			role, key, hasPrimary = contract.RolePrimary, fmt.Sprintf("del_%s_r%d_primary", decisionID, rev), true
 		}
-		// The ledger records no per-channel metadata beyond the connection's bound
-		// external tenant, so that is the destination the connector routes within.
-		intent := contract.DecisionDelivery{
-			SchemaVersion: contract.SchemaVersion, IntentType: "DecisionDelivery", DeliveryKey: key, ConnectionID: tg.conn, DeliveryRole: role,
-			DecisionID: decisionID, DecisionRevision: rev, TaskID: taskID, EscalationKind: esc, AuthorityTier: tier,
-			Summary: r.Summary, Evidence: r.Evidence, Choices: r.Choices, DefaultChoiceID: r.Default, CostOfWaiting: r.Cost,
-			ExpiresAt: time.UnixMilli(expires).UTC().Format(time.RFC3339), IsRetry: retry,
-			PortalURL: t.e.portal + "/v1/decisions/" + decisionID, Target: &contract.Target{ChannelID: tg.tenant},
-		}
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO outbox(delivery_key, connection_id, intent_type, delivery_role, decision_id, decision_revision, payload, created_at) VALUES (?,?,?,?,?,?,?,?)`,
-			key, tg.conn, intent.IntentType, role, decisionID, rev, mustJSON(intent), t.now); err != nil {
+		// The destination is the connection's explicit target channel/thread, or
+		// its bound external tenant when none is configured.
+		intent := t.deliveryIntent(m, r, role, key, tg, retry)
+		if _, err := t.insertOutbox(key, tg.conn, intent.IntentType, role, &decisionID, &rev, taskID, intent, false); err != nil {
 			return err
 		}
 	}
@@ -454,10 +446,16 @@ func (t *tc) applyClosure(d decisionRow, choiceID string, w who) error {
 		return err
 	}
 	if open == 0 {
-		_, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', updated_at=? WHERE task_id=? AND status IN ('parked_needs_decision','parked_blocked')`, t.now, d.TaskID)
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', updated_at=? WHERE task_id=? AND status IN ('parked_needs_decision','parked_blocked')`, t.now, d.TaskID); err != nil {
+			return err
+		}
+	}
+	// Same transaction as the closure: mirrors learn the decision is closed and
+	// the origin's status card follows the task.
+	if err := t.enqueueMirrorClosed(d, choiceID, w); err != nil {
 		return err
 	}
-	return nil
+	return t.enqueueStatusCard(d.TaskID)
 }
 
 // ---- Connector reply ------------------------------------------------------
@@ -526,7 +524,7 @@ func (e *Engine) IngestDecisionReply(ctx context.Context, r contract.DecisionRep
 		return res, err
 	}
 	err := e.run(ctx, func(t *tc) error {
-		conn, err := t.connection(r.ConnectionID, "decision.reply")
+		conn, err := t.ingressConnection(r.ConnectionID, "decision.reply", r.SourceEventID)
 		if err != nil {
 			return err
 		}
@@ -621,14 +619,19 @@ func (e *Engine) IngestDecisionReply(ctx context.Context, r contract.DecisionRep
 }
 
 // requireActionableDelivery is the gate every closing reply passes, structured
-// or free text: the reply must arrive on the project's primary decision channel
-// and carry the deliveryKey of the decision's CURRENT revision primary delivery.
-// Mirror channels are read-only, a key from an older revision is stale, and a
-// closing reply without a key proves no delivery at all; each fails closed and
-// is recorded.
+// or free text: the reply must carry the deliveryKey of the decision's CURRENT
+// revision actionable delivery on the connection that received it: the primary
+// prompt on the project's primary decision channel, or a fallback prompt Core
+// emitted on a secondary connection when the primary failed. Mirror channels
+// are read-only, a key from an older revision is stale, and a closing reply
+// without a key proves no delivery at all; each fails closed and is recorded.
 func (t *tc) requireActionableDelivery(d decisionRow, conn connection, r contract.DecisionReply, w who) error {
-	if !conn.Primary {
-		return t.deny(d.TaskID, d.ProjectID, w, "decision.reply", "delivery_not_actionable", "mirror deliveries are read-only; only the primary decision channel can close")
+	role, err := t.deliveryRole(r.DeliveryKey, d.ID, conn.ID)
+	if err != nil {
+		return err
+	}
+	if !conn.Primary && role != contract.RoleFallback {
+		return t.deny(d.TaskID, d.ProjectID, w, "decision.reply", "delivery_not_actionable", "mirror deliveries are read-only; only the primary decision channel (or a fallback prompt) can close")
 	}
 	if r.DeliveryKey == "" {
 		return t.conflict(d.TaskID, d.ProjectID, w, "decision.reply", "missing_delivery_key", "closing requires the deliveryKey of the current primary prompt")
@@ -636,10 +639,25 @@ func (t *tc) requireActionableDelivery(d decisionRow, conn connection, r contrac
 	return t.checkDeliveryKey(d, conn, r, w, true)
 }
 
+// deliveryRole returns the role of a decision prompt key on a connection, or ""
+// when the key does not name a delivery of this decision on this connection.
+func (t *tc) deliveryRole(key, decisionID, connID string) (string, error) {
+	if key == "" {
+		return "", nil
+	}
+	var role string
+	err := t.tx.QueryRowContext(t.ctx, `SELECT delivery_role FROM outbox WHERE delivery_key=? AND decision_id=? AND connection_id=?`, key, decisionID, connID).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return role, err
+}
+
 // checkDeliveryKey enforces that a reply targets the decision's current
 // revision on the connection that actually prompted. A non-strict check
 // (free text that cannot close) only requires the key to belong to this
-// decision on this connection.
+// decision on this connection. A strict check additionally requires the
+// current revision and an actionable role (primary or fallback, never mirror).
 func (t *tc) checkDeliveryKey(d decisionRow, conn connection, r contract.DecisionReply, w who, strict bool) error {
 	var decID string
 	var rev int
@@ -658,7 +676,7 @@ func (t *tc) checkDeliveryKey(d decisionRow, conn connection, r contract.Decisio
 		return t.conflict(d.TaskID, d.ProjectID, w, "decision.reply", "stale_delivery_key",
 			fmt.Sprintf("deliveryKey belongs to revision %d; current revision is %d", rev, d.Revision))
 	}
-	if role != contract.RolePrimary {
+	if role != contract.RolePrimary && role != contract.RoleFallback {
 		return t.deny(d.TaskID, d.ProjectID, w, "decision.reply", "delivery_not_actionable", "mirror deliveries are read-only")
 	}
 	return nil

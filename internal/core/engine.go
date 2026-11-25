@@ -40,6 +40,13 @@ type Options struct {
 	// portalUrl (as <base>/v1/decisions/<decisionId>). Defaults to
 	// DefaultPortalBaseURL.
 	PortalBaseURL string
+	// FallbackBefore is how long before a decision's expiresAt a still-failed
+	// primary delivery triggers a fallback delivery on a secondary connection.
+	// A permanent_error triggers it immediately regardless. Defaults to 1h.
+	FallbackBefore time.Duration
+	// RetryBackoff is the delay before attempt n+1 after attempt n (n>=1)
+	// failed. Defaults to 5s doubling per attempt, capped at 5m.
+	RetryBackoff func(attempt int) time.Duration
 }
 
 // DefaultPortalBaseURL is the local daemon's default listen address.
@@ -52,7 +59,27 @@ type Engine struct {
 	hr  *harness.Registry
 	ttl time.Duration
 	// portal is the normalized portal base URL (no trailing slash).
-	portal string
+	portal         string
+	fallbackBefore time.Duration
+	backoff        func(attempt int) time.Duration
+}
+
+// DefaultFallbackBefore is the default pre-expiry fallback threshold.
+const DefaultFallbackBefore = time.Hour
+
+// defaultBackoff doubles from 5s per failed attempt, capped at 5 minutes.
+func defaultBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	d := 5 * time.Second
+	for i := 1; i < attempt && d < 5*time.Minute; i++ {
+		d *= 2
+	}
+	if d > 5*time.Minute {
+		d = 5 * time.Minute
+	}
+	return d
 }
 
 // New builds an Engine over an open store.
@@ -66,6 +93,13 @@ func New(st *store.Store, o Options) *Engine {
 	}
 	if e.portal == "" {
 		e.portal = DefaultPortalBaseURL
+	}
+	e.fallbackBefore, e.backoff = o.FallbackBefore, o.RetryBackoff
+	if e.fallbackBefore <= 0 {
+		e.fallbackBefore = DefaultFallbackBefore
+	}
+	if e.backoff == nil {
+		e.backoff = defaultBackoff
 	}
 	return e
 }
@@ -183,9 +217,8 @@ type connection struct {
 	Enabled, Primary, Mirror    bool
 }
 
-// connection loads an enabled connection. A disabled connection is a recorded
-// denial (action names the attempted operation), not a silent drop.
-func (t *tc) connection(id, action string) (connection, error) {
+// loadConnection loads a connection whether or not it is enabled.
+func (t *tc) loadConnection(id string) (connection, error) {
 	var c connection
 	var en, pr, mi int
 	err := t.tx.QueryRowContext(t.ctx, `SELECT connection_id, connector_type, project_id, external_tenant_id, enabled, primary_decision_channel, mirror_decision_status
@@ -197,10 +230,49 @@ func (t *tc) connection(id, action string) (connection, error) {
 		return c, err
 	}
 	c.Enabled, c.Primary, c.Mirror = en == 1, pr == 1, mi == 1
-	if !c.Enabled {
-		return c, t.deny("", c.ProjectID, who{surface: SurfaceConnector, channel: id}, action, "connection_disabled", fmt.Sprintf("connection %q is disabled", id))
-	}
 	return c, nil
+}
+
+// ingressConnection loads the enabled connection an inbound envelope arrived
+// on. A disabled connection is a recorded denial attributed to the connector
+// (action names the attempted operation), written ONCE per (connectionId,
+// sourceEventId): a connector retrying the same event gets the same denial
+// without appending another audit row. The event is deliberately not claimed
+// in the ingress ledger, so it is processed normally once the connection is
+// re-enabled.
+func (t *tc) ingressConnection(id, action, sourceEventID string) (connection, error) {
+	c, err := t.loadConnection(id)
+	if err != nil || c.Enabled {
+		return c, err
+	}
+	msg := fmt.Sprintf("connection %q is disabled", id)
+	res, err := t.tx.ExecContext(t.ctx, `INSERT OR IGNORE INTO ingress_denials(connection_id, source_event_id, denied_at) VALUES (?,?,?)`, id, sourceEventID, t.now)
+	if err != nil {
+		return c, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return c, &Error{Kind: KindDenied, Code: "connection_disabled", Message: msg} // already audited: not persisted again
+	}
+	return c, t.deny("", c.ProjectID, who{surface: SurfaceConnector, channel: id}, action, "connection_disabled", msg)
+}
+
+// operatorConnection loads a connection for an Operator API caller. The caller
+// is authorized for tier in the connection's project BEFORE the disabled check,
+// so a denial on a disabled connection is attributed to the operator, not to
+// the connector.
+func (t *tc) operatorConnection(id string, c Caller, tier contract.AuthorityTier, action string) (connection, who, error) {
+	conn, err := t.loadConnection(id)
+	if err != nil {
+		return conn, who{}, err
+	}
+	w, err := t.authorizeTier(c, conn.ProjectID, "", tier, action)
+	if err != nil {
+		return conn, w, err
+	}
+	if !conn.Enabled {
+		return conn, w, t.deny("", conn.ProjectID, w, action, "connection_disabled", fmt.Sprintf("connection %q is disabled", id))
+	}
+	return conn, w, nil
 }
 
 // principal is a ledger principal; kind is authoritative.

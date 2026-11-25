@@ -23,7 +23,21 @@ type ConnectionBinding struct {
 	Enabled                bool
 	PrimaryDecisionChannel bool
 	MirrorDecisionStatus   bool
+	// Optional outbound settings; nil leaves the stored value unchanged on
+	// update and uses the default on create. TargetChannelID "" (non-nil)
+	// clears the explicit target so routing falls back to ExternalTenantID.
+	TargetChannelID *string
+	TargetThreadID  *string
+	RateLimit       *contract.RateLimitConfig
+	CircuitBreaker  *contract.CircuitBreakerConfig
 }
+
+// Defaults for a connection created without explicit outbound settings
+// (they mirror the 0002_outbound.sql column defaults).
+var (
+	DefaultRateLimit      = contract.RateLimitConfig{RPM: 60, Burst: 10}
+	DefaultCircuitBreaker = contract.CircuitBreakerConfig{ConsecutiveFailures: 5, CooldownSec: 120}
+)
 
 // BindConnection creates or updates a binding. Creating, enabling or
 // designating a primary decision channel is a Loosen: a human principal
@@ -32,6 +46,12 @@ type ConnectionBinding struct {
 func (e *Engine) BindConnection(ctx context.Context, c Caller, b ConnectionBinding) error {
 	if b.ConnectionID == "" || b.ConnectorType == "" || b.ProjectID == "" || b.ExternalTenantID == "" {
 		return invalid("missing_fields", "connectionId, connectorType, projectId and externalTenantId are required")
+	}
+	if b.RateLimit != nil && !b.RateLimit.Valid() {
+		return invalid("bad_rate_limit", "rateLimit.rpm and rateLimit.burst must be positive")
+	}
+	if b.CircuitBreaker != nil && !b.CircuitBreaker.Valid() {
+		return invalid("bad_circuit_breaker", "circuitBreaker.consecutiveFailures and circuitBreaker.cooldownSec must be positive")
 	}
 	return e.run(ctx, func(t *tc) error {
 		w, err := t.authorizeTier(c, b.ProjectID, "", contract.TierPolicyLoosen, "connection.bind")
@@ -68,9 +88,48 @@ func (e *Engine) BindConnection(ctx context.Context, c Caller, b ConnectionBindi
 		if err != nil {
 			return err
 		}
+		if err := t.applyOutboundSettings(b); err != nil {
+			return err
+		}
 		_, err = t.event("", b.ProjectID, "connection.bound", fmt.Sprintf("Connection %s bound (enabled=%v primary=%v)", b.ConnectionID, b.Enabled, b.PrimaryDecisionChannel), w, "ok", map[string]any{"connectionId": b.ConnectionID})
 		return err
 	})
+}
+
+// applyOutboundSettings writes the optional routing, rate-limit and breaker
+// settings of a binding; nil fields are left untouched.
+func (t *tc) applyOutboundSettings(b ConnectionBinding) error {
+	set := func(col string, v any) error {
+		_, err := t.tx.ExecContext(t.ctx, `UPDATE connections SET `+col+`=? WHERE connection_id=?`, v, b.ConnectionID)
+		return err
+	}
+	if b.TargetChannelID != nil {
+		if err := set("target_channel_id", *b.TargetChannelID); err != nil {
+			return err
+		}
+	}
+	if b.TargetThreadID != nil {
+		if err := set("target_thread_id", *b.TargetThreadID); err != nil {
+			return err
+		}
+	}
+	if b.RateLimit != nil {
+		if err := set("rate_limit_rpm", b.RateLimit.RPM); err != nil {
+			return err
+		}
+		if err := set("rate_burst", b.RateLimit.Burst); err != nil {
+			return err
+		}
+	}
+	if b.CircuitBreaker != nil {
+		if err := set("cb_consecutive_failures", b.CircuitBreaker.ConsecutiveFailures); err != nil {
+			return err
+		}
+		if err := set("cb_cooldown_sec", b.CircuitBreaker.CooldownSec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // BindIdentity links an external account on a connection to a principal. It
@@ -84,11 +143,7 @@ func (e *Engine) BindIdentity(ctx context.Context, c Caller, connectionID, exter
 		return invalid("missing_fields", "connectionId, externalActorId and principalId are required")
 	}
 	return e.run(ctx, func(t *tc) error {
-		conn, err := t.connection(connectionID, "identity.bind")
-		if err != nil {
-			return err
-		}
-		w, err := t.authorizeTier(c, conn.ProjectID, "", contract.TierPolicyLoosen, "identity.bind")
+		conn, w, err := t.operatorConnection(connectionID, c, contract.TierPolicyLoosen, "identity.bind")
 		if err != nil {
 			return err
 		}
@@ -137,6 +192,59 @@ func (e *Engine) BindIdentity(ctx context.Context, c Caller, connectionID, exter
 		}
 		// Re-binding the same principal is idempotent: the original binding row stands.
 		_, err = t.event("", conn.ProjectID, "identity.bound", fmt.Sprintf("Bound external actor %s on %s to %s", externalActorID, conn.ID, principalID), w, "ok", map[string]any{"connectionId": conn.ID, "externalActorId": externalActorID})
+		return err
+	})
+}
+
+// UnbindIdentity removes the binding of an external account on a connection,
+// so a binding_conflict can be cleared and the account re-bound cleanly. It is
+// a Loosen like BindIdentity: a human principal holding policy_loosen in the
+// connection's project AND in every project where the currently bound
+// principal holds grants (the binding lends the account all of them). An
+// absent binding is a no-op. Unbinding a disabled connection is allowed:
+// revoking authority never needs the connection to be live.
+func (e *Engine) UnbindIdentity(ctx context.Context, c Caller, connectionID, externalActorID string) error {
+	if connectionID == "" || externalActorID == "" {
+		return invalid("missing_fields", "connectionId and externalActorId are required")
+	}
+	return e.run(ctx, func(t *tc) error {
+		conn, err := t.loadConnection(connectionID)
+		if err != nil {
+			return err
+		}
+		w, err := t.authorizeTier(c, conn.ProjectID, "", contract.TierPolicyLoosen, "identity.unbind")
+		if err != nil {
+			return err
+		}
+		var bound string
+		err = t.tx.QueryRowContext(t.ctx, `SELECT principal_id FROM identity_bindings WHERE connector_type=? AND external_tenant_id=? AND external_actor_id=?`,
+			conn.Type, conn.Tenant, externalActorID).Scan(&bound)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		projects, err := t.grantedProjects(bound)
+		if err != nil {
+			return err
+		}
+		for _, p := range projects {
+			ok, err := t.grants(c.PrincipalID, p, contract.TierPolicyLoosen)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return t.deny("", conn.ProjectID, w, "identity.unbind", "cross_project_authority",
+					fmt.Sprintf("principal %s holds grants in project %s where the caller has no policy_loosen authority", bound, p))
+			}
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `DELETE FROM identity_bindings WHERE connector_type=? AND external_tenant_id=? AND external_actor_id=?`,
+			conn.Type, conn.Tenant, externalActorID); err != nil {
+			return err
+		}
+		_, err = t.event("", conn.ProjectID, "identity.unbound", fmt.Sprintf("Unbound external actor %s on %s from %s", externalActorID, conn.ID, bound), w, "ok",
+			map[string]any{"connectionId": conn.ID, "externalActorId": externalActorID, "principalId": bound})
 		return err
 	})
 }
@@ -240,7 +348,17 @@ func (e *Engine) AdmitSeat(ctx context.Context, taskID, driverID string, a harne
 }
 
 // RecordReceipt stores a connector's DeliveryReceipt. Receipts are what echo
-// filtering later matches against.
+// filtering later matches against, and they drive the outbox:
+//
+//   - Idempotent: a receipt for the same (connection, deliveryKey, status,
+//     attemptedAt) is a no-op, so a connector may safely re-post it.
+//   - delivered is terminal and monotonic: once a key has a delivered receipt
+//     the outbox row is closed, and a late retryable_error, permanent_error or
+//     delivery_uncertain receipt is stored for audit but never reopens the
+//     delivery, raises an alert, or downgrades the status.
+//   - permanent_error closes the row (no more attempts; fallback may follow);
+//     retryable_error and delivery_uncertain release the claim and schedule
+//     the next attempt after the backoff.
 func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) error {
 	if r.SchemaVersion != contract.SchemaVersion || r.DeliveryKey == "" || r.ConnectionID == "" || !r.Status.Valid() {
 		return invalid("bad_receipt", "schemaVersion, deliveryKey, connectionId and a valid status are required")
@@ -255,10 +373,15 @@ func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) 
 			attempted = attemptedAt.UnixMilli()
 		}
 		var project string
-		err := t.tx.QueryRowContext(t.ctx, `SELECT c.project_id FROM outbox o JOIN connections c ON c.connection_id=o.connection_id WHERE o.delivery_key=? AND o.connection_id=?`, r.DeliveryKey, r.ConnectionID).Scan(&project)
+		var attempts int
+		err := t.tx.QueryRowContext(t.ctx, `SELECT c.project_id, o.attempt_count FROM outbox o JOIN connections c ON c.connection_id=o.connection_id WHERE o.delivery_key=? AND o.connection_id=?`, r.DeliveryKey, r.ConnectionID).Scan(&project, &attempts)
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound("unknown_delivery", "no outbox delivery %q on connection %q", r.DeliveryKey, r.ConnectionID)
 		}
+		if err != nil {
+			return err
+		}
+		already, err := t.hasDelivered(r.DeliveryKey, r.ConnectionID)
 		if err != nil {
 			return err
 		}
@@ -266,16 +389,36 @@ func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) 
 		if r.Error != nil {
 			errText = *r.Error
 		}
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO delivery_receipts(delivery_key, connection_id, status, external_message_id, external_thread_id, attempted_at, error, recorded_at) VALUES (?,?,?,?,?,?,?,?)`,
-			r.DeliveryKey, r.ConnectionID, string(r.Status), r.ExternalMessageID, r.ExternalThreadID, attempted, errText, t.now); err != nil {
+		res, err := t.tx.ExecContext(t.ctx, `INSERT OR IGNORE INTO delivery_receipts(delivery_key, connection_id, status, external_message_id, external_thread_id, attempted_at, error, recorded_at) VALUES (?,?,?,?,?,?,?,?)`,
+			r.DeliveryKey, r.ConnectionID, string(r.Status), r.ExternalMessageID, r.ExternalThreadID, attempted, errText, t.now)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil // the same attempt was already recorded
+		}
+		sys := who{surface: SurfaceConnector, channel: r.ConnectionID}
+		if already && r.Status != contract.DeliveryDelivered {
+			_, err := t.event("", project, "delivery.receipt_late", fmt.Sprintf("%s %s after delivered; ignored for status", r.DeliveryKey, r.Status), sys, "info", map[string]any{"status": r.Status})
 			return err
 		}
 		outcome := "ok"
 		if r.Status != contract.DeliveryDelivered {
 			outcome = "info"
 		}
-		if _, err := t.event("", project, "delivery.receipt", fmt.Sprintf("%s %s", r.DeliveryKey, r.Status), who{surface: SurfaceConnector, channel: r.ConnectionID}, outcome, map[string]any{"status": r.Status}); err != nil {
+		if _, err := t.event("", project, "delivery.receipt", fmt.Sprintf("%s %s", r.DeliveryKey, r.Status), sys, outcome, map[string]any{"status": r.Status}); err != nil {
 			return err
+		}
+		switch r.Status {
+		case contract.DeliveryDelivered, contract.DeliveryPermanentError:
+			if _, err := t.tx.ExecContext(t.ctx, `UPDATE outbox SET terminal=1, claimed_at=NULL, claim_owner='', claim_expires_at=NULL WHERE delivery_key=?`, r.DeliveryKey); err != nil {
+				return err
+			}
+		default:
+			next := t.now + t.e.backoff(attempts).Milliseconds()
+			if _, err := t.tx.ExecContext(t.ctx, `UPDATE outbox SET claimed_at=NULL, claim_owner='', claim_expires_at=NULL, next_attempt_at=MAX(next_attempt_at, ?) WHERE delivery_key=? AND terminal=0`, next, r.DeliveryKey); err != nil {
+				return err
+			}
 		}
 		if r.Status == contract.DeliveryUncertain || r.Status == contract.DeliveryPermanentError {
 			return t.alert(project, "warn", "delivery_uncertain", r.DeliveryKey, fmt.Sprintf("Delivery %s is %s; reconciliation needed.", r.DeliveryKey, r.Status))
@@ -284,9 +427,97 @@ func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) 
 	})
 }
 
-// PendingDeliveries returns outbox DecisionDelivery intents for a connection
-// that still need delivering: the decision is open at that revision and no
-// delivered receipt exists. IsRetry is set when an attempt already happened.
+// hasDelivered reports whether a delivered receipt exists for the key.
+func (t *tc) hasDelivered(deliveryKey, connID string) (bool, error) {
+	var n int
+	err := t.tx.QueryRowContext(t.ctx, `SELECT EXISTS(SELECT 1 FROM delivery_receipts WHERE delivery_key=? AND connection_id=? AND status='delivered')`, deliveryKey, connID).Scan(&n)
+	return n == 1, err
+}
+
+// ConnectionSettings is what a connector worker needs to run one connection:
+// where to deliver and how hard it may push, plus the breaker state last reported.
+type ConnectionSettings struct {
+	ConnectionID  string
+	ConnectorType string
+	ProjectID     string
+	Enabled       bool
+	// TargetChannelID is the effective target channel (the bound external
+	// tenant when no explicit target is set); TargetThreadID may be empty.
+	TargetChannelID string
+	TargetThreadID  string
+	RateLimit       contract.RateLimitConfig
+	CircuitBreaker  contract.CircuitBreakerConfig
+	Health          contract.ConnectionHealth
+	// CircuitChangedAt is the unix-ms time CircuitState last changed (0 = never).
+	CircuitChangedAt int64
+}
+
+// ConnectionConfig returns the worker-facing settings of a connection,
+// including a disabled one (the worker needs to know it is disabled).
+func (e *Engine) ConnectionConfig(ctx context.Context, connID string) (ConnectionSettings, error) {
+	var c ConnectionSettings
+	var en int
+	var tenant, state string
+	err := e.st.DB().QueryRowContext(ctx, `SELECT connection_id, connector_type, project_id, enabled, external_tenant_id, target_channel_id, target_thread_id,
+		rate_limit_rpm, rate_burst, cb_consecutive_failures, cb_cooldown_sec, circuit_state, consecutive_failures, circuit_changed_at
+		FROM connections WHERE connection_id=?`, connID).Scan(&c.ConnectionID, &c.ConnectorType, &c.ProjectID, &en, &tenant, &c.TargetChannelID, &c.TargetThreadID,
+		&c.RateLimit.RPM, &c.RateLimit.Burst, &c.CircuitBreaker.ConsecutiveFailures, &c.CircuitBreaker.CooldownSec, &state, &c.Health.ConsecutiveFailures, &c.CircuitChangedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, notFound("unknown_connection", "connection %q is not bound", connID)
+	}
+	if err != nil {
+		return c, err
+	}
+	c.Enabled, c.Health.CircuitState = en == 1, contract.CircuitState(state)
+	if c.TargetChannelID == "" {
+		c.TargetChannelID = tenant
+	}
+	return c, nil
+}
+
+// ReportConnectionHealth persists the circuit-breaker state a connector worker
+// observed. A transition is recorded in the ledger; opening the circuit raises
+// a visible alert. A repeat of the stored state only refreshes the failure count.
+func (e *Engine) ReportConnectionHealth(ctx context.Context, connID string, h contract.ConnectionHealth) error {
+	if !h.CircuitState.Valid() {
+		return invalid("bad_circuit_state", "circuitState %q must be closed, open or half_open", h.CircuitState)
+	}
+	if h.ConsecutiveFailures < 0 {
+		return invalid("bad_failure_count", "consecutiveFailures must not be negative")
+	}
+	return e.run(ctx, func(t *tc) error {
+		conn, err := t.loadConnection(connID)
+		if err != nil {
+			return err
+		}
+		var prev string
+		if err := t.tx.QueryRowContext(t.ctx, `SELECT circuit_state FROM connections WHERE connection_id=?`, connID).Scan(&prev); err != nil {
+			return err
+		}
+		if prev == string(h.CircuitState) {
+			_, err := t.tx.ExecContext(t.ctx, `UPDATE connections SET consecutive_failures=? WHERE connection_id=?`, h.ConsecutiveFailures, connID)
+			return err
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE connections SET circuit_state=?, consecutive_failures=?, circuit_changed_at=? WHERE connection_id=?`,
+			string(h.CircuitState), h.ConsecutiveFailures, t.now, connID); err != nil {
+			return err
+		}
+		if _, err := t.event("", conn.ProjectID, "connection.circuit_changed", fmt.Sprintf("Connection %s circuit %s -> %s", connID, prev, h.CircuitState), who{surface: SurfaceConnector, channel: connID}, "info",
+			map[string]any{"from": prev, "to": h.CircuitState, "consecutiveFailures": h.ConsecutiveFailures, "lastError": h.LastError}); err != nil {
+			return err
+		}
+		if h.CircuitState == contract.CircuitOpen {
+			return t.alert(conn.ProjectID, "warn", "circuit_open", fmt.Sprintf("%s@%d", connID, t.now), fmt.Sprintf("Connection %s circuit opened after %d consecutive failures.", connID, h.ConsecutiveFailures))
+		}
+		return nil
+	})
+}
+
+// PendingDeliveries is a read-only peek at the outbox DecisionDelivery intents
+// for a connection that still need delivering (it claims nothing and ignores
+// backoff, leases and ExternalWriteback). Connector workers use ClaimOutbound.
+// A row is listed while its decision is open at that revision and no delivered
+// receipt exists; IsRetry is set when an attempt already happened.
 func (e *Engine) PendingDeliveries(ctx context.Context, connectionID string, limit int) ([]contract.DecisionDelivery, error) {
 	rows, err := e.st.DB().QueryContext(ctx, `SELECT o.payload, EXISTS(SELECT 1 FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key) FROM outbox o
 		JOIN decisions d ON d.decision_id=o.decision_id AND d.revision=o.decision_revision AND d.status='open'

@@ -324,9 +324,15 @@ func (b *builder) inbox(inScope func(string) bool, canRule func(string, contract
 }
 
 // decorateDelivery derives primaryChannel and deliveryStatus from the
-// current revision's primary outbox row and its latest receipt. Without a
-// fallback implementation, a permanent error is surfaced as
-// delivery_uncertain so a human sees it before expiry.
+// current revision's primary outbox row and its receipts:
+//
+//   - delivered is monotonic: once any delivered receipt exists the status is
+//     "delivered", whatever late receipts followed.
+//   - Otherwise a latest uncertain/permanent receipt reads "delivery_uncertain"
+//     so a human sees it before expiry, and anything else reads "pending".
+//   - A primary that is not delivered while Core has an active fallback
+//     delivery for this revision (queued, or delivered, and not itself
+//     permanently failed) reads "failed_fallback_active".
 func (b *builder) decorateDelivery(it *InboxItem) error {
 	var key, conn string
 	err := b.tx.QueryRowContext(b.ctx, `SELECT delivery_key, connection_id FROM outbox WHERE decision_id=? AND decision_revision=? AND delivery_role='primary'`, it.DecisionID, it.DecisionRevision).Scan(&key, &conn)
@@ -338,21 +344,66 @@ func (b *builder) decorateDelivery(it *InboxItem) error {
 		return err
 	}
 	it.PrimaryChannel = conn
-	var st string
-	err = b.tx.QueryRowContext(b.ctx, `SELECT status FROM delivery_receipts WHERE delivery_key=? ORDER BY receipt_id DESC LIMIT 1`, key).Scan(&st)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		it.DeliveryStatus = "pending"
-	case err != nil:
+	st, err := b.keyStatus(key)
+	if err != nil {
 		return err
-	case st == string(contract.DeliveryDelivered):
+	}
+	switch st {
+	case string(contract.DeliveryDelivered):
 		it.DeliveryStatus = "delivered"
-	case st == string(contract.DeliveryUncertain), st == string(contract.DeliveryPermanentError):
+		return nil
+	case string(contract.DeliveryUncertain), string(contract.DeliveryPermanentError):
 		it.DeliveryStatus = "delivery_uncertain"
 	default:
 		it.DeliveryStatus = "pending"
 	}
+	rows, err := b.tx.QueryContext(b.ctx, `SELECT delivery_key FROM outbox WHERE decision_id=? AND decision_revision=? AND delivery_role='fallback'`, it.DecisionID, it.DecisionRevision)
+	if err != nil {
+		return err
+	}
+	var fallbacks []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			rows.Close()
+			return err
+		}
+		fallbacks = append(fallbacks, k)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, k := range fallbacks {
+		fst, err := b.keyStatus(k)
+		if err != nil {
+			return err
+		}
+		if fst != string(contract.DeliveryPermanentError) {
+			it.DeliveryStatus = "failed_fallback_active"
+			break
+		}
+	}
 	return nil
+}
+
+// keyStatus is the effective receipt status of a delivery key: "delivered"
+// when any delivered receipt exists (terminal, monotonic), else the latest
+// receipt's status, else "" when nothing was recorded.
+func (b *builder) keyStatus(key string) (string, error) {
+	var n int
+	if err := b.tx.QueryRowContext(b.ctx, `SELECT EXISTS(SELECT 1 FROM delivery_receipts WHERE delivery_key=? AND status='delivered')`, key).Scan(&n); err != nil {
+		return "", err
+	}
+	if n == 1 {
+		return string(contract.DeliveryDelivered), nil
+	}
+	var st string
+	err := b.tx.QueryRowContext(b.ctx, `SELECT status FROM delivery_receipts WHERE delivery_key=? ORDER BY receipt_id DESC LIMIT 1`, key).Scan(&st)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return st, err
 }
 
 func (b *builder) amendments(decisionID string, rev int) ([]PendingAmendment, error) {
@@ -400,14 +451,20 @@ func (b *builder) hosts() ([]Host, error) {
 // liveOutbox restricts an outbox alias to deliveries that still matter: the
 // decision is open AND still at the revision the delivery was written for,
 // exactly the set engine.PendingDeliveries serves. Closing or amending a
-// decision therefore clears its backlog and any delivery_uncertain degradation.
+// decision therefore clears its backlog, any delivery_uncertain degradation
+// and any lastError that came from it.
 const liveOutbox = `o.intent_type='DecisionDelivery' AND EXISTS (SELECT 1 FROM decisions d WHERE d.decision_id=o.decision_id AND d.status='open' AND d.revision=o.decision_revision)`
 
+// undelivered is true for an outbox alias whose key has no delivered receipt.
+// delivered is terminal, so such a key never counts as uncertain or errored.
+const undelivered = `NOT EXISTS (SELECT 1 FROM delivery_receipts d WHERE d.delivery_key=o.delivery_key AND d.connection_id=o.connection_id AND d.status='delivered')`
+
 func (b *builder) connections(inScope func(string) bool) ([]Connection, int, error) {
-	rs, err := b.tx.QueryContext(b.ctx, `SELECT c.connection_id, c.connector_type, c.project_id, c.enabled,
-		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key AND r.status='delivered')),
-		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND (SELECT r.status FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key ORDER BY r.receipt_id DESC LIMIT 1) IN ('delivery_uncertain','permanent_error')),
-		COALESCE((SELECT r.error FROM delivery_receipts r WHERE r.connection_id=c.connection_id AND r.error IS NOT NULL ORDER BY r.receipt_id DESC LIMIT 1),'')
+	rs, err := b.tx.QueryContext(b.ctx, `SELECT c.connection_id, c.connector_type, c.project_id, c.enabled, c.circuit_state,
+		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND `+undelivered+`),
+		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND `+undelivered+` AND (SELECT r.status FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key AND r.connection_id=o.connection_id ORDER BY r.receipt_id DESC LIMIT 1) IN ('delivery_uncertain','permanent_error')),
+		COALESCE((SELECT r.error FROM delivery_receipts r JOIN outbox o ON o.delivery_key=r.delivery_key AND o.connection_id=r.connection_id
+			WHERE r.connection_id=c.connection_id AND r.error IS NOT NULL AND `+liveOutbox+` AND `+undelivered+` ORDER BY r.receipt_id DESC LIMIT 1),'')
 		FROM connections c ORDER BY c.connection_id`)
 	if err != nil {
 		return nil, 0, err
@@ -418,7 +475,7 @@ func (b *builder) connections(inScope func(string) bool) ([]Connection, int, err
 	for rs.Next() {
 		var c Connection
 		var en int
-		if err := rs.Scan(&c.ConnectionID, &c.ConnectorType, &c.ProjectID, &en, &c.QueueDepth, &c.DeliveryUncertain, &c.LastError); err != nil {
+		if err := rs.Scan(&c.ConnectionID, &c.ConnectorType, &c.ProjectID, &en, &c.CircuitState, &c.QueueDepth, &c.DeliveryUncertain, &c.LastError); err != nil {
 			return nil, 0, err
 		}
 		if !inScope(c.ProjectID) {
@@ -427,7 +484,7 @@ func (b *builder) connections(inScope func(string) bool) ([]Connection, int, err
 		c.Status = "healthy"
 		if en == 0 {
 			c.Status = "disabled"
-		} else if c.DeliveryUncertain > 0 {
+		} else if c.DeliveryUncertain > 0 || c.CircuitState == string(contract.CircuitOpen) || c.CircuitState == string(contract.CircuitHalfOpen) {
 			c.Status = "degraded"
 		}
 		c.AllowedActions = []string{}

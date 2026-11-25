@@ -446,7 +446,8 @@ func TestNoPrimaryChannelRaisesAlert(t *testing.T) {
 	must(t, v.E.BindConnection(bg, core.Caller{PrincipalID: Alice}, core.ConnectionBinding{ConnectionID: "conn_c", ConnectorType: "typeX", ProjectID: "proj_c", ExternalTenantID: "t", Enabled: true}))
 	r, err := v.E.IngestSignal(bg, v.Signal("conn_c", contract.WorkRequested, "issue", "C-1"))
 	must(t, err)
-	if v.Count(`SELECT COUNT(*) FROM alerts WHERE kind='no_primary_channel' AND subject_id=?`, r.DecisionID) != 1 || v.Count(`SELECT COUNT(*) FROM outbox`) != 0 {
+	// Milestone 2: the origin still gets a status-card ExternalWriteback, but no decision prompt exists.
+	if v.Count(`SELECT COUNT(*) FROM alerts WHERE kind='no_primary_channel' AND subject_id=?`, r.DecisionID) != 1 || v.Count(`SELECT COUNT(*) FROM outbox WHERE intent_type='DecisionDelivery'`) != 0 {
 		t.Fatal("a decision with nowhere to go must raise an alert")
 	}
 }

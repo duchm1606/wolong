@@ -146,10 +146,13 @@ type Host struct {
 
 // Connection is one connection binding's health.
 type Connection struct {
-	ConnectionID      string   `json:"connectionId"`
-	ConnectorType     string   `json:"connectorType"`
-	ProjectID         string   `json:"projectId"`
-	Status            string   `json:"status"`
+	ConnectionID  string `json:"connectionId"`
+	ConnectorType string `json:"connectorType"`
+	ProjectID     string `json:"projectId"`
+	Status        string `json:"status"`
+	// CircuitState is the breaker state the connection's worker last reported:
+	// closed, open or half_open. Open and half_open make Status "degraded".
+	CircuitState      string   `json:"circuitState"`
 	QueueDepth        int      `json:"queueDepth"`
 	DeliveryUncertain int      `json:"deliveryUncertainCount"`
 	LastError         string   `json:"lastError,omitempty"`
