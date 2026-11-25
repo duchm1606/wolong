@@ -371,12 +371,43 @@ func runDoctor(args []string, globals globalOptions, stdout, stderr io.Writer) i
 		healthy = false
 	} else {
 		fmt.Fprintf(stdout, "view: ok (principal %s, kind %s, version %d)\n", doc.Principal.PrincipalID, doc.Principal.PrincipalKind, doc.Version)
+		degraded := reportConnections(stdout, doc)
+		if len(degraded) > 0 {
+			fmt.Fprintf(stdout, "doctor: degraded (%s)\n", strings.Join(degraded, ", "))
+			return 1
+		}
 	}
 	if !healthy {
 		return 1
 	}
 	fmt.Fprintln(stdout, "doctor: ok")
 	return 0
+}
+
+// reportConnections prints the outbound health of every connection in the view
+// and the delivery alerts raised so far. It returns the connections that are
+// degraded: an open or half-open circuit, or deliveries stuck in
+// delivery_uncertain.
+func reportConnections(stdout io.Writer, doc viewpkg.Doc) []string {
+	fmt.Fprintf(stdout, "connections: %d\n", len(doc.Connections))
+	var degraded []string
+	for _, c := range doc.Connections {
+		lastError := "-"
+		if c.LastError != "" {
+			lastError = strconv.Quote(printable(c.LastError))
+		}
+		fmt.Fprintf(stdout, "connection %s (%s): status=%s circuitState=%s queueDepth=%d deliveryUncertainCount=%d lastError=%s\n",
+			printable(c.ConnectionID), printable(c.ConnectorType), printable(c.Status), printable(c.CircuitState), c.QueueDepth, c.DeliveryUncertain, lastError)
+		if c.Status == "degraded" {
+			degraded = append(degraded, c.ConnectionID)
+		}
+	}
+	for _, a := range doc.Alerts {
+		if a.Kind == "delivery_uncertain" || a.Kind == "circuit_open" || a.Kind == "no_fallback_channel" {
+			fmt.Fprintf(stdout, "alert %s [%s] %s: %s\n", printable(a.Kind), printable(a.Severity), printable(a.SubjectID), printable(a.Message))
+		}
+	}
+	return degraded
 }
 
 type ingestSignalResult struct {

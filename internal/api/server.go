@@ -2,9 +2,9 @@
 // ingress API. The two surfaces use disjoint credentials. Operator tokens map
 // to ledger principals (the principal kind is always loaded by Core from the
 // ledger, never trusted from a client) and are accepted only on /v1/view and
-// /v1/decisions/*. Connector tokens are bound to the connectionIds they may
-// speak for and are accepted only on /v1/ingress/*; neither kind of token is
-// honored on the other surface.
+// /v1/decisions/* and /v1/config/*. Connector tokens are bound to the
+// connectionIds they may speak for and are accepted only on /v1/ingress/* and
+// /v1/outbound/*; neither kind of token is honored on the other surface.
 package api
 
 import (
@@ -98,6 +98,12 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /v1/decisions/{decisionId}/amend", s.operatorOnly(s.handleAmend))
 	mux.HandleFunc("POST /v1/ingress/signals", s.connectorOnly(s.handleIngressSignal))
 	mux.HandleFunc("POST /v1/ingress/decision-replies", s.connectorOnly(s.handleIngressDecisionReply))
+	mux.HandleFunc("POST /v1/ingress/chat-turns", s.connectorOnly(s.handleIngressChatTurn))
+	mux.HandleFunc("POST /v1/outbound/claim", s.connectorOnly(s.handleOutboundClaim))
+	mux.HandleFunc("POST /v1/outbound/receipts", s.connectorOnly(s.handleOutboundReceipt))
+	mux.HandleFunc("POST /v1/outbound/health", s.connectorOnly(s.handleOutboundHealth))
+	mux.HandleFunc("GET /v1/outbound/connections/{connectionId}/config", s.connectorOnly(s.handleOutboundConfig))
+	mux.HandleFunc("POST /v1/config/identity-bindings/unbind", s.operatorOnly(s.handleUnbindIdentity))
 	s.mux = mux
 	return s, nil
 }

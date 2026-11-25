@@ -1,0 +1,109 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/duchoang/wolong/internal/connector"
+	"github.com/duchoang/wolong/internal/connector/fake"
+)
+
+// stringList is a repeatable, comma-splittable string flag.
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+
+func (l *stringList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*l = append(*l, part)
+		}
+	}
+	return nil
+}
+
+// runWorker is the connector worker pool as its own OS process. It imports no
+// Core or store package: it reaches the daemon only through /v1/outbound/*
+// with a connection-bound connector token.
+func runWorker(args []string, globals globalOptions, stdout, stderr io.Writer) int {
+	fs := newFlagSet("worker", stderr)
+	apiFlag, tokenFlag := addConnectionFlags(fs, globals)
+	var connections stringList
+	fs.Var(&connections, "connection", "connectionId to serve (repeatable or comma-separated)")
+	adapterName := fs.String("adapter", "fake", "platform adapter; only the local isolated \"fake\" adapter exists")
+	script := fs.String("fake-script", "delivered", "fake adapter outcomes in order, last repeating: delivered, retryable_error, rate_limited, permanent_error, delivery_uncertain, timeout, hang, panic")
+	poll := fs.Duration("poll-interval", connector.DefaultPollInterval, "idle wait between claim polls")
+	claimTTL := fs.Duration("claim-ttl", connector.DefaultClaimTTL, "how long a claimed delivery stays leased to this worker; Core reports it delivery_uncertain if no receipt arrives in time")
+	positional, err := parseInterspersed(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if len(positional) != 0 {
+		fmt.Fprintln(stderr, "error: worker does not accept positional arguments")
+		return 2
+	}
+	if len(connections) == 0 {
+		fmt.Fprintln(stderr, "error: worker requires at least one --connection")
+		return 2
+	}
+	if *tokenFlag == "" {
+		fmt.Fprintln(stderr, "error: worker requires a connector token (--token or WOLONG_TOKEN)")
+		return 2
+	}
+	if *poll <= 0 || *claimTTL <= 0 {
+		fmt.Fprintln(stderr, "error: --poll-interval and --claim-ttl must be positive")
+		return 2
+	}
+	if *adapterName != "fake" {
+		fmt.Fprintf(stderr, "error: unknown adapter %q (only the isolated \"fake\" adapter is available)\n", *adapterName)
+		return 2
+	}
+	if _, err := fake.FromScript(*script); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
+	}
+
+	client := connector.NewClient(*apiFlag, *tokenFlag, &http.Client{Timeout: 15 * time.Second})
+	// Fail fast when the credential or connection is wrong; a daemon that is
+	// merely not up yet is retried by the workers themselves.
+	for _, id := range connections {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := client.Config(ctx, id)
+		cancel()
+		var he *connector.HTTPError
+		if errors.As(err, &he) {
+			fmt.Fprintf(stderr, "error: connection %s: %v\n", id, err)
+			return 1
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "warning: connection %s: %v (will keep retrying)\n", id, err)
+		}
+	}
+	pool, err := connector.NewPool(connector.PoolConfig{
+		Client: client, Connections: connections, PollInterval: *poll, ClaimTTL: *claimTTL,
+		NewAdapter: func(string) (connector.Adapter, error) { return fake.FromScript(*script) },
+		Logf:       func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) },
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "wolong worker serving %s via %s adapter against %s\n", strings.Join(connections, ", "), *adapterName, client.Base())
+	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	pool.Run(signals)
+	fmt.Fprintln(stdout, "wolong worker stopped")
+	return 0
+}

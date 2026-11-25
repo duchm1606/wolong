@@ -39,6 +39,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "serve":
 		return runServe(args, stdout, stderr)
+	case "worker":
+		return runWorker(args, globals, stdout, stderr)
 	case "ps":
 		return runPS(args, globals, stdout, stderr)
 	case "why":
@@ -67,15 +69,19 @@ Usage:
 
 Commands:
   serve --db PATH [--listen ADDR] [--bootstrap-local] [--expiry-interval D] [--decision-ttl D]
+        [--outbound-sweep-interval D]
+  worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D]
   ps [--json|--view]
   why <taskId|decisionId>
   decide <decisionId> --choice <choiceId> [--rev N]
   doctor
   ingest-signal [--sample | --file PATH]
 
-ingest-signal authenticates with a connector token (the "connector" entry of
-wolong-local-tokens.json); every other command uses an Operator API token
-("human" or "service"). The two are not interchangeable.
+ingest-signal and worker authenticate with a connector token (the "connector"
+entry of wolong-local-tokens.json); every other command uses an Operator API
+token ("human" or "service"). The two are not interchangeable. worker is the
+connector worker pool: a separate process that talks to "wolong serve" over
+HTTP only.
 
 Connection flags may also follow the command. Defaults come from WOLONG_API
 (default http://127.0.0.1:7420) and WOLONG_TOKEN.

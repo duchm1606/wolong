@@ -346,14 +346,12 @@ func portalBaseURL(listenAddr string) string {
 	return "http://" + net.JoinHostPort(host, port)
 }
 
-// runExpirySweeps raises decision_expired for open decisions past their
-// expiresAt, once at start and then every interval, until ctx ends. It never
-// closes a decision and never applies defaultChoiceId; that is Core's invariant
-// and this loop only calls it.
-func runExpirySweeps(ctx context.Context, engine *core.Engine, interval time.Duration, stderr io.Writer) {
+// runSweeps calls fn once at start and then every interval until ctx ends,
+// reporting (never acting on) its errors.
+func runSweeps(ctx context.Context, name string, interval time.Duration, stderr io.Writer, fn func(context.Context) error) {
 	sweep := func() {
-		if _, err := engine.ExpireDecisions(ctx); err != nil && ctx.Err() == nil {
-			fmt.Fprintln(stderr, "error: expiry sweep:", err)
+		if err := fn(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(stderr, "error: %s sweep: %v\n", name, err)
 		}
 	}
 	sweep()
@@ -369,6 +367,28 @@ func runExpirySweeps(ctx context.Context, engine *core.Engine, interval time.Dur
 	}
 }
 
+// runExpirySweeps raises decision_expired for open decisions past their
+// expiresAt, once at start and then every interval, until ctx ends. It never
+// closes a decision and never applies defaultChoiceId; that is Core's invariant
+// and this loop only calls it.
+func runExpirySweeps(ctx context.Context, engine *core.Engine, interval time.Duration, stderr io.Writer) {
+	runSweeps(ctx, "expiry", interval, stderr, func(ctx context.Context) error {
+		_, err := engine.ExpireDecisions(ctx)
+		return err
+	})
+}
+
+// runOutboundSweeps is Core's outbound housekeeping on a timer: it turns a
+// connector claim that ran out without a receipt (a worker that died
+// mid-attempt) into delivery_uncertain and emits fallback deliveries for failed
+// primary prompts. The connector workers themselves are a separate process.
+func runOutboundSweeps(ctx context.Context, engine *core.Engine, interval time.Duration, stderr io.Writer) {
+	runSweeps(ctx, "outbound", interval, stderr, func(ctx context.Context) error {
+		_, err := engine.SweepOutbound(ctx)
+		return err
+	})
+}
+
 func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("serve", stderr)
 	dbPath := fs.String("db", "", "path to the SQLite ledger database")
@@ -376,6 +396,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	bootstrap := fs.Bool("bootstrap-local", false, "seed a local isolated project, connection, principals and token file")
 	expiryInterval := fs.Duration("expiry-interval", time.Minute, "how often open decisions are checked for expiry (raises decision_expired; never closes)")
 	decisionTTL := fs.Duration("decision-ttl", 0, "how long a decision stays open before it is flagged expired (default 24h)")
+	outboundInterval := fs.Duration("outbound-sweep-interval", 5*time.Second, "how often Core sweeps outbound deliveries (expired claims become delivery_uncertain; fallbacks are queued)")
 	positional, err := parseInterspersed(fs, args, "bootstrap-local")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -391,8 +412,8 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: serve requires --db")
 		return 2
 	}
-	if *expiryInterval <= 0 || *decisionTTL < 0 {
-		fmt.Fprintln(stderr, "error: --expiry-interval must be positive and --decision-ttl must not be negative")
+	if *expiryInterval <= 0 || *decisionTTL < 0 || *outboundInterval <= 0 {
+		fmt.Fprintln(stderr, "error: --expiry-interval and --outbound-sweep-interval must be positive and --decision-ttl must not be negative")
 		return 2
 	}
 	ln, err := net.Listen("tcp", *listen)
@@ -428,8 +449,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	// The sweeper stops before the store closes (defers run last-in first-out).
 	sweepCtx, stopSweeps := context.WithCancel(context.Background())
 	var sweeps sync.WaitGroup
-	sweeps.Add(1)
+	sweeps.Add(2)
 	go func() { defer sweeps.Done(); runExpirySweeps(sweepCtx, parts.engine, *expiryInterval, stderr) }()
+	go func() { defer sweeps.Done(); runOutboundSweeps(sweepCtx, parts.engine, *outboundInterval, stderr) }()
 	defer func() { stopSweeps(); sweeps.Wait() }()
 	select {
 	case <-signals.Done():
