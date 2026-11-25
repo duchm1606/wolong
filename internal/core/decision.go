@@ -75,7 +75,7 @@ type decisionSpec struct {
 	Supersedes        string
 }
 
-func validatePacket(summary string, evidence []string, choices []contract.Choice, def string) error {
+func validatePacket(esc contract.EscalationKind, summary string, evidence []string, choices []contract.Choice, def, cost string) error {
 	if strings.TrimSpace(summary) == "" {
 		return invalid("missing_summary", "a decision needs one answerable question")
 	}
@@ -84,6 +84,14 @@ func validatePacket(summary string, evidence []string, choices []contract.Choice
 	}
 	if len(choices) < 2 {
 		return invalid("too_few_choices", "a decision needs at least two structured choices")
+	}
+	if esc == contract.EscalationNeedsDecision {
+		if def == "" {
+			return invalid("missing_default_choice", "a needs_decision packet must name a defaultChoiceId (it is never auto-applied)")
+		}
+		if strings.TrimSpace(cost) == "" {
+			return invalid("missing_cost_of_waiting", "a needs_decision packet must state costOfWaiting")
+		}
 	}
 	seen := map[string]bool{}
 	found := def == ""
@@ -111,7 +119,7 @@ func (t *tc) openDecision(d decisionSpec, w who) (string, error) {
 	if d.Escalation != contract.EscalationNeedsDecision && d.Escalation != contract.EscalationBlocked {
 		return "", invalid("bad_escalation", "escalationKind %q is not valid", d.Escalation)
 	}
-	if err := validatePacket(d.Summary, d.Evidence, d.Choices, d.DefaultChoiceID); err != nil {
+	if err := validatePacket(d.Escalation, d.Summary, d.Evidence, d.Choices, d.DefaultChoiceID, d.CostOfWaiting); err != nil {
 		return "", err
 	}
 	if d.Purpose == "" {
@@ -160,20 +168,20 @@ func (t *tc) enqueueDeliveries(decisionID string, rev int, projectID, taskID str
 	if err != nil {
 		return err
 	}
-	rows, err := t.tx.QueryContext(t.ctx, `SELECT connection_id, primary_decision_channel FROM connections
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT connection_id, external_tenant_id, primary_decision_channel FROM connections
 		WHERE project_id=? AND enabled=1 AND (primary_decision_channel=1 OR mirror_decision_status=1) ORDER BY connection_id`, projectID)
 	if err != nil {
 		return err
 	}
 	type target struct {
-		conn    string
-		primary bool
+		conn, tenant string
+		primary      bool
 	}
 	var targets []target
 	for rows.Next() {
 		var tg target
 		var p int
-		if err := rows.Scan(&tg.conn, &p); err != nil {
+		if err := rows.Scan(&tg.conn, &tg.tenant, &p); err != nil {
 			rows.Close()
 			return err
 		}
@@ -190,11 +198,14 @@ func (t *tc) enqueueDeliveries(decisionID string, rev int, projectID, taskID str
 		if tg.primary {
 			role, key, hasPrimary = contract.RolePrimary, fmt.Sprintf("del_%s_r%d_primary", decisionID, rev), true
 		}
+		// The ledger records no per-channel metadata beyond the connection's bound
+		// external tenant, so that is the destination the connector routes within.
 		intent := contract.DecisionDelivery{
 			SchemaVersion: contract.SchemaVersion, IntentType: "DecisionDelivery", DeliveryKey: key, ConnectionID: tg.conn, DeliveryRole: role,
 			DecisionID: decisionID, DecisionRevision: rev, TaskID: taskID, EscalationKind: esc, AuthorityTier: tier,
 			Summary: r.Summary, Evidence: r.Evidence, Choices: r.Choices, DefaultChoiceID: r.Default, CostOfWaiting: r.Cost,
 			ExpiresAt: time.UnixMilli(expires).UTC().Format(time.RFC3339), IsRetry: retry,
+			PortalURL: t.e.portal + "/v1/decisions/" + decisionID, Target: &contract.Target{ChannelID: tg.tenant},
 		}
 		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO outbox(delivery_key, connection_id, intent_type, delivery_role, decision_id, decision_revision, payload, created_at) VALUES (?,?,?,?,?,?,?,?)`,
 			key, tg.conn, intent.IntentType, role, decisionID, rev, mustJSON(intent), t.now); err != nil {
@@ -515,7 +526,7 @@ func (e *Engine) IngestDecisionReply(ctx context.Context, r contract.DecisionRep
 		return res, err
 	}
 	err := e.run(ctx, func(t *tc) error {
-		conn, err := t.connection(r.ConnectionID)
+		conn, err := t.connection(r.ConnectionID, "decision.reply")
 		if err != nil {
 			return err
 		}
@@ -575,19 +586,28 @@ func (e *Engine) IngestDecisionReply(ctx context.Context, r contract.DecisionRep
 		if err != nil {
 			return err
 		}
-		if r.DeliveryKey != "" {
-			if err := t.checkDeliveryKey(d, conn, r, w, r.ReplyMode == contract.ReplyStructuredChoice); err != nil {
+		if r.ReplyMode == contract.ReplyStructuredChoice {
+			if err := t.requireActionableDelivery(d, conn, r, w); err != nil {
 				return err
 			}
-		}
-		if r.ReplyMode == contract.ReplyStructuredChoice {
 			if !hasChoice(rev.Choices, *r.ChoiceID) {
 				return recordedInvalid(t, d, w, "decision.reply", "unknown_choice", fmt.Sprintf("choiceId %q is not offered by revision %d", *r.ChoiceID, d.Revision))
 			}
 			res, err = t.closeDecision(d, *r.ChoiceID, w)
 			return err
 		}
+		// Free text. A key that is present must still name this decision on this
+		// connection, but only a bare exact match can close, and only through the
+		// current revision's primary delivery.
+		if r.DeliveryKey != "" {
+			if err := t.checkDeliveryKey(d, conn, r, w, false); err != nil {
+				return err
+			}
+		}
 		if id, ok := matchBareChoice(*r.UntrustedText, rev.Choices); ok {
+			if err := t.requireActionableDelivery(d, conn, r, w); err != nil {
+				return err
+			}
 			res, err = t.closeDecision(d, id, w)
 			return err
 		}
@@ -600,9 +620,26 @@ func (e *Engine) IngestDecisionReply(ctx context.Context, r contract.DecisionRep
 	return res, err
 }
 
+// requireActionableDelivery is the gate every closing reply passes, structured
+// or free text: the reply must arrive on the project's primary decision channel
+// and carry the deliveryKey of the decision's CURRENT revision primary delivery.
+// Mirror channels are read-only, a key from an older revision is stale, and a
+// closing reply without a key proves no delivery at all; each fails closed and
+// is recorded.
+func (t *tc) requireActionableDelivery(d decisionRow, conn connection, r contract.DecisionReply, w who) error {
+	if !conn.Primary {
+		return t.deny(d.TaskID, d.ProjectID, w, "decision.reply", "delivery_not_actionable", "mirror deliveries are read-only; only the primary decision channel can close")
+	}
+	if r.DeliveryKey == "" {
+		return t.conflict(d.TaskID, d.ProjectID, w, "decision.reply", "missing_delivery_key", "closing requires the deliveryKey of the current primary prompt")
+	}
+	return t.checkDeliveryKey(d, conn, r, w, true)
+}
+
 // checkDeliveryKey enforces that a reply targets the decision's current
-// revision on the connection that actually prompted. For free text a stale
-// key is tolerated (matching always uses the current revision).
+// revision on the connection that actually prompted. A non-strict check
+// (free text that cannot close) only requires the key to belong to this
+// decision on this connection.
 func (t *tc) checkDeliveryKey(d decisionRow, conn connection, r contract.DecisionReply, w who, strict bool) error {
 	var decID string
 	var rev int
@@ -683,7 +720,7 @@ func (e *Engine) AmendDecision(ctx context.Context, c Caller, r AmendRequest) (D
 			return t.conflict(d.TaskID, d.ProjectID, w, "decision.amend", "stale_revision",
 				fmt.Sprintf("expectedDecisionRevision %d is stale; current revision is %d", r.ExpectedDecisionRevision, d.Revision))
 		}
-		if err := validatePacket(r.Summary, r.Evidence, r.Choices, r.DefaultChoiceID); err != nil {
+		if err := validatePacket(d.Escalation, r.Summary, r.Evidence, r.Choices, r.DefaultChoiceID, r.CostOfWaiting); err != nil {
 			return err
 		}
 		if d.Status == "open" {
@@ -706,7 +743,7 @@ func (e *Engine) AmendDecision(ctx context.Context, c Caller, r AmendRequest) (D
 		if d.SupersededBy.Valid {
 			return t.conflict(d.TaskID, d.ProjectID, w, "decision.amend", "already_superseded", fmt.Sprintf("%s is already superseded by %s", d.ID, d.SupersededBy.String))
 		}
-		id, err := t.openDecision(decisionSpec{TaskID: d.TaskID, ProjectID: d.ProjectID, Escalation: d.Escalation, Tier: d.Tier, Summary: r.Summary,
+		id, err := t.openDecision(decisionSpec{TaskID: d.TaskID, ProjectID: d.ProjectID, Escalation: d.Escalation, Tier: d.Tier, Purpose: d.Purpose, Summary: r.Summary,
 			Evidence: r.Evidence, Choices: r.Choices, DefaultChoiceID: r.DefaultChoiceID, CostOfWaiting: r.CostOfWaiting, Supersedes: d.ID}, w)
 		if err != nil {
 			return err

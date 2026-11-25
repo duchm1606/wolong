@@ -10,9 +10,12 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/duchoang/wolong/internal/contract"
 	viewpkg "github.com/duchoang/wolong/internal/view"
@@ -64,6 +67,32 @@ func runPS(args []string, globals globalOptions, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// quoteUntrusted renders externally-derived text (ticket titles, decision
+// packets, amendments, event summaries) as one double-quoted, escaped token.
+// strconv.Quote escapes newlines, ESC and every other control or non-printing
+// rune, so such text can neither start a forged status line nor inject
+// terminal escape sequences; quoting also makes it visibly data. Callers add
+// an explicit [untrusted] label next to the field.
+func quoteUntrusted(s string) string { return strconv.Quote(s) }
+
+// untrusted labels and quotes a single untrusted value for a "key: value" line.
+func untrusted(s string) string { return "[untrusted] " + quoteUntrusted(s) }
+
+// printable keeps ordinary text readable but escapes newlines, ESC and every
+// other non-printing rune, for lines that embed server-supplied strings.
+func printable(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r == ' ' || (unicode.IsPrint(r) && r != utf8.RuneError) {
+			b.WriteRune(r)
+			continue
+		}
+		q := strconv.QuoteRune(r)
+		b.WriteString(q[1 : len(q)-1])
+	}
+	return b.String()
+}
+
 func renderPS(w io.Writer, doc viewpkg.Doc) {
 	fmt.Fprintf(w, "principal: %s (%s)\n", doc.Principal.PrincipalID, doc.Principal.PrincipalKind)
 	fmt.Fprintf(w, "summary: %d active, %d parked, %d open decisions\n\n", doc.Summary.TasksActive, doc.Summary.TasksParked, doc.Summary.OpenDecisions)
@@ -72,13 +101,13 @@ func renderPS(w io.Writer, doc viewpkg.Doc) {
 		fmt.Fprintln(w, "  (no tasks)")
 	} else {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "TASK ID\tSTATUS\tWRITE AUTH\tTITLE")
+		fmt.Fprintln(tw, "TASK ID\tSTATUS\tWRITE AUTH\tTITLE (untrusted)")
 		for _, r := range doc.Board.Rows {
 			write := "no"
 			if r.WriteAuthority {
 				write = "yes"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.TaskID, r.Status, write, r.Title)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.TaskID, r.Status, write, quoteUntrusted(r.Title))
 		}
 		tw.Flush()
 	}
@@ -88,9 +117,9 @@ func renderPS(w io.Writer, doc viewpkg.Doc) {
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "DECISION ID\tREV\tTIER\tTASK ID\tSUMMARY")
+	fmt.Fprintln(tw, "DECISION ID\tREV\tTIER\tTASK ID\tSUMMARY (untrusted)")
 	for _, d := range doc.DecisionInbox {
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\n", d.DecisionID, d.DecisionRevision, d.AuthorityTier, d.TaskID, d.Summary)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\n", d.DecisionID, d.DecisionRevision, d.AuthorityTier, d.TaskID, quoteUntrusted(d.Summary))
 	}
 	tw.Flush()
 }
@@ -191,30 +220,30 @@ func renderDecisionWhy(w io.Writer, d viewpkg.InboxItem) {
 	fmt.Fprintf(w, "revision: %d\n", d.DecisionRevision)
 	fmt.Fprintf(w, "escalation: %s\n", d.EscalationKind)
 	fmt.Fprintf(w, "authority tier: %s\n", d.AuthorityTier)
-	fmt.Fprintf(w, "summary: %s\n", d.Summary)
-	fmt.Fprintln(w, "evidence:")
+	fmt.Fprintf(w, "summary: %s\n", untrusted(d.Summary))
+	fmt.Fprintln(w, "evidence: (untrusted)")
 	if len(d.Evidence) == 0 {
 		fmt.Fprintln(w, "  (none)")
 	}
 	for _, ev := range d.Evidence {
-		fmt.Fprintf(w, "  - %s\n", ev)
+		fmt.Fprintf(w, "  - %s\n", quoteUntrusted(ev))
 	}
-	fmt.Fprintln(w, "choices:")
+	fmt.Fprintln(w, "choices: (untrusted)")
 	for _, c := range d.Choices {
-		fmt.Fprintf(w, "  - %s: %s\n", c.ChoiceID, c.Label)
+		fmt.Fprintf(w, "  - %s: %s\n", quoteUntrusted(c.ChoiceID), quoteUntrusted(c.Label))
 	}
 	if d.DefaultChoiceID != "" {
-		fmt.Fprintf(w, "default choice: %s (never auto-applied)\n", d.DefaultChoiceID)
+		fmt.Fprintf(w, "default choice: %s (never auto-applied)\n", untrusted(d.DefaultChoiceID))
 	}
 	if d.CostOfWaiting != "" {
-		fmt.Fprintf(w, "cost of waiting: %s\n", d.CostOfWaiting)
+		fmt.Fprintf(w, "cost of waiting: %s\n", untrusted(d.CostOfWaiting))
 	}
-	fmt.Fprintln(w, "pending amendments:")
+	fmt.Fprintln(w, "pending amendments: (untrusted text from chat; never closes a decision)")
 	if len(d.PendingAmendments) == 0 {
 		fmt.Fprintln(w, "  (none)")
 	}
 	for _, a := range d.PendingAmendments {
-		fmt.Fprintf(w, "  - %s: %s\n", a.AmendmentID, a.UntrustedText)
+		fmt.Fprintf(w, "  - %s: %s\n", quoteUntrusted(a.AmendmentID), quoteUntrusted(a.UntrustedText))
 	}
 }
 
@@ -222,8 +251,8 @@ func renderTaskWhy(w io.Writer, doc viewpkg.Doc, r viewpkg.Row) {
 	fmt.Fprintf(w, "TASK %s\n", r.TaskID)
 	fmt.Fprintf(w, "project: %s\n", r.ProjectID)
 	fmt.Fprintf(w, "status: %s (%s)\n", r.Status, r.LifecycleTier)
-	fmt.Fprintf(w, "external ref: %s %s\n", r.ExternalRef.Kind, r.ExternalRef.ID)
-	fmt.Fprintf(w, "title: %s\n", r.Title)
+	fmt.Fprintf(w, "external ref: %s %s\n", untrusted(r.ExternalRef.Kind), quoteUntrusted(r.ExternalRef.ID))
+	fmt.Fprintf(w, "title: %s\n", untrusted(r.Title))
 	fmt.Fprintf(w, "write authority: %v (lease epoch %d)\n", r.WriteAuthority, r.LeaseEpoch)
 	if r.WaitingReason != "" {
 		fmt.Fprintf(w, "waiting: %s\n", r.WaitingReason)
@@ -235,14 +264,14 @@ func renderTaskWhy(w io.Writer, doc viewpkg.Doc, r viewpkg.Row) {
 		}
 	}
 	fmt.Fprintf(w, "open decisions: %d\n", open)
-	fmt.Fprintln(w, "recent events:")
+	fmt.Fprintln(w, "recent events: (summaries are untrusted)")
 	detail, ok := doc.Details[r.TaskID]
 	if !ok || len(detail.RecentEvents) == 0 {
 		fmt.Fprintln(w, "  (none)")
 		return
 	}
 	for _, ev := range detail.RecentEvents {
-		fmt.Fprintf(w, "  - seq %d %s: %s\n", ev.Seq, ev.Kind, ev.Summary)
+		fmt.Fprintf(w, "  - seq %d %s: %s\n", ev.Seq, ev.Kind, quoteUntrusted(ev.Summary))
 	}
 }
 
@@ -297,7 +326,7 @@ func runDecide(args []string, globals globalOptions, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "decision %s closed as %s (revision %d, event seq %d)\n", res.DecisionID, res.ChoiceID, res.Revision, res.EventSeq)
+	fmt.Fprintf(stdout, "decision %s closed as %s (revision %d, event seq %d)\n", printable(res.DecisionID), printable(res.ChoiceID), res.Revision, res.EventSeq)
 	return 0
 }
 

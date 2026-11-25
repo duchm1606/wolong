@@ -1,7 +1,10 @@
 // Package api exposes Wolong's local HTTP Operator API and isolated connector
-// ingress API. Authentication maps bearer tokens to ledger principals; the
-// principal kind is always loaded by Core from the ledger, never trusted from
-// a client.
+// ingress API. The two surfaces use disjoint credentials. Operator tokens map
+// to ledger principals (the principal kind is always loaded by Core from the
+// ledger, never trusted from a client) and are accepted only on /v1/view and
+// /v1/decisions/*. Connector tokens are bound to the connectionIds they may
+// speak for and are accepted only on /v1/ingress/*; neither kind of token is
+// honored on the other surface.
 package api
 
 import (
@@ -30,6 +33,10 @@ type Config struct {
 	// are local deployment credentials and are never accepted as evidence of
 	// principal kind.
 	Tokens map[string]string
+	// ConnectorTokens maps a connector credential to the connectionId(s) it may
+	// submit envelopes for. They authenticate /v1/ingress/* only, never carry a
+	// principal, and may not also appear in Tokens.
+	ConnectorTokens map[string][]string
 	// Now is the clock used for health and view generation; defaults to time.Now.
 	Now func() time.Time
 }
@@ -40,6 +47,7 @@ type Server struct {
 	engine    *core.Engine
 	harnesses *harness.Registry
 	tokens    map[string]string
+	connTok   map[string]map[string]bool // connector token -> allowed connectionIds
 	now       func() time.Time
 	started   time.Time
 	mux       *http.ServeMux
@@ -63,14 +71,33 @@ func NewServer(cfg Config) (*Server, error) {
 			tokens[token] = principal
 		}
 	}
-	s := &Server{st: cfg.Store, engine: cfg.Engine, harnesses: cfg.Harnesses, tokens: tokens, now: now, started: now()}
+	connTok := make(map[string]map[string]bool, len(cfg.ConnectorTokens))
+	for token, conns := range cfg.ConnectorTokens {
+		if token == "" {
+			continue
+		}
+		if _, dup := tokens[token]; dup {
+			return nil, errors.New("api: a token cannot be both an Operator API token and a connector token")
+		}
+		allowed := map[string]bool{}
+		for _, c := range conns {
+			if c != "" {
+				allowed[c] = true
+			}
+		}
+		if len(allowed) == 0 {
+			return nil, errors.New("api: a connector token must be bound to at least one connectionId")
+		}
+		connTok[token] = allowed
+	}
+	s := &Server{st: cfg.Store, engine: cfg.Engine, harnesses: cfg.Harnesses, tokens: tokens, connTok: connTok, now: now, started: now()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
-	mux.HandleFunc("GET /v1/view", s.authenticated(s.handleView))
-	mux.HandleFunc("POST /v1/decisions/{decisionId}/resolve", s.authenticated(s.handleResolve))
-	mux.HandleFunc("POST /v1/decisions/{decisionId}/amend", s.authenticated(s.handleAmend))
-	mux.HandleFunc("POST /v1/ingress/signals", s.authenticated(s.handleIngressSignal))
-	mux.HandleFunc("POST /v1/ingress/decision-replies", s.authenticated(s.handleIngressDecisionReply))
+	mux.HandleFunc("GET /v1/view", s.operatorOnly(s.handleView))
+	mux.HandleFunc("POST /v1/decisions/{decisionId}/resolve", s.operatorOnly(s.handleResolve))
+	mux.HandleFunc("POST /v1/decisions/{decisionId}/amend", s.operatorOnly(s.handleAmend))
+	mux.HandleFunc("POST /v1/ingress/signals", s.connectorOnly(s.handleIngressSignal))
+	mux.HandleFunc("POST /v1/ingress/decision-replies", s.connectorOnly(s.handleIngressDecisionReply))
 	s.mux = mux
 	return s, nil
 }
@@ -79,36 +106,94 @@ func NewServer(cfg Config) (*Server, error) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
 
 type principalContextKey struct{}
+type connectionsContextKey struct{}
 
 func principalFrom(ctx context.Context) string {
 	v, _ := ctx.Value(principalContextKey{}).(string)
 	return v
 }
 
-func (s *Server) authenticated(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		h := strings.TrimSpace(r.Header.Get("Authorization"))
-		parts := strings.Fields(h)
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="wolong"`)
-			writeError(w, http.StatusUnauthorized, "unauthenticated", "missing_token", "missing or malformed bearer token", nil)
-			return
-		}
-		token := parts[1]
-		principal := ""
-		for candidate, id := range s.tokens {
-			if subtle.ConstantTimeCompare([]byte(candidate), []byte(token)) == 1 {
-				principal = id
-				break
-			}
-		}
-		if principal == "" {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="wolong"`)
-			writeError(w, http.StatusUnauthorized, "unauthenticated", "invalid_token", "bearer token is not valid for this daemon", nil)
-			return
-		}
-		next(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, principal)))
+func allowedConnectionsFrom(ctx context.Context) map[string]bool {
+	v, _ := ctx.Value(connectionsContextKey{}).(map[string]bool)
+	return v
+}
+
+// bearerToken extracts the bearer token, writing the 401 itself when absent.
+func bearerToken(w http.ResponseWriter, r *http.Request) (string, bool) {
+	parts := strings.Fields(strings.TrimSpace(r.Header.Get("Authorization")))
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="wolong"`)
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing_token", "missing or malformed bearer token", nil)
+		return "", false
 	}
+	return parts[1], true
+}
+
+// lookup compares token against every key in constant time per key.
+func lookup[V any](m map[string]V, token string) (V, bool) {
+	var found V
+	ok := false
+	for candidate, v := range m {
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(token)) == 1 {
+			found, ok = v, true
+		}
+	}
+	return found, ok
+}
+
+func invalidToken(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="wolong"`)
+	writeError(w, http.StatusUnauthorized, "unauthenticated", "invalid_token", "bearer token is not valid for this daemon", nil)
+}
+
+// operatorOnly admits Operator API tokens. A connector credential is valid but
+// not for this surface: 403, never a silent upgrade.
+func (s *Server) operatorOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := bearerToken(w, r)
+		if !ok {
+			return
+		}
+		if principal, ok := lookup(s.tokens, token); ok {
+			next(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, principal)))
+			return
+		}
+		if _, ok := lookup(s.connTok, token); ok {
+			writeError(w, http.StatusForbidden, "denied", "wrong_credential_type", "connector credentials cannot call the Operator API", nil)
+			return
+		}
+		invalidToken(w)
+	}
+}
+
+// connectorOnly admits connector tokens and remembers which connectionIds they
+// are bound to. An Operator API token is valid but not for ingress: 403.
+func (s *Server) connectorOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := bearerToken(w, r)
+		if !ok {
+			return
+		}
+		if allowed, ok := lookup(s.connTok, token); ok {
+			next(w, r.WithContext(context.WithValue(r.Context(), connectionsContextKey{}, allowed)))
+			return
+		}
+		if _, ok := lookup(s.tokens, token); ok {
+			writeError(w, http.StatusForbidden, "denied", "wrong_credential_type", "Operator API tokens cannot submit connector ingress; use a connector credential", nil)
+			return
+		}
+		invalidToken(w)
+	}
+}
+
+// requireBoundConnection rejects an envelope for a connection the calling
+// credential is not bound to.
+func requireBoundConnection(w http.ResponseWriter, r *http.Request, connectionID string) bool {
+	if allowedConnectionsFrom(r.Context())[connectionID] {
+		return true
+	}
+	writeError(w, http.StatusForbidden, "denied", "connection_not_bound", "connector credential is not bound to the envelope's connectionId", nil)
+	return false
 }
 
 // ---- Responses -------------------------------------------------------------
@@ -328,7 +413,7 @@ func ingestSignalOutcome(r core.IngestResult) ingestSignalResponse {
 
 func (s *Server) handleIngressSignal(w http.ResponseWriter, r *http.Request) {
 	var sig contract.NormalizedSignal
-	if !decodeJSON(w, r, &sig) {
+	if !decodeJSON(w, r, &sig) || !requireBoundConnection(w, r, sig.ConnectionID) {
 		return
 	}
 	res, err := s.engine.IngestSignal(r.Context(), sig)
@@ -341,7 +426,7 @@ func (s *Server) handleIngressSignal(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleIngressDecisionReply(w http.ResponseWriter, r *http.Request) {
 	var reply contract.DecisionReply
-	if !decodeJSON(w, r, &reply) {
+	if !decodeJSON(w, r, &reply) || !requireBoundConnection(w, r, reply.ConnectionID) {
 		return
 	}
 	res, err := s.engine.IngestDecisionReply(r.Context(), reply)

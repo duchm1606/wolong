@@ -18,14 +18,17 @@ import (
 const (
 	aliceToken = "test-alice-token"
 	leadToken  = "test-lead-token"
+	connAToken = "test-connector-conn-a"
+	connBToken = "test-connector-conn-b"
 )
 
 func newTestAPI(t *testing.T, env *coretest.Env) string {
 	t.Helper()
 	srv, err := api.NewServer(api.Config{
 		Store: env.St, Engine: env.E, Harnesses: env.Reg,
-		Tokens: map[string]string{aliceToken: coretest.Alice, leadToken: coretest.Lead},
-		Now:    env.Clk.Now,
+		Tokens:          map[string]string{aliceToken: coretest.Alice, leadToken: coretest.Lead},
+		ConnectorTokens: map[string][]string{connAToken: {coretest.ConnA}, connBToken: {coretest.ConnB}},
+		Now:             env.Clk.Now,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -177,7 +180,7 @@ func TestIngressSignalPersistsReadOnlyTaskAndDedupsReplay(t *testing.T) {
 	base := newTestAPI(t, env)
 	sig := env.Signal(coretest.ConnB, contract.WorkRequested, "issue", "api-http-1")
 
-	status, out, raw := ingestSignal(t, base, leadToken, sig)
+	status, out, raw := ingestSignal(t, base, connBToken, sig)
 	if status != http.StatusOK {
 		t.Fatalf("ingress status=%d body=%s", status, raw)
 	}
@@ -198,7 +201,7 @@ func TestIngressSignalPersistsReadOnlyTaskAndDedupsReplay(t *testing.T) {
 	}
 
 	tasksBefore := env.Count(`SELECT COUNT(*) FROM tasks`)
-	status, replay, raw := ingestSignal(t, base, leadToken, sig)
+	status, replay, raw := ingestSignal(t, base, connBToken, sig)
 	if status != http.StatusOK {
 		t.Fatalf("replay status=%d body=%s", status, raw)
 	}
@@ -211,7 +214,7 @@ func TestIngressSignalPersistsReadOnlyTaskAndDedupsReplay(t *testing.T) {
 
 	bad := sig
 	bad.SchemaVersion = 99
-	status, _, raw = ingestSignal(t, base, leadToken, bad)
+	status, _, raw = ingestSignal(t, base, connBToken, bad)
 	if status != http.StatusBadRequest {
 		t.Fatalf("invalid schema status=%d body=%s", status, raw)
 	}
@@ -236,7 +239,7 @@ func TestResolveAuthorizationRevisionClosureAndLoserReply(t *testing.T) {
 	env := coretest.New(t)
 	base := newTestAPI(t, env)
 	sig := env.Signal(coretest.ConnB, contract.WorkRequested, "issue", "api-resolve-1")
-	status, ing, raw := ingestSignal(t, base, leadToken, sig)
+	status, ing, raw := ingestSignal(t, base, connBToken, sig)
 	if status != http.StatusOK {
 		t.Fatalf("ingress status=%d body=%s", status, raw)
 	}
@@ -299,7 +302,7 @@ func TestIngressDecisionReplyClosesThenReturnsStructuredLoserOutcome(t *testing.
 	key := coretest.PrimaryKey(decisionID, 1)
 
 	first := env.Structured(coretest.ConnA, decisionID, key, "opt_keep", "U_ALICE")
-	status, _, raw := doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", leadToken, first)
+	status, _, raw := doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", connAToken, first)
 	if status != http.StatusOK {
 		t.Fatalf("first reply status=%d body=%s", status, raw)
 	}
@@ -312,7 +315,7 @@ func TestIngressDecisionReplyClosesThenReturnsStructuredLoserOutcome(t *testing.
 	}
 
 	second := env.Structured(coretest.ConnA, decisionID, key, "opt_drop", "U_ALICE")
-	status, _, raw = doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", leadToken, second)
+	status, _, raw = doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", connAToken, second)
 	if status != http.StatusConflict {
 		t.Fatalf("loser reply status=%d body=%s", status, raw)
 	}
@@ -322,7 +325,7 @@ func TestIngressDecisionReplyClosesThenReturnsStructuredLoserOutcome(t *testing.
 		t.Fatalf("loser body=%s, want exact reply %q", raw, want)
 	}
 
-	status, _, raw = doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", leadToken, first)
+	status, _, raw = doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", connAToken, first)
 	if status != http.StatusOK {
 		t.Fatalf("replayed reply status=%d body=%s", status, raw)
 	}
@@ -386,5 +389,82 @@ func TestMalformedResolveJSONIsBadRequest(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		raw, _ := io.ReadAll(resp.Body)
 		t.Fatalf("malformed JSON status=%d body=%s", resp.StatusCode, raw)
+	}
+}
+
+// Item 2: Operator API and connector ingress credentials are disjoint and connector tokens are connection-bound.
+func TestCredentialSeparation(t *testing.T) {
+	env := coretest.New(t)
+	base := newTestAPI(t, env)
+	sigB := env.Signal(coretest.ConnB, contract.WorkRequested, "issue", "api-cred-1")
+	_, decisionID := env.Decision("api-cred-2", contract.TierRoutine)
+	reply := env.Structured(coretest.ConnA, decisionID, coretest.PrimaryKey(decisionID, 1), "opt_keep", "U_BOB")
+
+	// Operator API tokens (human or service) are refused on /v1/ingress/*.
+	for _, tok := range []string{aliceToken, leadToken} {
+		status, _, raw := doJSON(t, http.MethodPost, base+"/v1/ingress/signals", tok, sigB)
+		if status != http.StatusForbidden {
+			t.Fatalf("operator token on signal ingress status=%d body=%s", status, raw)
+		}
+		status, _, raw = doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", tok, reply)
+		if status != http.StatusForbidden {
+			t.Fatalf("operator token on reply ingress status=%d body=%s", status, raw)
+		}
+	}
+	// An unknown token is still just unauthenticated.
+	if status, _, raw := doJSON(t, http.MethodPost, base+"/v1/ingress/signals", "nope", sigB); status != http.StatusUnauthorized {
+		t.Fatalf("unknown token status=%d body=%s", status, raw)
+	}
+	if env.Count(`SELECT COUNT(*) FROM tasks`) != 1 || env.Str(`SELECT status FROM decisions WHERE decision_id=?`, decisionID) != "open" {
+		t.Fatal("a rejected credential changed ledger state")
+	}
+
+	// A connector token for conn_a cannot speak for conn_b, on either envelope.
+	status, _, raw := doJSON(t, http.MethodPost, base+"/v1/ingress/signals", connAToken, sigB)
+	if status != http.StatusForbidden {
+		t.Fatalf("conn_a token on a conn_b signal status=%d body=%s", status, raw)
+	}
+	if eb := decodeBody[errBody](t, raw); eb.Error.Code != "connection_not_bound" {
+		t.Fatalf("error=%+v", eb.Error)
+	}
+	crossReply := env.Structured(coretest.ConnB, decisionID, coretest.PrimaryKey(decisionID, 1), "opt_keep", "U_BOB")
+	if status, _, raw = doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", connAToken, crossReply); status != http.StatusForbidden {
+		t.Fatalf("conn_a token on a conn_b reply status=%d body=%s", status, raw)
+	}
+	if env.Count(`SELECT COUNT(*) FROM tasks`) != 1 || env.Count(`SELECT COUNT(*) FROM ingress`) != 1 {
+		t.Fatal("a mis-bound connector token reached Core")
+	}
+
+	// Connector tokens are refused on the Operator API.
+	status, _, raw = doJSON(t, http.MethodGet, base+"/v1/view", connAToken, nil)
+	if status != http.StatusForbidden {
+		t.Fatalf("connector token on /v1/view status=%d body=%s", status, raw)
+	}
+	for _, path := range []string{"/resolve", "/amend"} {
+		status, _, raw = doJSON(t, http.MethodPost, base+"/v1/decisions/"+decisionID+path, connAToken, map[string]any{"expectedDecisionRevision": 1, "choiceId": "opt_keep"})
+		if status != http.StatusForbidden {
+			t.Fatalf("connector token on %s status=%d body=%s", path, status, raw)
+		}
+	}
+	if env.Str(`SELECT status FROM decisions WHERE decision_id=?`, decisionID) != "open" {
+		t.Fatal("a connector token resolved a decision through the Operator API")
+	}
+
+	// The bound token still works for its own connection.
+	if status, _, raw = doJSON(t, http.MethodPost, base+"/v1/ingress/decision-replies", connAToken, reply); status != http.StatusOK {
+		t.Fatalf("bound connector reply status=%d body=%s", status, raw)
+	}
+}
+
+func TestNewServerRejectsAmbiguousCredentials(t *testing.T) {
+	env := coretest.New(t)
+	for name, cfg := range map[string]api.Config{
+		"shared token":      {Tokens: map[string]string{"t": coretest.Alice}, ConnectorTokens: map[string][]string{"t": {coretest.ConnA}}},
+		"unbound connector": {ConnectorTokens: map[string][]string{"c": nil}},
+	} {
+		cfg.Store, cfg.Engine = env.St, env.E
+		if _, err := api.NewServer(cfg); err == nil {
+			t.Fatalf("%s: NewServer accepted an ambiguous credential config", name)
+		}
 	}
 }

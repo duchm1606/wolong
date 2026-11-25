@@ -397,10 +397,16 @@ func (b *builder) hosts() ([]Host, error) {
 	return out, rs.Err()
 }
 
+// liveOutbox restricts an outbox alias to deliveries that still matter: the
+// decision is open AND still at the revision the delivery was written for,
+// exactly the set engine.PendingDeliveries serves. Closing or amending a
+// decision therefore clears its backlog and any delivery_uncertain degradation.
+const liveOutbox = `o.intent_type='DecisionDelivery' AND EXISTS (SELECT 1 FROM decisions d WHERE d.decision_id=o.decision_id AND d.status='open' AND d.revision=o.decision_revision)`
+
 func (b *builder) connections(inScope func(string) bool) ([]Connection, int, error) {
 	rs, err := b.tx.QueryContext(b.ctx, `SELECT c.connection_id, c.connector_type, c.project_id, c.enabled,
-		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key AND r.status='delivered')),
-		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND (SELECT r.status FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key ORDER BY r.receipt_id DESC LIMIT 1) IN ('delivery_uncertain','permanent_error')),
+		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key AND r.status='delivered')),
+		(SELECT COUNT(*) FROM outbox o WHERE o.connection_id=c.connection_id AND `+liveOutbox+` AND (SELECT r.status FROM delivery_receipts r WHERE r.delivery_key=o.delivery_key ORDER BY r.receipt_id DESC LIMIT 1) IN ('delivery_uncertain','permanent_error')),
 		COALESCE((SELECT r.error FROM delivery_receipts r WHERE r.connection_id=c.connection_id AND r.error IS NOT NULL ORDER BY r.receipt_id DESC LIMIT 1),'')
 		FROM connections c ORDER BY c.connection_id`)
 	if err != nil {

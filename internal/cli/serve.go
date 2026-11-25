@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -43,24 +44,45 @@ type localTokenPrincipal struct {
 	Token       string `json:"token"`
 }
 
-type localTokenFile struct {
-	Warning string              `json:"warning"`
-	Human   localTokenPrincipal `json:"human"`
-	Service localTokenPrincipal `json:"service"`
+// localConnectorToken is the ingress credential: bound to one connection, it
+// authenticates /v1/ingress/* and nothing else, and carries no principal.
+type localConnectorToken struct {
+	ConnectionID string `json:"connectionId"`
+	Token        string `json:"token"`
 }
+
+type localTokenFile struct {
+	Warning   string              `json:"warning"`
+	Human     localTokenPrincipal `json:"human"`
+	Service   localTokenPrincipal `json:"service"`
+	Connector localConnectorToken `json:"connector"`
+}
+
+// errNoConnectorToken marks a token file written before connector credentials
+// existed (the 82238e2 layout, which reused the service Operator token for ingress).
+var errNoConnectorToken = errors.New("local token file has no connector token")
 
 func (f localTokenFile) validate() error {
 	if f.Human.PrincipalID == "" || f.Human.Token == "" || f.Service.PrincipalID == "" || f.Service.Token == "" {
 		return errors.New("local token file is missing a principalId or token")
 	}
-	if f.Human.Token == f.Service.Token {
-		return errors.New("local token file uses the same token for human and service")
+	if f.Connector.ConnectionID == "" || f.Connector.Token == "" {
+		return errNoConnectorToken
+	}
+	if f.Human.Token == f.Service.Token || f.Connector.Token == f.Human.Token || f.Connector.Token == f.Service.Token {
+		return errors.New("local token file reuses one token for several credentials")
 	}
 	return nil
 }
 
+// tokenMap is the Operator API credential set.
 func (f localTokenFile) tokenMap() map[string]string {
 	return map[string]string{f.Human.Token: f.Human.PrincipalID, f.Service.Token: f.Service.PrincipalID}
+}
+
+// connectorTokenMap is the ingress credential set: token -> connectionIds.
+func (f localTokenFile) connectorTokenMap() map[string][]string {
+	return map[string][]string{f.Connector.Token: {f.Connector.ConnectionID}}
 }
 
 func tokenFilePath(dbPath string) string {
@@ -93,10 +115,63 @@ func readLocalTokenFile(path string) (localTokenFile, error) {
 	return f, nil
 }
 
+// writeLocalTokenFile atomically replaces path with f at mode 0600.
+func writeLocalTokenFile(path string, f localTokenFile) error {
+	raw, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".wolong-tokens-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// readLocalTokenFileRaw decodes without validating (migration only).
+func readLocalTokenFileRaw(path string) (localTokenFile, error) {
+	var f localTokenFile
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return f, err
+	}
+	return f, json.Unmarshal(raw, &f)
+}
+
 func ensureLocalTokenFile(dbPath string) (localTokenFile, string, error) {
 	path := tokenFilePath(dbPath)
 	if f, err := readLocalTokenFile(path); err == nil {
 		return f, path, nil
+	} else if errors.Is(err, errNoConnectorToken) {
+		// Migration for token files written by 82238e2, whose only ingress
+		// credential was the service Operator token. Keep the Operator tokens,
+		// add the connector token, and drop this branch once no such file remains.
+		old, rerr := readLocalTokenFileRaw(path)
+		if rerr != nil {
+			return localTokenFile{}, path, rerr
+		}
+		connector, rerr := randomLocalToken("connector")
+		if rerr != nil {
+			return localTokenFile{}, path, rerr
+		}
+		old.Connector = localConnectorToken{ConnectionID: localConnectionID, Token: connector}
+		if rerr := writeLocalTokenFile(path, old); rerr != nil {
+			return localTokenFile{}, path, rerr
+		}
+		return old, path, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return localTokenFile{}, path, err
 	}
@@ -108,10 +183,15 @@ func ensureLocalTokenFile(dbPath string) (localTokenFile, string, error) {
 	if err != nil {
 		return localTokenFile{}, path, err
 	}
+	connector, err := randomLocalToken("connector")
+	if err != nil {
+		return localTokenFile{}, path, err
+	}
 	f := localTokenFile{
-		Warning: localTokenFileWarnings,
-		Human:   localTokenPrincipal{PrincipalID: localHumanPrincipal, Token: human},
-		Service: localTokenPrincipal{PrincipalID: localServicePrincipal, Token: service},
+		Warning:   localTokenFileWarnings,
+		Human:     localTokenPrincipal{PrincipalID: localHumanPrincipal, Token: human},
+		Service:   localTokenPrincipal{PrincipalID: localServicePrincipal, Token: service},
+		Connector: localConnectorToken{ConnectionID: localConnectionID, Token: connector},
 	}
 	raw, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
@@ -185,12 +265,23 @@ func seedLocalBootstrap(ctx context.Context, st *store.Store, engine *core.Engin
 
 type daemonParts struct {
 	handler   http.Handler
+	engine    *core.Engine
 	close     func() error
 	tokenPath string
 	bootstrap bool
 }
 
-func prepareDaemon(ctx context.Context, dbPath string, bootstrap bool) (*daemonParts, error) {
+// daemonOptions are the serve knobs that are not part of the ledger.
+type daemonOptions struct {
+	bootstrap bool
+	// decisionTTL is how long a decision stays open before it raises decision_expired (0: core default).
+	decisionTTL time.Duration
+	// listenAddr is the address the API will be reachable at; it seeds the portalUrl placed in deliveries.
+	listenAddr string
+}
+
+func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*daemonParts, error) {
+	bootstrap := opts.bootstrap
 	st, err := store.Open(dbPath)
 	if err != nil {
 		return nil, err
@@ -207,8 +298,10 @@ func prepareDaemon(ctx context.Context, dbPath string, bootstrap bool) (*daemonP
 	if err := reg.Register(codex.New()); err != nil {
 		return fail(err)
 	}
-	engine := core.New(st, core.Options{Harnesses: reg})
+	portal := portalBaseURL(opts.listenAddr)
+	engine := core.New(st, core.Options{Harnesses: reg, DecisionTTL: opts.decisionTTL, PortalBaseURL: portal})
 	var tokens map[string]string
+	var connectorTokens map[string][]string
 	tokenPath := tokenFilePath(dbPath)
 	if bootstrap {
 		f, path, err := ensureLocalTokenFile(dbPath)
@@ -219,11 +312,13 @@ func prepareDaemon(ctx context.Context, dbPath string, bootstrap bool) (*daemonP
 			return fail(err)
 		}
 		tokenPath = path
-		tokens = f.tokenMap()
+		tokens, connectorTokens = f.tokenMap(), f.connectorTokenMap()
 	} else if f, err := readLocalTokenFile(tokenPath); err == nil {
-		tokens = f.tokenMap()
+		tokens, connectorTokens = f.tokenMap(), f.connectorTokenMap()
 	} else if errors.Is(err, os.ErrNotExist) {
 		tokens = map[string]string{}
+	} else if errors.Is(err, errNoConnectorToken) {
+		return fail(fmt.Errorf("%s predates connector credentials; restart once with --bootstrap-local to add a connector token", tokenPath))
 	} else {
 		return fail(err)
 	}
@@ -231,11 +326,47 @@ func prepareDaemon(ctx context.Context, dbPath string, bootstrap bool) (*daemonP
 		return fail(err)
 	}
 
-	apiServer, err := api.NewServer(api.Config{Store: st, Engine: engine, Harnesses: reg, Tokens: tokens})
+	apiServer, err := api.NewServer(api.Config{Store: st, Engine: engine, Harnesses: reg, Tokens: tokens, ConnectorTokens: connectorTokens})
 	if err != nil {
 		return fail(err)
 	}
-	return &daemonParts{handler: apiServer, close: closeStore, tokenPath: tokenPath, bootstrap: bootstrap}, nil
+	return &daemonParts{handler: apiServer, engine: engine, close: closeStore, tokenPath: tokenPath, bootstrap: bootstrap}, nil
+}
+
+// portalBaseURL turns a listen address into the URL operators reach the daemon
+// at; a wildcard bind is reached through loopback. "" selects core's default.
+func portalBaseURL(listenAddr string) string {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+
+// runExpirySweeps raises decision_expired for open decisions past their
+// expiresAt, once at start and then every interval, until ctx ends. It never
+// closes a decision and never applies defaultChoiceId; that is Core's invariant
+// and this loop only calls it.
+func runExpirySweeps(ctx context.Context, engine *core.Engine, interval time.Duration, stderr io.Writer) {
+	sweep := func() {
+		if _, err := engine.ExpireDecisions(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintln(stderr, "error: expiry sweep:", err)
+		}
+	}
+	sweep()
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			sweep()
+		}
+	}
 }
 
 func runServe(args []string, stdout, stderr io.Writer) int {
@@ -243,6 +374,8 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	dbPath := fs.String("db", "", "path to the SQLite ledger database")
 	listen := fs.String("listen", "127.0.0.1:7420", "local listen address")
 	bootstrap := fs.Bool("bootstrap-local", false, "seed a local isolated project, connection, principals and token file")
+	expiryInterval := fs.Duration("expiry-interval", time.Minute, "how often open decisions are checked for expiry (raises decision_expired; never closes)")
+	decisionTTL := fs.Duration("decision-ttl", 0, "how long a decision stays open before it is flagged expired (default 24h)")
 	positional, err := parseInterspersed(fs, args, "bootstrap-local")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -258,12 +391,16 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: serve requires --db")
 		return 2
 	}
+	if *expiryInterval <= 0 || *decisionTTL < 0 {
+		fmt.Fprintln(stderr, "error: --expiry-interval must be positive and --decision-ttl must not be negative")
+		return 2
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		fmt.Fprintln(stderr, "error: listen:", err)
 		return 1
 	}
-	parts, err := prepareDaemon(context.Background(), *dbPath, *bootstrap)
+	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String()})
 	if err != nil {
 		ln.Close()
 		fmt.Fprintln(stderr, "error: prepare daemon:", err)
@@ -279,7 +416,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "database: %s\n", *dbPath)
 	if parts.bootstrap {
 		fmt.Fprintf(stdout, "bootstrap-local: seeded %s, %s, %s and %s\n", localProjectID, localConnectionID, localHumanPrincipal, localServicePrincipal)
-		fmt.Fprintf(stdout, "local token file: %s (mode 0600; isolated local-only credentials)\n", parts.tokenPath)
+		fmt.Fprintf(stdout, "local token file: %s (mode 0600; isolated local-only credentials: human/service for the Operator API, connector for ingress)\n", parts.tokenPath)
 	} else if parts.tokenPath != "" {
 		if _, err := os.Stat(parts.tokenPath); err == nil {
 			fmt.Fprintf(stdout, "local token file: %s\n", parts.tokenPath)
@@ -288,6 +425,12 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The sweeper stops before the store closes (defers run last-in first-out).
+	sweepCtx, stopSweeps := context.WithCancel(context.Background())
+	var sweeps sync.WaitGroup
+	sweeps.Add(1)
+	go func() { defer sweeps.Done(); runExpirySweeps(sweepCtx, parts.engine, *expiryInterval, stderr) }()
+	defer func() { stopSweeps(); sweeps.Wait() }()
 	select {
 	case <-signals.Done():
 		fmt.Fprintln(stdout, "wolong serve shutting down")

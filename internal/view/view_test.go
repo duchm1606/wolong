@@ -415,3 +415,54 @@ func TestDeliveryStatusProgression(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+// Connection health reflects only live deliveries: an open decision at the
+// revision the delivery was written for (the set PendingDeliveries serves).
+func TestConnectionHealthIgnoresClosedAndSupersededDeliveries(t *testing.T) {
+	conn := func(d view.Doc, id string) view.Connection {
+		for _, c := range d.Connections {
+			if c.ConnectionID == id {
+				return c
+			}
+		}
+		t.Fatalf("no connection %s in view", id)
+		return view.Connection{}
+	}
+	uncertain := func(v *Env, key string) {
+		must(t, v.E.RecordReceipt(bg, contract.DeliveryReceipt{SchemaVersion: 1, DeliveryKey: key, ConnectionID: ConnA, Status: contract.DeliveryUncertain, AttemptedAt: v.Ts()}))
+	}
+
+	t.Run("close", func(t *testing.T) {
+		v := New(t)
+		_, dec := v.Decision("CORE-130", contract.TierRoutine)
+		uncertain(v, PrimaryKey(dec, 1))
+		c := conn(build(t, v, Alice), ConnA)
+		if c.QueueDepth != 1 || c.DeliveryUncertain != 1 || c.Status != "degraded" {
+			t.Fatalf("open decision: %+v", c)
+		}
+		_, err := v.E.ResolveDecision(bg, core.Caller{PrincipalID: Alice}, core.ResolveRequest{DecisionID: dec, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
+		must(t, err)
+		d := build(t, v, Alice)
+		c = conn(d, ConnA)
+		if c.QueueDepth != 0 || c.DeliveryUncertain != 0 || c.Status != "healthy" || d.Summary.DeliveryUncertain != 0 {
+			t.Fatalf("closed decision left phantom backlog: %+v summary=%+v", c, d.Summary)
+		}
+		if m := conn(d, ConnM); m.QueueDepth != 0 {
+			t.Fatalf("mirror backlog for a closed decision: %+v", m)
+		}
+	})
+
+	t.Run("amend", func(t *testing.T) {
+		v := New(t)
+		_, dec := v.Decision("CORE-131", contract.TierRoutine)
+		uncertain(v, PrimaryKey(dec, 1))
+		_, err := v.E.AmendDecision(bg, core.Caller{PrincipalID: Lead}, core.AmendRequest{DecisionID: dec, ExpectedDecisionRevision: 1,
+			Summary: "revised?", Evidence: []string{"e"}, Choices: Choices(), DefaultChoiceID: "opt_keep", CostOfWaiting: "blocks merge"})
+		must(t, err)
+		c := conn(build(t, v, Alice), ConnA)
+		// Only the revision-2 primary delivery is live; the uncertain revision-1 one is superseded.
+		if c.QueueDepth != 1 || c.DeliveryUncertain != 0 || c.Status != "healthy" {
+			t.Fatalf("amended decision: %+v", c)
+		}
+	})
+}

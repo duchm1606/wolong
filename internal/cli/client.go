@@ -70,11 +70,11 @@ func responseError(status int, raw []byte) error {
 	var er remoteErrorBody
 	if err := json.Unmarshal(raw, &er); err == nil && er.Error.Message != "" {
 		if er.Error.Kind != "" && er.Error.Code != "" {
-			return fmt.Errorf("%s %s: %s", er.Error.Kind, er.Error.Code, er.Error.Message)
+			return fmt.Errorf("%s %s: %s", printable(er.Error.Kind), printable(er.Error.Code), printable(er.Error.Message))
 		}
-		return fmt.Errorf("HTTP %d: %s", status, er.Error.Message)
+		return fmt.Errorf("HTTP %d: %s", status, printable(er.Error.Message))
 	}
-	text := strings.TrimSpace(string(raw))
+	text := printable(strings.TrimSpace(string(raw)))
 	if len(text) > 240 {
 		text = text[:240] + "..."
 	}

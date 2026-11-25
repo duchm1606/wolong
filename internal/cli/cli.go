@@ -66,12 +66,16 @@ Usage:
   wolong [--api URL] [--token TOKEN] <command> [arguments]
 
 Commands:
-  serve --db PATH [--listen ADDR] [--bootstrap-local]
+  serve --db PATH [--listen ADDR] [--bootstrap-local] [--expiry-interval D] [--decision-ttl D]
   ps [--json|--view]
   why <taskId|decisionId>
   decide <decisionId> --choice <choiceId> [--rev N]
   doctor
   ingest-signal [--sample | --file PATH]
+
+ingest-signal authenticates with a connector token (the "connector" entry of
+wolong-local-tokens.json); every other command uses an Operator API token
+("human" or "service"). The two are not interchangeable.
 
 Connection flags may also follow the command. Defaults come from WOLONG_API
 (default http://127.0.0.1:7420) and WOLONG_TOKEN.

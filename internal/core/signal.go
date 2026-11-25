@@ -70,7 +70,7 @@ func (e *Engine) IngestSignal(ctx context.Context, s contract.NormalizedSignal) 
 		return res, err
 	}
 	err := e.run(ctx, func(t *tc) error {
-		conn, err := t.connection(s.ConnectionID)
+		conn, err := t.connection(s.ConnectionID, "signal.ingest")
 		if err != nil {
 			return err
 		}
@@ -325,7 +325,7 @@ func (e *Engine) IngestChatTurn(ctx context.Context, c contract.HumanChatTurn) (
 		return res, err
 	}
 	err := e.run(ctx, func(t *tc) error {
-		conn, err := t.connection(c.ConnectionID)
+		conn, err := t.connection(c.ConnectionID, "chat.ingest")
 		if err != nil {
 			return err
 		}

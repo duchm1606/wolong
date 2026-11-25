@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/harness"
@@ -75,13 +76,15 @@ func (e *Engine) BindConnection(ctx context.Context, c Caller, b ConnectionBindi
 // BindIdentity links an external account on a connection to a principal. It
 // is a Loosen (human, policy_loosen authority, Operator API only; never chat,
 // never auto-linked by display name). Only human principals can be bound to
-// a chat identity.
+// a chat identity. The caller needs policy_loosen in the connection's project
+// and in every project where the target principal holds grants; an existing
+// binding to a different principal is a conflict and is never overwritten.
 func (e *Engine) BindIdentity(ctx context.Context, c Caller, connectionID, externalActorID, principalID string) error {
 	if connectionID == "" || externalActorID == "" || principalID == "" {
 		return invalid("missing_fields", "connectionId, externalActorId and principalId are required")
 	}
 	return e.run(ctx, func(t *tc) error {
-		conn, err := t.connection(connectionID)
+		conn, err := t.connection(connectionID, "identity.bind")
 		if err != nil {
 			return err
 		}
@@ -99,14 +102,61 @@ func (e *Engine) BindIdentity(ctx context.Context, c Caller, connectionID, exter
 		if target.Kind != contract.PrincipalHuman {
 			return t.deny("", conn.ProjectID, w, "identity.bind", "binding_requires_human_principal", "only human principals may be bound to a chat identity")
 		}
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO identity_bindings(connector_type, external_tenant_id, external_actor_id, principal_id, bound_by, created_at) VALUES (?,?,?,?,?,?)
-			ON CONFLICT(connector_type, external_tenant_id, external_actor_id) DO UPDATE SET principal_id=excluded.principal_id, bound_by=excluded.bound_by, created_at=excluded.created_at`,
-			conn.Type, conn.Tenant, externalActorID, principalID, c.PrincipalID, t.now); err != nil {
+		// The binding is keyed by (connectorType, tenant, actor), not by project, so it
+		// lends the account everything the principal can do in every project. The
+		// binder must therefore be able to loosen every project the principal holds.
+		projects, err := t.grantedProjects(principalID)
+		if err != nil {
 			return err
 		}
+		for _, p := range projects {
+			ok, err := t.grants(c.PrincipalID, p, contract.TierPolicyLoosen)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return t.deny("", conn.ProjectID, w, "identity.bind", "cross_project_authority",
+					fmt.Sprintf("principal %s holds grants in project %s where the caller has no policy_loosen authority", principalID, p))
+			}
+		}
+		var existing string
+		err = t.tx.QueryRowContext(t.ctx, `SELECT principal_id FROM identity_bindings WHERE connector_type=? AND external_tenant_id=? AND external_actor_id=?`,
+			conn.Type, conn.Tenant, externalActorID).Scan(&existing)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && existing != principalID {
+			return t.conflict("", conn.ProjectID, w, "identity.bind", "binding_conflict",
+				fmt.Sprintf("external actor %s on %s is already bound to a different principal; bindings are never silently overwritten", externalActorID, conn.ID))
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO identity_bindings(connector_type, external_tenant_id, external_actor_id, principal_id, bound_by, created_at) VALUES (?,?,?,?,?,?)`,
+				conn.Type, conn.Tenant, externalActorID, principalID, c.PrincipalID, t.now); err != nil {
+				return err
+			}
+		}
+		// Re-binding the same principal is idempotent: the original binding row stands.
 		_, err = t.event("", conn.ProjectID, "identity.bound", fmt.Sprintf("Bound external actor %s on %s to %s", externalActorID, conn.ID, principalID), w, "ok", map[string]any{"connectionId": conn.ID, "externalActorId": externalActorID})
 		return err
 	})
+}
+
+// grantedProjects lists every project in which principalID holds any grant.
+func (t *tc) grantedProjects(principalID string) ([]string, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT project_id FROM principal_grants WHERE principal_id=? ORDER BY project_id`, principalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // SetStartPolicy sets which signalKinds may start work with a write lease
@@ -198,7 +248,12 @@ func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) 
 	if err := parseTime("attemptedAt", r.AttemptedAt); err != nil {
 		return err
 	}
+	attemptedAt, _ := time.Parse(time.RFC3339, r.AttemptedAt) // validated above
 	return e.run(ctx, func(t *tc) error {
+		attempted := t.now
+		if !attemptedAt.IsZero() {
+			attempted = attemptedAt.UnixMilli()
+		}
 		var project string
 		err := t.tx.QueryRowContext(t.ctx, `SELECT c.project_id FROM outbox o JOIN connections c ON c.connection_id=o.connection_id WHERE o.delivery_key=? AND o.connection_id=?`, r.DeliveryKey, r.ConnectionID).Scan(&project)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -212,7 +267,7 @@ func (e *Engine) RecordReceipt(ctx context.Context, r contract.DeliveryReceipt) 
 			errText = *r.Error
 		}
 		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO delivery_receipts(delivery_key, connection_id, status, external_message_id, external_thread_id, attempted_at, error, recorded_at) VALUES (?,?,?,?,?,?,?,?)`,
-			r.DeliveryKey, r.ConnectionID, string(r.Status), r.ExternalMessageID, r.ExternalThreadID, t.now, errText, t.now); err != nil {
+			r.DeliveryKey, r.ConnectionID, string(r.Status), r.ExternalMessageID, r.ExternalThreadID, attempted, errText, t.now); err != nil {
 			return err
 		}
 		outcome := "ok"

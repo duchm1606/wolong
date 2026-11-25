@@ -90,8 +90,13 @@ func freeLocalAddr(t *testing.T) string {
 
 func startDaemon(t *testing.T, bin, dbPath, listen string) *daemonProc {
 	t.Helper()
+	return startDaemonWith(t, bin, dbPath, listen)
+}
+
+func startDaemonWith(t *testing.T, bin, dbPath, listen string, extra ...string) *daemonProc {
+	t.Helper()
 	apiURL := "http://" + listen
-	cmd := exec.Command(bin, "serve", "--db", dbPath, "--listen", listen, "--bootstrap-local")
+	cmd := exec.Command(bin, append([]string{"serve", "--db", dbPath, "--listen", listen, "--bootstrap-local"}, extra...)...)
 	stdout, stderr := &lockedBuffer{}, &lockedBuffer{}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
@@ -259,7 +264,7 @@ func TestCompiledCLIEndToEndVerticalSlice(t *testing.T) {
 		}
 	}
 
-	ingestOut := mustRunCLI(t, transcript, bin, "ingest-signal", "--sample", "--api", apiURL, "--token", tokens.Service.Token)
+	ingestOut := mustRunCLI(t, transcript, bin, "ingest-signal", "--sample", "--api", apiURL, "--token", tokens.Connector.Token)
 	taskID := outputValue(t, ingestOut, "taskId")
 	decisionID := outputValue(t, ingestOut, "decisionId")
 	if got := outputValue(t, ingestOut, "created"); got != "true" {
@@ -267,6 +272,16 @@ func TestCompiledCLIEndToEndVerticalSlice(t *testing.T) {
 	}
 	if got := outputValue(t, ingestOut, "gateReason"); got != "no_start_policy" {
 		t.Fatalf("sample signal gateReason=%s", got)
+	}
+
+	// Credentials are not interchangeable: Operator tokens cannot ingest, the connector token cannot operate.
+	code, out403, err403 := runCLI(t, bin, "ingest-signal", "--sample", "--api", apiURL, "--token", tokens.Service.Token)
+	if code == 0 || !strings.Contains(err403, "wrong_credential_type") {
+		t.Fatalf("service Operator token ingested a signal: exit %d\nstdout:\n%s\nstderr:\n%s", code, out403, err403)
+	}
+	code, out403, err403 = runCLI(t, bin, "ps", "--api", apiURL, "--token", tokens.Connector.Token)
+	if code == 0 || !strings.Contains(err403, "wrong_credential_type") {
+		t.Fatalf("connector token read the Operator view: exit %d\nstdout:\n%s\nstderr:\n%s", code, out403, err403)
 	}
 
 	psOut := mustRunCLI(t, transcript, bin, "--api", apiURL, "--token", tokens.Human.Token, "ps")

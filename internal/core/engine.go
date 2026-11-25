@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
@@ -35,7 +36,14 @@ type Options struct {
 	// DecisionTTL is how long a decision stays open before an expiry alert.
 	// Expiry never closes it. Defaults to 24h.
 	DecisionTTL time.Duration
+	// PortalBaseURL is the Operator API base URL placed in DecisionDelivery
+	// portalUrl (as <base>/v1/decisions/<decisionId>). Defaults to
+	// DefaultPortalBaseURL.
+	PortalBaseURL string
 }
+
+// DefaultPortalBaseURL is the local daemon's default listen address.
+const DefaultPortalBaseURL = "http://127.0.0.1:7420"
 
 // Engine is the single-writer Core.
 type Engine struct {
@@ -43,16 +51,21 @@ type Engine struct {
 	now func() time.Time
 	hr  *harness.Registry
 	ttl time.Duration
+	// portal is the normalized portal base URL (no trailing slash).
+	portal string
 }
 
 // New builds an Engine over an open store.
 func New(st *store.Store, o Options) *Engine {
-	e := &Engine{st: st, now: o.Now, hr: o.Harnesses, ttl: o.DecisionTTL}
+	e := &Engine{st: st, now: o.Now, hr: o.Harnesses, ttl: o.DecisionTTL, portal: strings.TrimRight(o.PortalBaseURL, "/")}
 	if e.now == nil {
 		e.now = time.Now
 	}
 	if e.ttl == 0 {
 		e.ttl = 24 * time.Hour
+	}
+	if e.portal == "" {
+		e.portal = DefaultPortalBaseURL
 	}
 	return e
 }
@@ -170,7 +183,9 @@ type connection struct {
 	Enabled, Primary, Mirror    bool
 }
 
-func (t *tc) connection(id string) (connection, error) {
+// connection loads an enabled connection. A disabled connection is a recorded
+// denial (action names the attempted operation), not a silent drop.
+func (t *tc) connection(id, action string) (connection, error) {
 	var c connection
 	var en, pr, mi int
 	err := t.tx.QueryRowContext(t.ctx, `SELECT connection_id, connector_type, project_id, external_tenant_id, enabled, primary_decision_channel, mirror_decision_status
@@ -183,7 +198,7 @@ func (t *tc) connection(id string) (connection, error) {
 	}
 	c.Enabled, c.Primary, c.Mirror = en == 1, pr == 1, mi == 1
 	if !c.Enabled {
-		return c, &Error{Kind: KindDenied, Code: "connection_disabled", Message: fmt.Sprintf("connection %q is disabled", id)}
+		return c, t.deny("", c.ProjectID, who{surface: SurfaceConnector, channel: id}, action, "connection_disabled", fmt.Sprintf("connection %q is disabled", id))
 	}
 	return c, nil
 }

@@ -247,7 +247,7 @@ func TestFreeTextHandling(t *testing.T) {
 	// Ambiguity: choiceId "2" collides with ordinal 2 => match nothing.
 	task := v.Task("CORE-33")
 	ref, err := v.E.OpenDecision(bg, core.Caller{PrincipalID: Lead}, core.OpenDecisionRequest{TaskID: task, Escalation: contract.EscalationNeedsDecision, Tier: contract.TierRoutine,
-		Summary: "pick", Evidence: []string{"e"}, Choices: []contract.Choice{{ChoiceID: "2", Label: "a"}, {ChoiceID: "1", Label: "b"}}})
+		Summary: "pick", Evidence: []string{"e"}, Choices: []contract.Choice{{ChoiceID: "2", Label: "a"}, {ChoiceID: "1", Label: "b"}}, DefaultChoiceID: "2", CostOfWaiting: "blocks merge"})
 	must(t, err)
 	res, err = v.E.IngestDecisionReply(bg, v.FreeText(ConnA, ref.DecisionID, PrimaryKey(ref.DecisionID, 1), "2", "U_BOB"))
 	if err != nil || res.Outcome != "amendment_recorded" {
@@ -307,7 +307,7 @@ func TestStaleRevisionAndDeliveryKeyConflicts(t *testing.T) {
 	// Lead proposes a revised option: the open decision moves to revision 2.
 	ref, err := v.E.AmendDecision(bg, core.Caller{PrincipalID: Lead}, core.AmendRequest{DecisionID: dec, ExpectedDecisionRevision: 1,
 		Summary: "Keep v1 compat but drop the migration?", Evidence: []string{"user asked for 2'"},
-		Choices: []contract.Choice{{ChoiceID: "opt_keep", Label: "1. Keep"}, {ChoiceID: "opt_2_prime", Label: "2'. Drop v1 but keep migration"}}, DefaultChoiceID: "opt_keep"})
+		Choices: []contract.Choice{{ChoiceID: "opt_keep", Label: "1. Keep"}, {ChoiceID: "opt_2_prime", Label: "2'. Drop v1 but keep migration"}}, DefaultChoiceID: "opt_keep", CostOfWaiting: "blocks merge"})
 	if err != nil || ref.Revision != 2 || ref.DecisionID != dec {
 		t.Fatal(ref, err)
 	}
@@ -358,7 +358,7 @@ func TestAmendClosedDecisionSupersedes(t *testing.T) {
 	task, dec := v.Decision("CORE-60", contract.TierIrreversible)
 	_, err := v.E.ResolveDecision(bg, core.Caller{PrincipalID: Alice}, core.ResolveRequest{DecisionID: dec, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
 	must(t, err)
-	req := core.AmendRequest{DecisionID: dec, ExpectedDecisionRevision: 1, Summary: "Reconsider: drop v1 after all?", Evidence: []string{"new failing test"}, Choices: Choices(), DefaultChoiceID: "opt_keep"}
+	req := core.AmendRequest{DecisionID: dec, ExpectedDecisionRevision: 1, Summary: "Reconsider: drop v1 after all?", Evidence: []string{"new failing test"}, Choices: Choices(), DefaultChoiceID: "opt_keep", CostOfWaiting: "blocks merge"}
 	// A service principal cannot amend an irreversible decision.
 	asErr(t, errOf(v.E.AmendDecision(bg, core.Caller{PrincipalID: Lead}, req)), core.KindDenied, "human_principal_required")
 	ref, err := v.E.AmendDecision(bg, core.Caller{PrincipalID: Alice}, req)
@@ -380,12 +380,14 @@ func TestAmendClosedDecisionSupersedes(t *testing.T) {
 func TestOpenDecisionValidation(t *testing.T) {
 	v := New(t)
 	task := v.Task("CORE-70")
-	base := core.OpenDecisionRequest{TaskID: task, Escalation: contract.EscalationNeedsDecision, Tier: contract.TierRoutine, Summary: "q?", Evidence: []string{"e"}, Choices: Choices(), DefaultChoiceID: "opt_keep"}
+	base := core.OpenDecisionRequest{TaskID: task, Escalation: contract.EscalationNeedsDecision, Tier: contract.TierRoutine, Summary: "q?", Evidence: []string{"e"}, Choices: Choices(), DefaultChoiceID: "opt_keep", CostOfWaiting: "blocks merge"}
 	for name, mut := range map[string]func(*core.OpenDecisionRequest){
 		"no evidence": func(r *core.OpenDecisionRequest) { r.Evidence = nil },
 		"no summary":  func(r *core.OpenDecisionRequest) { r.Summary = " " },
 		"one choice":  func(r *core.OpenDecisionRequest) { r.Choices = r.Choices[:1] },
 		"bad default": func(r *core.OpenDecisionRequest) { r.DefaultChoiceID = "zzz" },
+		"no default":  func(r *core.OpenDecisionRequest) { r.DefaultChoiceID = "" },
+		"no cost":     func(r *core.OpenDecisionRequest) { r.CostOfWaiting = "  " },
 		"dup choice":  func(r *core.OpenDecisionRequest) { r.Choices = []contract.Choice{{ChoiceID: "a"}, {ChoiceID: "a"}} },
 		"bad tier":    func(r *core.OpenDecisionRequest) { r.Tier = "ultra" },
 	} {
