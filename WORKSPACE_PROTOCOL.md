@@ -8,7 +8,7 @@
 ## Status
 
 - owner: Human / project owner (`duchoang`)
-- version: 1
+- version: 2
 - last_reviewed: 2026-11-25
 - applies_to: repository root (`wolong`)
 - readers: Lead; Supervisor only when assigned to audit or update
@@ -106,12 +106,13 @@ observed evidence or blast radius; never run multi-agent ceremony by vibe.
   spawning writers:
   - seam files (built and frozen first by a single owner): shared contract
     schemas, ledger/event types, config types, and build/workspace manifests
-  - independent lanes (examples once bootstrapped):
-    - `core` (control plane ledger, leases, quotas, policy engine)
-    - `connectors` (shared connector worker pool & vendor adapters)
-    - `api-view` (HTTP Operator/Config API & `ViewDoc v1` projection)
-    - `cli` (break-glass CLI/TUI `wolong`)
-    - `docs` (normative specs & `docs/vi/` mirrors)
+  - independent lanes (bootstrapped Go package boundaries):
+    - `core` (`internal/core`, `internal/store` — control plane ledger, leases, quotas, policy engine)
+    - `connectors` (`internal/connector` — shared connector worker pool & vendor adapters)
+    - `api-view` (`internal/api`, `internal/view` — HTTP Operator/Config API & `ViewDoc v1` projection)
+    - `cli` (`internal/cli`, `cmd/wolong` — break-glass CLI/TUI `wolong`)
+    - `harness` (`internal/harness` — harness driver interface & adapters)
+    - `docs` (`docs/`, `docs/vi/` — normative specs & bilingual mirrors)
 - concurrent writers run in separate worktrees; Lead owns integration,
   conflict resolution via a single owner, and post-merge verification
 
@@ -239,16 +240,12 @@ exclusively via `settings.thinkingOptionId`. Never invent synthetic suffixes.
 
 ## Verification
 
-- exact checks by task class (update with concrete build/test commands once the
-  bootstrap stack is chosen):
-  - `Tiny / bounded`: targeted unit tests + typecheck/lint for touched files.
-  - `Cross-module / lifecycle-sensitive`: full subsystem test suite +
-    integration tests + fresh independent Reviewer sign-off.
-  - `Parallel lanes`: per-lane checks before merge + full post-merge
-    integration test suite on the combined candidate.
-  - `Large change / sensitive surface`: full test suite + adversarial/edge-case
-    tests (partition, stale epoch, duplicate webhook, prompt-injection framing,
-    `service`-principal rejection) + Dual/Team of Reviewers sign-off.
+- exact checks by task class (pinned for the Go bootstrap stack):
+  - Baseline commands: `go build ./cmd/wolong`, `go vet ./...`, `go test -race -count=1 ./...`.
+  - `Tiny / bounded`: `go vet` + targeted `go test -race -count=1` for touched packages, followed by full `go test -race -count=1 ./...` before handback.
+  - `Cross-module / lifecycle-sensitive`: `go build ./cmd/wolong`, `go vet ./...`, full `go test -race -count=1 ./...` + fresh independent Reviewer sign-off.
+  - `Parallel lanes`: per-lane `go vet` & `go test -race -count=1` before merge + full `go build ./cmd/wolong && go vet ./... && go test -race -count=1 ./...` on the combined candidate.
+  - `Large change / sensitive surface`: full `go build ./cmd/wolong && go vet ./... && go test -race -count=1 ./...` + adversarial/edge-case tests (partition, stale epoch, duplicate webhook, prompt-injection framing, `service`-principal rejection) + Dual/Team of Reviewers sign-off.
 - candidate identity requirements: every review and acceptance record names the
   exact git commit SHA (or worktree branch + diff hash) and the exact commands
   run with observed pass/fail outputs.
