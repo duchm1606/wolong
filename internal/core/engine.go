@@ -1,0 +1,260 @@
+// Package core is Wolong's deterministic control plane: one writer, one
+// ledger, one transaction per transition. It never branches on connector
+// vendor or harness names: connectorType and driver IDs are opaque strings
+// that are stored and echoed, and harness authority is reasoned about only
+// through capabilities.
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/duchoang/wolong/internal/contract"
+	"github.com/duchoang/wolong/internal/harness"
+	"github.com/duchoang/wolong/internal/store"
+)
+
+// Surfaces a closure can arrive through.
+const (
+	SurfaceOperatorAPI = "operator_api"
+	SurfaceConnector   = "connector"
+)
+
+// Options configures an Engine.
+type Options struct {
+	// Now is the clock; defaults to time.Now.
+	Now func() time.Time
+	// Harnesses resolves seat admission by capability; may be nil until seats are used.
+	Harnesses *harness.Registry
+	// DecisionTTL is how long a decision stays open before an expiry alert.
+	// Expiry never closes it. Defaults to 24h.
+	DecisionTTL time.Duration
+}
+
+// Engine is the single-writer Core.
+type Engine struct {
+	st  *store.Store
+	now func() time.Time
+	hr  *harness.Registry
+	ttl time.Duration
+}
+
+// New builds an Engine over an open store.
+func New(st *store.Store, o Options) *Engine {
+	e := &Engine{st: st, now: o.Now, hr: o.Harnesses, ttl: o.DecisionTTL}
+	if e.now == nil {
+		e.now = time.Now
+	}
+	if e.ttl == 0 {
+		e.ttl = 24 * time.Hour
+	}
+	return e
+}
+
+// Caller is an authenticated Operator API principal. Core loads the
+// principalKind from the ledger; it is never taken from the caller.
+type Caller struct {
+	PrincipalID string
+}
+
+// who attributes a ledger event.
+type who struct {
+	principalID string
+	kind        contract.PrincipalKind
+	surface     string
+	channel     string
+}
+
+// tc is one open ledger transaction.
+type tc struct {
+	e   *Engine
+	ctx context.Context
+	tx  *sql.Tx
+	now int64 // unix ms
+}
+
+// run executes fn as one transaction. A nil error commits. A persisted
+// *Error (a recorded denial or conflict) commits its audit rows and is then
+// returned. Anything else rolls back.
+func (e *Engine) run(ctx context.Context, fn func(*tc) error) error {
+	tx, err := e.st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	t := &tc{e: e, ctx: ctx, tx: tx, now: e.now().UnixMilli()}
+	err = fn(t)
+	if err == nil {
+		return tx.Commit()
+	}
+	var ee *Error
+	if errors.As(err, &ee) && ee.persist {
+		if cerr := tx.Commit(); cerr != nil {
+			return cerr
+		}
+		return ee
+	}
+	tx.Rollback()
+	return err
+}
+
+// recorded turns a failure into one whose audit rows survive.
+func recorded(e *Error) *Error { e.persist = true; return e }
+
+func newID(prefix string) string {
+	var b [10]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err) // crypto/rand failure is unrecoverable
+	}
+	return prefix + hex.EncodeToString(b[:])
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+// event appends one immutable ledger/audit record and returns its seq.
+func (t *tc) event(taskID, projectID, kind, summary string, w who, outcome string, detail any) (int64, error) {
+	var task, proj any
+	if taskID != "" {
+		task = taskID
+	}
+	if projectID != "" {
+		proj = projectID
+	}
+	if detail == nil {
+		detail = map[string]any{}
+	}
+	res, err := t.tx.ExecContext(t.ctx, `INSERT INTO events(at, task_id, project_id, kind, summary, principal_id, principal_kind, surface, channel, outcome, detail)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, t.now, task, proj, kind, summary, w.principalID, string(w.kind), w.surface, w.channel, outcome, mustJSON(detail))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// alert raises a visible alert once per (kind, subject).
+func (t *tc) alert(projectID, severity, kind, subjectID, message string) error {
+	var proj any
+	if projectID != "" {
+		proj = projectID
+	}
+	_, err := t.tx.ExecContext(t.ctx, `INSERT OR IGNORE INTO alerts(alert_id, project_id, severity, kind, subject_id, message, created_at)
+		VALUES (?,?,?,?,?,?,?)`, newID("alrt_"), proj, severity, kind, subjectID, message, t.now)
+	return err
+}
+
+// claimIngress records (connectionId, sourceEventId); false means duplicate.
+func (t *tc) claimIngress(connID, sourceEventID, envelopeType string) (bool, error) {
+	res, err := t.tx.ExecContext(t.ctx, `INSERT OR IGNORE INTO ingress(connection_id, source_event_id, envelope_type, received_at) VALUES (?,?,?,?)`,
+		connID, sourceEventID, envelopeType, t.now)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// connection is a ConnectionBinding row. connectorType is opaque metadata.
+type connection struct {
+	ID, Type, ProjectID, Tenant string
+	Enabled, Primary, Mirror    bool
+}
+
+func (t *tc) connection(id string) (connection, error) {
+	var c connection
+	var en, pr, mi int
+	err := t.tx.QueryRowContext(t.ctx, `SELECT connection_id, connector_type, project_id, external_tenant_id, enabled, primary_decision_channel, mirror_decision_status
+		FROM connections WHERE connection_id=?`, id).Scan(&c.ID, &c.Type, &c.ProjectID, &c.Tenant, &en, &pr, &mi)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, notFound("unknown_connection", "connection %q is not bound", id)
+	}
+	if err != nil {
+		return c, err
+	}
+	c.Enabled, c.Primary, c.Mirror = en == 1, pr == 1, mi == 1
+	if !c.Enabled {
+		return c, &Error{Kind: KindDenied, Code: "connection_disabled", Message: fmt.Sprintf("connection %q is disabled", id)}
+	}
+	return c, nil
+}
+
+// principal is a ledger principal; kind is authoritative.
+type principal struct {
+	ID    string
+	Kind  contract.PrincipalKind
+	Tiers map[contract.AuthorityTier]bool // for a project; filled by grant()
+}
+
+func (t *tc) loadPrincipal(id string) (principal, bool, error) {
+	var p principal
+	var kind string
+	err := t.tx.QueryRowContext(t.ctx, `SELECT principal_id, kind FROM principals WHERE principal_id=?`, id).Scan(&p.ID, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p, false, nil
+	}
+	p.Kind = contract.PrincipalKind(kind)
+	return p, err == nil, err
+}
+
+// grants reports whether principalID may rule on tier within projectID.
+func (t *tc) grants(principalID, projectID string, tier contract.AuthorityTier) (bool, error) {
+	var tiers string
+	err := t.tx.QueryRowContext(t.ctx, `SELECT tiers FROM principal_grants WHERE principal_id=? AND project_id=?`, principalID, projectID).Scan(&tiers)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, s := range splitComma(tiers) {
+		if contract.AuthorityTier(s) == tier {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func splitComma(s string) []string {
+	var out []string
+	cur := ""
+	for _, r := range s {
+		if r == ',' {
+			if cur != "" {
+				out = append(out, cur)
+			}
+			cur = ""
+			continue
+		}
+		cur += string(r)
+	}
+	if cur != "" {
+		out = append(out, cur)
+	}
+	return out
+}
+
+func parseTime(field, s string) error {
+	if _, err := time.Parse(time.RFC3339, s); err != nil {
+		return invalid("bad_timestamp", "%s must be RFC3339: %v", field, err)
+	}
+	return nil
+}
+
+const maxText = 64 << 10
+
+func checkText(field, s string) error {
+	if len(s) > maxText {
+		return invalid("text_too_large", "%s exceeds %d bytes", field, maxText)
+	}
+	return nil
+}
