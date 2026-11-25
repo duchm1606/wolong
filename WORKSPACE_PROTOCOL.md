@@ -177,9 +177,9 @@ and `list_providers`; the Lead must not re-derive routing per task):
 | Role / Task Tier | Provider / Model ID | `settings.modeId` | `settings.thinkingOptionId` | Notes |
 |---|---|---|---|---|
 | **Lead** | `devin-lead/gemini-4-neon-high` | `bypass` | `medium` | Exact Devin base model ID (`gemini-4-neon-high`), effort controlled via `thinkingOptionId: "medium"` |
-| **Hard / Core Builder & Architect** | `peer/claude-sonnet-5-5` | `bypassPermissions` (write) / `plan` (read-only) | `high` | Core ledger, leases, multi-host quotas, lifecycle, cross-module refactors, complex architecture |
+| **Hard / Core Builder & Architect** | `peer/claude-sonnet-5-5` | `bypassPermissions` | `high` | Core ledger, leases, multi-host quotas, lifecycle, cross-module refactors, complex architecture *(read-only by brief law when acting as Architect)* |
 | **Easy / Bounded / Lane Builder** | `devin-peer/swe-2-1-medium` | `bypass` | `high` | Bounded features, isolated parallel lanes, routine tests, docs, small fixes |
-| **Reviewer (Primary / Single)** | `peer/claude-opus-5-5` | `plan` | `high` | Independent read-only verifier / reviewer on frozen candidates |
+| **Reviewer (Primary / Single)** | `peer/claude-opus-5-5` | `bypassPermissions` *(read-only by brief law)* | `high` | Independent read-only verifier / reviewer on frozen candidates |
 | **Reviewer (Dual-Lane Secondary)** | `codex-peer/deepseek-v4-1-flash-1017` | `full-access` *(read-only by brief law)* | `high` | Direct LLMHub API (no delegate); fast_mode stays OFF (`do not pass features.fast_mode`). Fallback if `codex-peer` is unavailable: `devin-peer/deepseek-v4-1-flash-1017-high` (`bypass`, `high`) |
 | **Dual Council — Seat A** | `devin-peer/claude-fable-5-2-medium` | `bypass` *(read-only by brief law)* | `high` | Sealed design/architecture proposal |
 | **Dual Council — Seat B** | `devin-peer/gpt-6-2-astra-medium` | `bypass` *(read-only by brief law)* | `high` | Sealed design/architecture proposal |
@@ -201,9 +201,11 @@ exclusively via `settings.thinkingOptionId`. Never invent synthetic suffixes.
   artifact (commit/diff), governing spec/constraints, and the open question (in
   multi-reviewer passes, a seat may receive a primary lens while remaining free
   to report any material defect outside it)
-- for `devin-peer` and `codex-peer` read-only seats running in `bypass` or
-  `full-access`, the brief must state `READ-ONLY: do not modify, create, or
-  delete any repository files` explicitly
+- all seats run in unattended bypass/full-access mode (`bypassPermissions` for
+  Claude `peer`, `bypass` for `devin-*`, `full-access` for `codex-peer`); for
+  every read-only seat (Architect, Scout, Reviewer, Council), the brief must
+  state `READ-ONLY: do not modify, create, or delete any repository files`
+  explicitly
 
 ## Context budget
 
@@ -314,7 +316,7 @@ exclusively via `settings.thinkingOptionId`. Never invent synthetic suffixes.
   - Easy/Bounded/Lane Builder: `provider: "devin-peer/swe-2-1-medium"`,
     `settings: { modeId: "bypass", thinkingOptionId: "high" }`
   - Primary Reviewer: `provider: "peer/claude-opus-5-5"`,
-    `settings: { modeId: "plan", thinkingOptionId: "high" }`
+    `settings: { modeId: "bypassPermissions", thinkingOptionId: "high" }`
   - Dual Reviewer (economical, direct LLMHub):
     `provider: "codex-peer/deepseek-v4-1-flash-1017"`,
     `settings: { modeId: "full-access", thinkingOptionId: "high" }`
