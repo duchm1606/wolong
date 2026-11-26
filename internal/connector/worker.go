@@ -52,6 +52,8 @@ type Worker struct {
 	reported      contract.ConnectionHealth
 	haveReported  bool
 	configuredYet bool
+	// cursor is the inbound poll position of a Poller adapter; in memory only.
+	cursor string
 }
 
 // NewWorker validates cfg and builds a Worker.
@@ -167,10 +169,14 @@ func (w *Worker) syncHealth(ctx context.Context) {
 }
 
 // RunOnce does at most one unit of work: refresh the connection settings,
-// then, if the connection is enabled, not paused, its breaker admits an attempt
-// and its rate limit has a token, claim one intent and deliver it. It reports
-// whether an intent was handled. Claims are taken one at a time so a lease is
-// never held for an intent the worker is not about to attempt.
+// poll an inbound Poller adapter (when the connection is enabled), then, if the
+// connection is enabled, not paused, its breaker admits an attempt and its rate
+// limit has a token, claim one intent and deliver it. It reports whether
+// anything was handled: an intent, or at least one inbound signal. Claims are
+// taken one at a time so a lease is never held for an intent the worker is not
+// about to attempt. The inbound step never returns an error and is bounded by
+// the attempt timeout, so a failing or slow platform poll cannot starve
+// outbound delivery.
 func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	cfg, err := w.cfg.Client.Config(ctx, w.cfg.ConnectionID)
 	if err != nil {
@@ -180,20 +186,86 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	now := w.cfg.Now()
 	admitted := cfg.Enabled && !now.Before(w.pausedUntil) && w.breaker.allow(now)
 	w.syncHealth(ctx) // reports open -> half_open as soon as the cooldown ends
+	forwarded := 0
+	if cfg.Enabled {
+		forwarded = w.pollInbound(ctx)
+	}
 	if !admitted || !w.bucket.available(now) {
-		return false, nil
+		return forwarded > 0, nil
 	}
 	intents, err := w.cfg.Client.Claim(ctx, w.cfg.ConnectionID, w.cfg.ClaimOwner, 1, w.cfg.ClaimTTL)
 	if err != nil {
-		return false, fmt.Errorf("claim: %w", err)
+		return forwarded > 0, fmt.Errorf("claim: %w", err)
 	}
 	if len(intents) == 0 {
-		return false, nil
+		return forwarded > 0, nil
 	}
 	w.bucket.take(now)
 	w.handle(ctx, intents[0])
 	w.syncHealth(ctx)
 	return true, nil
+}
+
+// pollInbound polls a Poller adapter once and forwards what it returned to
+// Core. It returns how many signals of a fully forwarded batch Core took
+// (accepted or definitively refused); 0 after any failure. Any failure is logged and leaves the cursor where it was, so the
+// next RunOnce polls the same range again (Core dedups the replay). A
+// non-Poller adapter is skipped.
+func (w *Worker) pollInbound(ctx context.Context) (forwarded int) {
+	p, ok := w.cfg.Adapter.(Poller)
+	if !ok {
+		return 0
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			w.cfg.Logf("connection %s: inbound poll panic: %v", w.cfg.ConnectionID, r)
+			forwarded = 0
+		}
+	}()
+	pctx, cancel := context.WithTimeout(ctx, w.cfg.AttemptTimeout)
+	defer cancel()
+	sigs, next, err := p.Poll(pctx, w.cursor)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.cfg.Logf("connection %s: inbound poll: %v", w.cfg.ConnectionID, err)
+		}
+		return 0
+	}
+	for _, sig := range sigs {
+		if err := w.cfg.Client.PostSignal(ctx, sig); err != nil {
+			if ctx.Err() != nil {
+				return 0
+			}
+			if retryableIngress(err) {
+				w.cfg.Logf("connection %s: forward signal %s: %v (will poll again from the same cursor)", w.cfg.ConnectionID, sig.SourceEventID, err)
+				// The cursor stays, so the batch is re-polled and Core dedups the
+				// replay. Report no progress: a replay of signals Core already holds
+				// must not make Run skip its idle wait and hammer a failing Core.
+				return 0
+			}
+			// Core understood and refused this signal; repeating cannot help and
+			// it must not wedge every signal behind it.
+			w.cfg.Logf("connection %s: signal %s refused by Core, skipping: %v", w.cfg.ConnectionID, sig.SourceEventID, err)
+		}
+		forwarded++
+	}
+	w.cursor = next
+	return forwarded
+}
+
+// retryableIngress reports whether a failed PostSignal may succeed later:
+// transport failures, 5xx, and the 4xx statuses that describe the caller's
+// standing (401, 403) or load (408, 429) rather than the signal itself.
+func retryableIngress(err error) bool {
+	var he *HTTPError
+	if !errors.As(err, &he) {
+		return true
+	}
+	switch he.Status {
+	case 401, 403, 408, 429:
+		return true
+	}
+	return he.Status >= 500
 }
 
 // attemptResult is what one intent's delivery produced.

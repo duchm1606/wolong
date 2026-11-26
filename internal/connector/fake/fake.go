@@ -285,3 +285,67 @@ func (a *Adapter) Reconcile(_ context.Context, deliveryKey string) (connector.Re
 	}
 	return a.landed[deliveryKey], nil
 }
+
+// PollingAdapter is the fake Adapter that also implements connector.Poller. It
+// is a separate type so every existing fake Adapter stays push-only.
+type PollingAdapter struct {
+	*Adapter
+	pmu      sync.Mutex
+	pending  []contract.NormalizedSignal // signals the "platform" holds, oldest first
+	batch    int                         // max signals per Poll; 0 = all
+	pollErrs []error                     // consumed one per Poll before it answers
+	cursors  []string                    // the cursor each Poll was called with
+}
+
+// NewPolling builds a polling fake adapter over New().
+func NewPolling() *PollingAdapter { return &PollingAdapter{Adapter: New()} }
+
+// Enqueue adds signals to what the fake platform holds.
+func (p *PollingAdapter) Enqueue(sigs ...contract.NormalizedSignal) {
+	p.pmu.Lock()
+	p.pending = append(p.pending, sigs...)
+	p.pmu.Unlock()
+}
+
+// SetBatchSize caps how many signals one Poll returns (0 = all).
+func (p *PollingAdapter) SetBatchSize(n int) { p.pmu.Lock(); p.batch = n; p.pmu.Unlock() }
+
+// FailPolls makes the next len(errs) Polls fail with errs, in order.
+func (p *PollingAdapter) FailPolls(errs ...error) {
+	p.pmu.Lock()
+	p.pollErrs = append(p.pollErrs, errs...)
+	p.pmu.Unlock()
+}
+
+// PollCursors returns the cursor each Poll was called with.
+func (p *PollingAdapter) PollCursors() []string {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	return append([]string(nil), p.cursors...)
+}
+
+// Poll implements connector.Poller. The cursor is the count of signals already
+// returned ("" = 0), so a Poll that repeats an old cursor sees the same signals.
+func (p *PollingAdapter) Poll(_ context.Context, cursor string) ([]contract.NormalizedSignal, string, error) {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	p.cursors = append(p.cursors, cursor)
+	if len(p.pollErrs) > 0 {
+		err := p.pollErrs[0]
+		p.pollErrs = p.pollErrs[1:]
+		return nil, cursor, err
+	}
+	from := 0
+	if cursor != "" {
+		if _, err := fmt.Sscanf(cursor, "%d", &from); err != nil || from < 0 || from > len(p.pending) {
+			return nil, cursor, fmt.Errorf("fake: bad cursor %q", cursor)
+		}
+	}
+	to := len(p.pending)
+	if p.batch > 0 && from+p.batch < to {
+		to = from + p.batch
+	}
+	return append([]contract.NormalizedSignal(nil), p.pending[from:to]...), fmt.Sprintf("%d", to), nil
+}
+
+var _ connector.Poller = (*PollingAdapter)(nil)

@@ -184,6 +184,11 @@ func (t *tc) pickHost() (hostID, reason string, err error) {
 // a task with none is homed on the least-loaded eligible host. On success the
 // task is active; otherwise reason says why it still waits.
 func (t *tc) place(task taskRow) (bool, string, error) {
+	// A placement is a natural boundary: queued lateral and loosen config changes
+	// (host quotas among them) take effect before the slot decision is made.
+	if err := t.promoteConfig(); err != nil {
+		return false, "", err
+	}
 	if task.Stop != "" {
 		return false, waitReasonForStop(task.Stop), nil
 	}

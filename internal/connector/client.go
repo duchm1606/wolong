@@ -127,6 +127,14 @@ func (c *Client) PostReceipt(ctx context.Context, r contract.DeliveryReceipt) er
 	return c.do(ctx, http.MethodPost, "/v1/outbound/receipts", r, nil)
 }
 
+// PostSignal forwards one inbound NormalizedSignal to Core's ingress
+// (POST /v1/ingress/signals). A duplicate (connectionId, sourceEventId) is
+// accepted by Core without effect, so a repeated call is safe. A non-2xx
+// answer is an *HTTPError.
+func (c *Client) PostSignal(ctx context.Context, sig contract.NormalizedSignal) error {
+	return c.do(ctx, http.MethodPost, "/v1/ingress/signals", sig, nil)
+}
+
 // ReportHealth reports the connection's circuit-breaker state.
 func (c *Client) ReportHealth(ctx context.Context, connectionID string, h contract.ConnectionHealth) error {
 	return c.do(ctx, http.MethodPost, "/v1/outbound/health", map[string]any{

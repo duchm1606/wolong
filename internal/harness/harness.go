@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Capability is something a harness can mechanically enforce.
@@ -106,18 +107,56 @@ func EnforceCeiling(driver string, a Authority, caps CapabilitySet) error {
 	return nil
 }
 
-// SeatSpec describes a seat to launch.
+// SeatSpec describes a seat to launch. The first four fields are what Core
+// decides; the rest are the optional process parameters a live driver needs
+// and a stub ignores. Every optional field's zero value means "driver default".
 type SeatSpec struct {
 	SeatID    string
 	TaskID    string
 	Role      string
 	Authority Authority
+
+	// Workdir is the directory the seat's process runs in.
+	Workdir string
+	// Prompt is the initial instruction handed to the harness.
+	Prompt string
+	// SessionID, when set, resumes that native session instead of starting a
+	// fresh one (only meaningful to a driver with CapSessionResume).
+	SessionID string
+	// Model and Thinking select the model and reasoning level (opaque strings).
+	Model    string
+	Thinking string
+	// Env is extra environment (KEY -> value) added to the driver's base
+	// environment. A driver must not log values.
+	Env map[string]string
+	// Timeout bounds the whole session; 0 means no deadline.
+	Timeout time.Duration
 }
 
 // Seat is a launched seat handle.
 type Seat struct {
 	SeatID string
 	Driver string
+	// Session is the live process behind the seat. It is nil for a driver that
+	// does not run a process (the Stub), so callers must nil-check it.
+	Session Session
+}
+
+// Session is the process/session seam of a live seat. All methods are safe for
+// concurrent use.
+type Session interface {
+	// PID is the operating-system process ID of the seat's process, or 0 when
+	// there is none (yet, or any more).
+	PID() int
+	// Wait blocks until the session ends and returns nil for a clean exit.
+	// If ctx ends first it returns ctx.Err() and leaves the session running.
+	Wait(ctx context.Context) error
+	// Stop asks the session to end (graceful first, then forcible if ctx ends
+	// before it exits) and returns once it has. Stopping an ended session is a no-op.
+	Stop(ctx context.Context) error
+	// Output is the session's captured output so far (stdout and stderr,
+	// interleaved, bounded by the driver).
+	Output() string
 }
 
 // Driver is the one interface a harness adapter implements.

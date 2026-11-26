@@ -2,8 +2,8 @@
 // ingress API and host API. The three surfaces use pairwise-disjoint
 // credentials. Operator tokens map to ledger principals (the principal kind is
 // always loaded by Core from the ledger, never trusted from a client) and are
-// accepted only on /v1/view, /v1/decisions/*, /v1/tasks/*, /v1/hosts/{id}/commands
-// and /v1/config/*. Connector tokens are bound to the connectionIds they may
+// accepted only on /v1/view (and /v1/view/events), /v1/decisions/*, /v1/tasks/*,
+// /v1/hosts/{id}/commands and /v1/config/*. Connector tokens are bound to the connectionIds they may
 // speak for and are accepted only on /v1/ingress/* and /v1/outbound/*. Host
 // tokens are bound to the hostIds they may speak for and are accepted only on
 // /v1/hosts/{id}/{heartbeat,stop-confirmations,checkpoints}. No kind of token is
@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
@@ -47,6 +48,12 @@ type Config struct {
 	HostTokens map[string][]string
 	// Now is the clock used for health and view generation; defaults to time.Now.
 	Now func() time.Time
+	// SSEKeepAlive is the idle interval of GET /v1/view/events keepalive
+	// comments; defaults to DefaultSSEKeepAlive.
+	SSEKeepAlive time.Duration
+	// SSEDebounce is how long the event hub waits after a commit before it
+	// rebuilds the subscribers' views; defaults to view.DefaultDebounce.
+	SSEDebounce time.Duration
 }
 
 // Server is the HTTP API handler.
@@ -60,6 +67,11 @@ type Server struct {
 	now       func() time.Time
 	started   time.Time
 	mux       *http.ServeMux
+
+	hub          *view.Hub
+	sseKeepAlive time.Duration
+	done         chan struct{} // closed by Close: ends open event streams
+	closeOnce    sync.Once
 }
 
 // NewServer builds the API surface.
@@ -121,10 +133,16 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 		hostTok[token] = allowed
 	}
-	s := &Server{st: cfg.Store, engine: cfg.Engine, harnesses: cfg.Harnesses, tokens: tokens, connTok: connTok, hostTok: hostTok, now: now, started: now()}
+	keepAlive := cfg.SSEKeepAlive
+	if keepAlive <= 0 {
+		keepAlive = DefaultSSEKeepAlive
+	}
+	s := &Server{st: cfg.Store, engine: cfg.Engine, harnesses: cfg.Harnesses, tokens: tokens, connTok: connTok, hostTok: hostTok, now: now, started: now(),
+		hub: view.NewHub(cfg.Store, cfg.Engine, view.HubOptions{Now: now, Debounce: cfg.SSEDebounce}), sseKeepAlive: keepAlive, done: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("GET /v1/view", s.operatorOnly(s.handleView))
+	mux.HandleFunc("GET /v1/view/events", s.operatorOnly(s.handleViewEvents))
 	mux.HandleFunc("POST /v1/decisions/{decisionId}/resolve", s.operatorOnly(s.handleResolve))
 	mux.HandleFunc("POST /v1/decisions/{decisionId}/amend", s.operatorOnly(s.handleAmend))
 	mux.HandleFunc("POST /v1/ingress/signals", s.connectorOnly(s.handleIngressSignal))
@@ -135,6 +153,11 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /v1/outbound/health", s.connectorOnly(s.handleOutboundHealth))
 	mux.HandleFunc("GET /v1/outbound/connections/{connectionId}/config", s.connectorOnly(s.handleOutboundConfig))
 	mux.HandleFunc("POST /v1/config/identity-bindings/unbind", s.operatorOnly(s.handleUnbindIdentity))
+	mux.HandleFunc("GET /v1/config/{resource}", s.operatorOnly(s.handleConfigGet))
+	mux.HandleFunc("GET /v1/config/connections/{connectionId}", s.operatorOnly(s.handleConfigGetConnection))
+	mux.HandleFunc("PUT /v1/config/{resource}", s.operatorOnly(s.handleConfigPut))
+	mux.HandleFunc("PUT /v1/config/connections/{connectionId}", s.operatorOnly(s.handleConfigPutConnection))
+	mux.HandleFunc("GET /v1/tasks/{taskId}/tail", s.operatorOnly(s.handleTail))
 	mux.HandleFunc("POST /v1/tasks/{taskId}/commands", s.operatorOnly(s.handleTaskCommand))
 	mux.HandleFunc("POST /v1/hosts/{hostId}/commands", s.operatorOnly(s.handleHostCommand))
 	mux.HandleFunc("POST /v1/hosts/{hostId}/heartbeat", s.hostOnly(s.handleHostHeartbeat))

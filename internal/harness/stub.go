@@ -28,6 +28,13 @@ func (s *Stub) Capabilities() CapabilitySet { return s.caps }
 func (s *Stub) Launch(_ context.Context, spec SeatSpec) (Seat, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if spec.Env != nil { // the recorded copy must not alias the caller's map
+		env := make(map[string]string, len(spec.Env))
+		for k, v := range spec.Env {
+			env[k] = v
+		}
+		spec.Env = env
+	}
 	s.log = append(s.log, spec)
 	return Seat{SeatID: spec.SeatID, Driver: s.id}, nil
 }

@@ -64,6 +64,10 @@ func (e *Engine) UpdateHostQuota(ctx context.Context, c Caller, hostID string, q
 			map[string]any{"hostId": hostID, "quotaLimit": quotaLimit, "openTasksLimit": openTasksLimit, "previousQuotaLimit": h.QuotaLimit}); err != nil {
 			return err
 		}
+		// A stale queued policy document must not re-raise a quota set here at the next boundary.
+		if err := t.supersedePending(contract.ResourcePolicy, contract.DefaultConfigKey, "", w, "host.update_quota"); err != nil {
+			return err
+		}
 		_, err = t.schedule()
 		return err
 	})

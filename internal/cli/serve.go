@@ -12,8 +12,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,6 +27,7 @@ import (
 	"github.com/duchoang/wolong/internal/harness"
 	"github.com/duchoang/wolong/internal/harness/claude"
 	"github.com/duchoang/wolong/internal/harness/codex"
+	"github.com/duchoang/wolong/internal/harness/devin"
 	"github.com/duchoang/wolong/internal/store"
 )
 
@@ -314,6 +318,8 @@ type daemonParts struct {
 	close     func() error
 	tokenPath string
 	bootstrap bool
+	// liveDrivers are the harness drivers registered as live (opt-in), not stubs.
+	liveDrivers []string
 }
 
 // daemonOptions are the serve knobs that are not part of the ledger.
@@ -325,6 +331,147 @@ type daemonOptions struct {
 	listenAddr string
 	// hosts configures the multi-host fences (heartbeat timeout, partition TTL, archive grace).
 	hosts hostOptions
+	// harnesses selects the opt-in live harness drivers. The zero value keeps
+	// every driver an isolated stub that never runs a process.
+	harnesses harnessOptions
+}
+
+// harnessOptions are the opt-in live harness drivers of `wolong serve`. A live
+// driver is registered only when its binary flag is set; otherwise the stub
+// stays registered, so a default `wolong serve` (and every test) never runs a
+// real claude, codex or devin.
+type harnessOptions struct {
+	claudeBin string
+
+	codexBin, codexModel, codexProfile, codexProvider string
+	codexConfig                                       kvFlag
+
+	devinBin, devinReadOnlyMode, devinWriteMode string
+	devinArgs                                   []string
+	devinAutoApprove                            bool
+
+	// timeout is the default session timeout of every live driver (0: none).
+	timeout time.Duration
+}
+
+// kvFlag is a repeatable `key=value` flag.
+type kvFlag map[string]string
+
+func (f *kvFlag) String() string {
+	if f == nil {
+		return ""
+	}
+	keys := make([]string, 0, len(*f))
+	for k := range *f {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",") // keys only: values may be secrets
+}
+
+func (f *kvFlag) Set(v string) error {
+	k, val, ok := strings.Cut(v, "=")
+	if !ok || strings.TrimSpace(k) == "" {
+		return errors.New("expected key=value")
+	}
+	if *f == nil {
+		*f = kvFlag{}
+	}
+	(*f)[strings.TrimSpace(k)] = val
+	return nil
+}
+
+// validate rejects option combinations that would silently do nothing, and
+// live binaries that cannot be found, so a typo fails at startup rather than
+// at the first seat.
+func (o harnessOptions) validate() error {
+	need := func(bin, flagName string, set bool, others string) error {
+		if set && bin == "" {
+			return fmt.Errorf("%s requires %s (live drivers are opt-in)", others, flagName)
+		}
+		return nil
+	}
+	for _, c := range []error{
+		need(o.codexBin, "--codex-bin", o.codexModel != "", "--codex-model"),
+		need(o.codexBin, "--codex-bin", o.codexProfile != "", "--codex-profile"),
+		need(o.codexBin, "--codex-bin", o.codexProvider != "", "--codex-provider"),
+		need(o.codexBin, "--codex-bin", len(o.codexConfig) > 0, "--codex-config"),
+		need(o.devinBin, "--devin-bin", len(o.devinArgs) > 0, "--devin-args"),
+		need(o.devinBin, "--devin-bin", o.devinReadOnlyMode != "", "--devin-read-only-mode"),
+		need(o.devinBin, "--devin-bin", o.devinWriteMode != "", "--devin-write-mode"),
+		need(o.devinBin, "--devin-bin", o.devinAutoApprove, "--devin-auto-approve"),
+	} {
+		if c != nil {
+			return c
+		}
+	}
+	if o.timeout < 0 {
+		return errors.New("--harness-timeout must not be negative")
+	}
+	for flagName, bin := range map[string]string{"--claude-bin": o.claudeBin, "--codex-bin": o.codexBin, "--devin-bin": o.devinBin} {
+		if bin == "" {
+			continue
+		}
+		if _, err := exec.LookPath(bin); err != nil {
+			return fmt.Errorf("%s: %w", flagName, err)
+		}
+	}
+	return nil
+}
+
+// buildHarnessRegistry registers claude-code and codex (live when their binary
+// flag is set, the isolated stub otherwise) and devin (live only, when set). It returns the IDs of
+// the live drivers. RegisterHost snapshots the capabilities of whatever is
+// registered here, so a live driver's (narrower, truthful) ceiling is what
+// Core sees.
+func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error) {
+	if err := o.validate(); err != nil {
+		return nil, nil, err
+	}
+	reg := harness.NewRegistry()
+	var live []string
+	add := func(d harness.Driver, isLive bool) error {
+		if err := reg.Register(d); err != nil {
+			return err
+		}
+		if isLive {
+			live = append(live, d.ID())
+		}
+		return nil
+	}
+	var err error
+	if o.claudeBin != "" {
+		err = add(claude.NewLive(claude.LiveConfig{BinaryPath: o.claudeBin, DefaultTimeout: o.timeout}), true)
+	} else {
+		err = add(claude.New(), false)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if o.codexBin != "" {
+		err = add(codex.NewLive(codex.LiveConfig{
+			BinaryPath: o.codexBin, Model: o.codexModel, Profile: o.codexProfile, Provider: o.codexProvider,
+			ConfigOverrides: o.codexConfig, DefaultTimeout: o.timeout,
+		}), true)
+	} else {
+		err = add(codex.New(), false)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	// devin has no default registration: the default registry stays exactly
+	// claude-code + codex stubs (the default `wolong serve` surface, asserted by
+	// the compiled-CLI e2e test), and devin joins it only when opted in live.
+	if o.devinBin != "" {
+		err = add(devin.NewLive(devin.LiveConfig{
+			BinaryPath: o.devinBin, Args: o.devinArgs, ReadOnlyMode: o.devinReadOnlyMode, WriteMode: o.devinWriteMode,
+			AutoApprove: o.devinAutoApprove, DefaultTimeout: o.timeout,
+		}), true)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return reg, live, nil
 }
 
 // hostOptions are the serve knobs of the host/lifecycle machinery.
@@ -388,11 +535,8 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 		st.Close()
 		return nil, err
 	}
-	reg := harness.NewRegistry()
-	if err := reg.Register(claude.New()); err != nil {
-		return fail(err)
-	}
-	if err := reg.Register(codex.New()); err != nil {
+	reg, liveDrivers, err := buildHarnessRegistry(opts.harnesses)
+	if err != nil {
 		return fail(err)
 	}
 	portal := portalBaseURL(opts.listenAddr)
@@ -430,7 +574,7 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 	if err != nil {
 		return fail(err)
 	}
-	return &daemonParts{handler: apiServer, engine: engine, store: st, close: closeStore, tokenPath: tokenPath, bootstrap: bootstrap, hosts: opts.hosts}, nil
+	return &daemonParts{handler: apiServer, engine: engine, store: st, close: closeStore, tokenPath: tokenPath, bootstrap: bootstrap, hosts: opts.hosts, liveDrivers: liveDrivers}, nil
 }
 
 // portalBaseURL turns a listen address into the URL operators reach the daemon
@@ -535,8 +679,21 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&hosts.archiveGrace, "archive-grace", hosts.archiveGrace, "undo window between an archive request and its checkpoint/teardown")
 	fs.DurationVar(&hosts.hostSweepInterval, "host-sweep-interval", hosts.hostSweepInterval, "how often hosts are checked for missed heartbeats")
 	fs.DurationVar(&hosts.lifecycleSweepInterval, "lifecycle-sweep-interval", hosts.lifecycleSweepInterval, "how often the 4-tier lifecycle sweep runs (archive teardown, purge)")
+	var ho harnessOptions
+	fs.StringVar(&ho.claudeBin, "claude-bin", "", "opt in to the live claude-code driver using this claude executable (default: isolated stub)")
+	fs.StringVar(&ho.codexBin, "codex-bin", "", "opt in to the live codex driver using this codex executable (default: isolated stub)")
+	fs.StringVar(&ho.codexModel, "codex-model", "", "default codex model (-m) for seats that name none; needs --codex-bin")
+	fs.StringVar(&ho.codexProfile, "codex-profile", "", "codex profile (-p); needs --codex-bin")
+	fs.StringVar(&ho.codexProvider, "codex-provider", "", "codex model provider (-c model_provider=...); needs --codex-bin")
+	fs.Var(&ho.codexConfig, "codex-config", "codex config override passed as -c key=value (repeatable), e.g. model_providers.deepseek.base_url=https://...; needs --codex-bin")
+	fs.StringVar(&ho.devinBin, "devin-bin", "", "opt in to the live devin driver (ACP over stdio) using this devin executable (devin is not registered by default)")
+	devinArgs := fs.String("devin-args", "", "arguments that start the ACP server, space separated (default \"acp\"); needs --devin-bin")
+	fs.StringVar(&ho.devinReadOnlyMode, "devin-read-only-mode", "", "ACP session mode id that makes a devin seat read-only; without it devin cannot enforce read-only; needs --devin-bin")
+	fs.StringVar(&ho.devinWriteMode, "devin-write-mode", "", "ACP session mode id applied to devin seats that are not read-only; needs --devin-bin")
+	fs.BoolVar(&ho.devinAutoApprove, "devin-auto-approve", false, "grant the devin agent's permission requests for seats that are not read-only (default: deny); needs --devin-bin")
+	fs.DurationVar(&ho.timeout, "harness-timeout", 0, "default session timeout of every live harness driver (0: none)")
 	workspaceRoot := fs.String("workspace-root", "", "directory under which archive teardown may delete workspaces (default: <db dir>/workspaces)")
-	positional, err := parseInterspersed(fs, args, "bootstrap-local")
+	positional, err := parseInterspersed(fs, args, "bootstrap-local", "devin-auto-approve")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -545,6 +702,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(positional) != 0 {
 		fmt.Fprintln(stderr, "error: serve does not accept positional arguments")
+		return 2
+	}
+	ho.devinArgs = strings.Fields(*devinArgs)
+	if err := ho.validate(); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
 		return 2
 	}
 	if *dbPath == "" {
@@ -571,7 +733,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: listen:", err)
 		return 1
 	}
-	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String(), hosts: hosts})
+	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String(), hosts: hosts, harnesses: ho})
 	if err != nil {
 		ln.Close()
 		fmt.Fprintln(stderr, "error: prepare daemon:", err)
@@ -579,12 +741,25 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 	defer parts.close()
 
-	server := &http.Server{Handler: parts.handler, ReadHeaderTimeout: 5 * time.Second}
+	// Every request context derives from baseCtx, and Shutdown cancels it first:
+	// a long-lived stream (SSE, tail -f) watching r.Context() ends at once
+	// instead of holding server.Shutdown until its timeout.
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	server := &http.Server{
+		Handler:           parts.handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
+	}
+	server.RegisterOnShutdown(cancelBase)
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(ln) }()
 
 	fmt.Fprintf(stdout, "wolong serve listening on http://%s\n", ln.Addr())
 	fmt.Fprintf(stdout, "database: %s\n", *dbPath)
+	if len(parts.liveDrivers) > 0 {
+		fmt.Fprintf(stdout, "live harness drivers (opt-in): %s\n", strings.Join(parts.liveDrivers, ", "))
+	}
 	if parts.bootstrap {
 		fmt.Fprintf(stdout, "bootstrap-local: seeded %s, %s, %s and %s\n", localProjectID, localConnectionID, localHumanPrincipal, localServicePrincipal)
 		fmt.Fprintf(stdout, "local token file: %s (mode 0600; isolated local-only credentials: human/service for the Operator API, connector for ingress, host for %s)\n", parts.tokenPath, localHostID)
