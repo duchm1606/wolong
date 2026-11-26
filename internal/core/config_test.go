@@ -620,8 +620,14 @@ func TestConfigIdentityBindings(t *testing.T) {
 	// re-pointing an account at another principal is a loosen
 	_, err = putCfg(v, lead, resBindings, "", 2, contract.IdentityBindingsConfig{Bindings: []contract.IdentityBinding{b("U_ALICE", Bob), b("U_BOB", Bob), b("U_CAROL", Carol)}})
 	wantCode(t, err, "human_principal_required")
-	// removing bindings revokes authority: a tighten, effective at once, any principal
-	r, err = putCfg(v, lead, resBindings, "", 2, contract.IdentityBindingsConfig{Bindings: []contract.IdentityBinding{b("U_BOB", Bob)}})
+	// removing bindings revokes authority: a tighten, effective at once, but like
+	// UnbindIdentity it is human-only: a service principal is refused and nothing moves
+	_, err = putCfg(v, lead, resBindings, "", 2, contract.IdentityBindingsConfig{Bindings: []contract.IdentityBinding{b("U_BOB", Bob)}})
+	wantCode(t, err, "human_principal_required")
+	if live("U_ALICE") != Alice || live("U_CAROL") != Carol {
+		t.Fatal("a refused removal must not mutate")
+	}
+	r, err = putCfg(v, alice, resBindings, "", 2, contract.IdentityBindingsConfig{Bindings: []contract.IdentityBinding{b("U_BOB", Bob)}})
 	must(t, err)
 	if r.Direction != contract.DirectionTighten || r.Status != contract.ApplyEffective {
 		t.Fatalf("%+v", r)
@@ -701,5 +707,204 @@ func TestConfigPutNotifiesSubscribers(t *testing.T) {
 	case <-ch:
 	default:
 		t.Fatal("a recorded denial must notify")
+	}
+}
+
+// ---- remediation: out-of-band mutations supersede queued config (F1) ---------
+
+func supersededEvents(v *Env, resource, key string) int {
+	return cfgEvents(v, core.EventConfigSuperseded, resource, key)
+}
+
+func TestConfigQueuedBindingsLoosenCannotResurrectUnboundIdentity(t *testing.T) {
+	v := New(t)
+	live := func(actor string) string {
+		return v.Str(`SELECT principal_id FROM identity_bindings WHERE connector_type='typeX' AND external_tenant_id=? AND external_actor_id=?`, Tenant, actor)
+	}
+	b := func(actor, principal string) contract.IdentityBinding {
+		return contract.IdentityBinding{ConnectorType: "typeX", ExternalTenantID: Tenant, ExternalActorID: actor, PrincipalID: principal}
+	}
+	// queue a loosen that restates U_ALICE and U_BOB and adds U_CAROL
+	_, err := putCfg(v, alice, resBindings, "", 0, contract.IdentityBindingsConfig{Bindings: []contract.IdentityBinding{b("U_ALICE", Alice), b("U_BOB", Bob), b("U_CAROL", Carol)}})
+	must(t, err)
+	// out of band, the operator revokes U_BOB
+	must(t, v.E.UnbindIdentity(bg, alice, ConnA, "U_BOB"))
+	if d := getCfg(t, v, alice, resBindings, ""); len(d.Pending) != 0 {
+		t.Fatalf("the stale queued document must be dropped: %+v", d.Pending)
+	}
+	if supersededEvents(v, "identity-bindings", dflt) != 1 {
+		t.Fatal("the supersession must be an immutable audit event")
+	}
+	v.Task("REF-unbind-boundary")
+	if live("U_BOB") != "" {
+		t.Fatalf("a stale queued loosen resurrected a revoked identity binding: %q", live("U_BOB"))
+	}
+	if live("U_CAROL") != "" || cfgEvents(v, core.EventConfigPromoted, "identity-bindings", dflt) != 0 {
+		t.Fatal("nothing queued may be promoted")
+	}
+
+	// the other direction: an out-of-band BindIdentity must not be wiped by a stale document
+	_, err = putCfg(v, alice, resBindings, "", 1, contract.IdentityBindingsConfig{Bindings: []contract.IdentityBinding{b("U_ALICE", Alice), b("U_CAROL", Carol)}})
+	must(t, err)
+	must(t, v.E.BindIdentity(bg, alice, ConnA, "U_BOB", Bob))
+	if supersededEvents(v, "identity-bindings", dflt) != 2 {
+		t.Fatal("BindIdentity must supersede the queued document too")
+	}
+	v.Task("REF-bind-boundary")
+	if live("U_BOB") != Bob || live("U_CAROL") != "" {
+		t.Fatalf("a stale queued document overwrote the out-of-band bind: bob=%q carol=%q", live("U_BOB"), live("U_CAROL"))
+	}
+}
+
+func TestConfigQueuedQuotaLoosenCannotReRaiseTightenedQuota(t *testing.T) {
+	v := New(t)
+	quota := func(limit int) contract.PolicyConfig {
+		return contract.PolicyConfig{HostQuotas: []contract.HostQuota{{HostID: hostLocal, Limit: limit}}, BlastRadiusRules: []contract.BlastRadiusRule{}}
+	}
+	_, err := putCfg(v, alice, resPolicy, "", 0, quota(2)) // live 4 -> 2: tighten
+	must(t, err)
+	r, err := putCfg(v, alice, resPolicy, "", 1, quota(3)) // 2 -> 3: queued loosen
+	must(t, err)
+	if r.Status != contract.ApplyNextBoundary {
+		t.Fatalf("%+v", r)
+	}
+	// out of band, the operator tightens the quota further
+	must(t, v.E.UpdateHostQuota(bg, alice, hostLocal, 1, 8))
+	if supersededEvents(v, "policy", dflt) != 1 {
+		t.Fatal("UpdateHostQuota must supersede the queued policy with an audit event")
+	}
+	if _, err := v.E.ScheduleWaitingTasks(bg); err != nil {
+		t.Fatal(err)
+	}
+	v.Task("REF-quota-boundary")
+	if got := v.Count(`SELECT quota_limit FROM hosts WHERE host_id=?`, hostLocal); got != 1 {
+		t.Fatalf("a stale queued loosen re-raised a tightened quota to %d", got)
+	}
+	if cfgEvents(v, core.EventConfigPromoted, "policy", dflt) != 0 {
+		t.Fatal("nothing queued may be promoted")
+	}
+}
+
+func TestConfigQueuedConnectionEnableCannotReEnableDisabledConnection(t *testing.T) {
+	v := New(t)
+	_, err := putCfg(v, alice, resConn, ConnM, 0, connMirror(func(p *contract.ConnectionConfigPayload) { p.Enabled = false }))
+	must(t, err)
+	r, err := putCfg(v, alice, resConn, ConnM, 1, connMirror()) // queued enable
+	must(t, err)
+	if r.Status != contract.ApplyNextBoundary {
+		t.Fatalf("%+v", r)
+	}
+	// out of band, the operator disables the connection through the binding command
+	must(t, v.E.BindConnection(bg, alice, core.ConnectionBinding{ConnectionID: ConnM, ConnectorType: "typeY", ProjectID: ProjA, ExternalTenantID: "tenant_2", Enabled: false, MirrorDecisionStatus: true}))
+	if supersededEvents(v, "connections", ConnM) != 1 {
+		t.Fatal("BindConnection must supersede the queued document with an audit event")
+	}
+	v.Task("REF-conn-boundary")
+	if liveEnabled(v, ConnM) {
+		t.Fatal("a stale queued loosen re-enabled a disabled connection")
+	}
+	if cfgEvents(v, core.EventConfigPromoted, "connections", ConnM) != 0 {
+		t.Fatal("nothing queued may be promoted")
+	}
+}
+
+// ---- remediation: identity-bindings authorization parity (F2) -----------------
+
+func TestConfigBindingsPutCannotRemoveOrRepointWithoutBindIdentityAuthority(t *testing.T) {
+	v := New(t)
+	b := func(actor, principal string) contract.IdentityBinding {
+		return contract.IdentityBinding{ConnectorType: "typeX", ExternalTenantID: Tenant, ExternalActorID: actor, PrincipalID: principal}
+	}
+	live := func(actor string) string {
+		return v.Str(`SELECT principal_id FROM identity_bindings WHERE connector_type='typeX' AND external_tenant_id=? AND external_actor_id=?`, Tenant, actor)
+	}
+	// svc_a: a service principal with every tier in proj_a only; usr_ops_a: a human who may loosen proj_a only.
+	must(t, v.St.PutPrincipal(bg, "svc_a", contract.PrincipalService, "S"))
+	must(t, v.St.PutGrant(bg, "svc_a", ProjA, contract.TierRoutine, contract.TierPolicyLoosen))
+	must(t, v.St.PutPrincipal(bg, "usr_ops_a", contract.PrincipalHuman, "O"))
+	must(t, v.St.PutGrant(bg, "usr_ops_a", ProjA, contract.TierPolicyLoosen))
+	must(t, v.St.PutPrincipal(bg, "usr_routine", contract.PrincipalHuman, "R"))
+	must(t, v.St.PutGrant(bg, "usr_routine", ProjA, contract.TierRoutine))
+	svcA, opsA, routine := core.Caller{PrincipalID: "svc_a"}, core.Caller{PrincipalID: "usr_ops_a"}, core.Caller{PrincipalID: "usr_routine"}
+
+	remove := contract.IdentityBindingsConfig{Bindings: []contract.IdentityBinding{b("U_BOB", Bob)}}                         // drops U_ALICE
+	repoint := contract.IdentityBindingsConfig{Bindings: []contract.IdentityBinding{b("U_ALICE", Alice), b("U_BOB", Carol)}} // U_BOB: Bob -> Carol (no grants)
+	for _, tc := range []struct {
+		name string
+		c    core.Caller
+		cfg  contract.IdentityBindingsConfig
+		code string
+	}{
+		{"service removes", svcA, remove, "human_principal_required"},
+		{"service re-points", svcA, repoint, "human_principal_required"},
+		{"routine-only human removes", routine, remove, "cross_project_authority"},
+		{"single-project human removes a two-project principal", opsA, remove, "cross_project_authority"},
+		// Carol holds no grants, so only the displaced principal (Bob: proj_a, proj_b) gates the re-point.
+		{"single-project human re-points away from a two-project principal", opsA, repoint, "cross_project_authority"},
+	} {
+		before := v.Count(`SELECT COUNT(*) FROM events WHERE kind='config.denied'`)
+		_, err := putCfg(v, tc.c, resBindings, "", 0, tc.cfg)
+		ee := wantCode(t, err, tc.code)
+		if ee.Kind != core.KindDenied {
+			t.Fatalf("%s: kind %v", tc.name, ee.Kind)
+		}
+		if v.Count(`SELECT COUNT(*) FROM events WHERE kind='config.denied'`) != before+1 {
+			t.Fatalf("%s: the refusal must be an audit event", tc.name)
+		}
+		if live("U_ALICE") != Alice || live("U_BOB") != Bob {
+			t.Fatalf("%s: a refused change mutated the live bindings", tc.name)
+		}
+	}
+	if revs, pend, _ := cfgRows(v); revs != 0 || pend != 0 {
+		t.Fatalf("refusals must persist no revision: revs=%d pending=%d", revs, pend)
+	}
+	// a human holding policy_loosen in every involved project may do it, as UnbindIdentity would allow
+	if r, err := putCfg(v, alice, resBindings, "", 0, remove); err != nil || r.Status != contract.ApplyEffective {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if live("U_ALICE") != "" {
+		t.Fatal("authorized removal not applied")
+	}
+}
+
+// ---- remediation: the proposer is re-authorized at the boundary (F7) ----------
+
+func TestConfigPromotionDiscardsChangeWhoseProposerLostAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		revoke func(v *Env)
+	}{
+		{"grant revoked", func(v *Env) { must(t, v.St.PutGrant(bg, "usr_prop", ProjA, contract.TierRoutine)) }},
+		{"principal demoted to service", func(v *Env) {
+			must(t, v.St.PutPrincipal(bg, "usr_prop", contract.PrincipalService, "P"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := New(t)
+			must(t, v.St.PutPrincipal(bg, "usr_prop", contract.PrincipalHuman, "P"))
+			must(t, v.St.PutGrant(bg, "usr_prop", ProjA, contract.TierRoutine, contract.TierPolicyLoosen))
+			prop := core.Caller{PrincipalID: "usr_prop"}
+			_, err := putCfg(v, prop, resConn, ConnM, 0, connMirror(func(p *contract.ConnectionConfigPayload) { p.Enabled = false }))
+			must(t, err)
+			r, err := putCfg(v, prop, resConn, ConnM, 1, connMirror()) // queued enable
+			must(t, err)
+			if r.Status != contract.ApplyNextBoundary {
+				t.Fatalf("%+v", r)
+			}
+			tc.revoke(v)
+			v.Task("REF-reauth")
+			if liveEnabled(v, ConnM) {
+				t.Fatal("a queued loosen was applied after its proposer lost the authority")
+			}
+			if d := getCfg(t, v, alice, resConn, ConnM); len(d.Pending) != 0 || d.EffectiveRev != 1 {
+				t.Fatalf("the queued change must be discarded, the effective document untouched: %+v", d)
+			}
+			if cfgEvents(v, core.EventConfigPromoted, "connections", ConnM) != 0 {
+				t.Fatal("must not be promoted")
+			}
+			if v.Count(`SELECT COUNT(*) FROM events WHERE kind='config.denied' AND outcome='denied' AND json_extract(detail,'$.code')='promotion_unauthorized' AND json_extract(detail,'$.resourceKey')=? AND json_extract(detail,'$.configRev')=2`, ConnM) != 1 {
+				t.Fatal("the discard must be a recorded config.denied event")
+			}
+		})
 	}
 }

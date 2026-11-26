@@ -95,7 +95,8 @@ type ConfigPutRequest struct {
 
 // DecodeConfigPutRequest strictly decodes a PUT body. Unlike a plain Unmarshal
 // it refuses a body that omits expectedConfigRev (an omitted field would
-// silently read as 0, "initial creation"), a missing config, and unknown fields.
+// silently read as 0, "initial creation"), a null expectedConfigRev (read as 0
+// too), a missing config, and unknown fields.
 func DecodeConfigPutRequest(r io.Reader) (ConfigPutRequest, error) {
 	raw, err := io.ReadAll(r)
 	if err != nil {
@@ -105,8 +106,14 @@ func DecodeConfigPutRequest(r io.Reader) (ConfigPutRequest, error) {
 	if err := json.Unmarshal(raw, &present); err != nil {
 		return ConfigPutRequest{}, fmt.Errorf("contract: config request: %w", err)
 	}
-	if _, ok := present["expectedConfigRev"]; !ok {
+	rev, ok := present["expectedConfigRev"]
+	if !ok {
 		return ConfigPutRequest{}, errors.New("contract: config request requires expectedConfigRev (0 for initial creation)")
+	}
+	if bytes.Equal(bytes.TrimSpace(rev), []byte("null")) {
+		// json.Unmarshal reads null into an int64 as 0 ("initial creation"): the
+		// same silent default an omitted field would give.
+		return ConfigPutRequest{}, errors.New("contract: expectedConfigRev must be a number, not null (0 for initial creation)")
 	}
 	var req ConfigPutRequest
 	dec := json.NewDecoder(bytes.NewReader(raw))

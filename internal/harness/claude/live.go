@@ -119,7 +119,10 @@ func (l *Live) args(spec harness.SeatSpec) ([]string, error) {
 	if f := proc.DeniedFlag(l.cfg.ExtraArgs, deniedExtraFlags...); f != "" {
 		return nil, fmt.Errorf("claude live: ExtraArgs may not set %s; it comes from the seat's authority", f)
 	}
-	a := []string{"-p", "--output-format", "text", "--permission-prompts", "none"}
+	// --setting-sources user: the seat runs inside an untrusted repository, so its
+	// .claude/settings*.json (hooks, env, permission rules, MCP) must never load;
+	// only the operator's own user settings do.
+	a := []string{"-p", "--output-format", "text", "--permission-prompts", "none", "--setting-sources", "user"}
 	model := spec.Model
 	if model == "" {
 		model = l.cfg.DefaultModel

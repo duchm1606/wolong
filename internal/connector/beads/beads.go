@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -32,8 +34,10 @@ var deliveryKeyRE = regexp.MustCompile(`\[wolong:deliveryKey=([^\]\s]+)\]`)
 
 // Config configures one beads connection. Dir is the working directory of the
 // beads database; BdPath is the bd executable (resolved by exec, never through
-// a shell). SeedBaseline makes the first poll establish the current backlog as
-// the baseline without emitting it.
+// a shell). SeedBaseline makes the very first poll establish the current backlog
+// as the baseline without emitting it; the baseline cursor is then kept in
+// StateFile so that a restarted worker resumes from it instead of seeding a new
+// baseline, which would silently drop whatever was created while it was down.
 type Config struct {
 	BdPath           string
 	Dir              string
@@ -43,11 +47,18 @@ type Config struct {
 	Actor            string
 	LabelFilter      string
 	SeedBaseline     bool
+	// StateFile is the durable JSON file holding the poll cursor of a
+	// SeedBaseline connection. Empty means <Dir>/.wolong-beads-state-<id>.json
+	// (one file per connection: connections share a Dir). It is unused without
+	// SeedBaseline, where an empty cursor safely re-emits the backlog.
+	StateFile string
 }
 
 // Adapter is a beads connector.Adapter and connector.Poller.
 type Adapter struct {
 	cfg Config
+	// persisted is the cursor last read from or written to the state file.
+	persisted string
 }
 
 // New validates cfg and builds an Adapter.
@@ -61,7 +72,25 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.ConnectionID == "" {
 		return nil, errors.New("beads: ConnectionID is required")
 	}
+	if cfg.SeedBaseline && cfg.StateFile == "" {
+		dir := cfg.Dir
+		if dir == "" {
+			dir = "."
+		}
+		cfg.StateFile = filepath.Join(dir, ".wolong-beads-state-"+stateKey(cfg.ConnectionID)+".json")
+	}
 	return &Adapter{cfg: cfg}, nil
+}
+
+var plainKeyRE = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// stateKey is a file-name-safe, collision-free form of a connection id.
+func stateKey(id string) string {
+	if plainKeyRE.MatchString(id) && id != "." && id != ".." {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("%x", sum[:8])
 }
 
 // Manifest implements connector.Adapter.
@@ -77,6 +106,7 @@ func (a *Adapter) Manifest() connector.Manifest {
 				contract.ActionUpsertStatusCard,
 				contract.ActionTransitionState,
 				contract.ActionAttachArtifact,
+				contract.ActionUpdateMessage,
 			},
 		},
 		IdempotentActions: []contract.WritebackAction{contract.ActionUpsertStatusCard},
@@ -85,6 +115,7 @@ func (a *Adapter) Manifest() connector.Manifest {
 			contract.ActionUpsertStatusCard,
 			contract.ActionTransitionState,
 			contract.ActionAttachArtifact,
+			contract.ActionUpdateMessage,
 		},
 	}
 }
@@ -463,11 +494,114 @@ func (a *Adapter) signalForComment(issue bdIssue, c bdComment, received time.Tim
 	}
 }
 
+// stateFileDoc is the durable form of a SeedBaseline connection's cursor.
+type stateFileDoc struct {
+	Version      int    `json:"v"`
+	ConnectionID string `json:"connectionId"`
+	Cursor       string `json:"cursor"`
+}
+
+// loadState reads the persisted cursor; ok is false when there is no state file
+// yet (the connection has never been baselined). A file that exists but cannot
+// be trusted is an error, never a reason to baseline again: that would drop the
+// work created while the worker was down.
+func (a *Adapter) loadState() (cursor string, ok bool, err error) {
+	raw, err := os.ReadFile(a.cfg.StateFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("beads: state file: %w", err)
+	}
+	var doc stateFileDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", false, fmt.Errorf("beads: state file %s is not valid JSON: %w", a.cfg.StateFile, err)
+	}
+	if doc.Version != 1 || doc.ConnectionID != a.cfg.ConnectionID || doc.Cursor == "" {
+		return "", false, fmt.Errorf("beads: state file %s is not a version 1 state of connection %s", a.cfg.StateFile, a.cfg.ConnectionID)
+	}
+	if _, err := decodeCursor(doc.Cursor); err != nil {
+		return "", false, fmt.Errorf("beads: state file %s: %w", a.cfg.StateFile, err)
+	}
+	return doc.Cursor, true, nil
+}
+
+// saveState durably replaces the persisted cursor: written to a temporary file
+// in the same directory, synced, then renamed over the state file.
+func (a *Adapter) saveState(cursor string) error {
+	if cursor == a.persisted {
+		return nil
+	}
+	raw, err := json.Marshal(stateFileDoc{Version: 1, ConnectionID: a.cfg.ConnectionID, Cursor: cursor})
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(a.cfg.StateFile)
+	tmp, err := os.CreateTemp(dir, ".wolong-beads-state-*.tmp")
+	if err != nil {
+		return fmt.Errorf("beads: persist cursor: %w", err)
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(raw)
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Rename(name, a.cfg.StateFile)
+	}
+	if werr != nil {
+		os.Remove(name)
+		return fmt.Errorf("beads: persist cursor: %w", werr)
+	}
+	if d, err := os.Open(dir); err == nil { // best effort: make the rename itself durable
+		_ = d.Sync()
+		d.Close()
+	}
+	a.persisted = cursor
+	return nil
+}
+
+// resumeCursor decides where a SeedBaseline poll continues from. A non-empty
+// cursor is one the worker has already committed (it advances only after Core
+// accepted every signal of the batch that produced it), so it is safe to make
+// durable. An empty cursor is either the first poll ever (no state file: the
+// baseline is seeded) or a restart, which resumes from the persisted cursor.
+func (a *Adapter) resumeCursor(cursor string) (string, error) {
+	if cursor != "" {
+		return cursor, a.saveState(cursor)
+	}
+	saved, ok, err := a.loadState()
+	if err != nil || !ok {
+		return "", err
+	}
+	a.persisted = saved
+	return saved, nil
+}
+
 // Poll implements connector.Poller. The cursor is a compact JSON snapshot of
 // issue update timestamps and comment IDs. A restarted worker with an empty
 // cursor re-emits the current backlog (unless SeedBaseline is configured), and
 // Core's sourceEventId dedup makes that replay safe.
+//
+// With SeedBaseline only the very first poll of a connection records the
+// backlog as a baseline without emitting it. The cursor is kept in the state
+// file, so a restarted worker (empty in-memory cursor) resumes from it and emits
+// everything created or changed while it was down. A cursor is persisted only
+// once nothing it covers is still waiting to be accepted: when a poll emitted
+// nothing, or on the next poll, which carries the cursor the worker committed.
+// A crash in between replays the batch, which Core dedups (at-least-once).
 func (a *Adapter) Poll(ctx context.Context, cursor string) ([]contract.NormalizedSignal, string, error) {
+	seeding := a.cfg.SeedBaseline
+	if seeding {
+		resumed, err := a.resumeCursor(cursor)
+		if err != nil {
+			return nil, cursor, err
+		}
+		cursor = resumed
+	}
 	snap, err := a.fetchSnapshot(ctx, true)
 	if err != nil {
 		return nil, cursor, err
@@ -476,7 +610,10 @@ func (a *Adapter) Poll(ctx context.Context, cursor string) ([]contract.Normalize
 	if err != nil {
 		return nil, cursor, err
 	}
-	if cursor == "" && a.cfg.SeedBaseline {
+	if cursor == "" && seeding {
+		if err := a.saveState(next); err != nil {
+			return nil, cursor, err
+		}
 		return []contract.NormalizedSignal{}, next, nil
 	}
 	prev, err := decodeCursor(cursor)
@@ -519,6 +656,11 @@ func (a *Adapter) Poll(ctx context.Context, cursor string) ([]contract.Normalize
 			}
 		}
 	}
+	if seeding && len(signals) == 0 {
+		if err := a.saveState(next); err != nil {
+			return nil, cursor, err
+		}
+	}
 	return signals, next, nil
 }
 
@@ -528,9 +670,20 @@ func validMarkerKey(key string) bool {
 	return key != "" && !strings.ContainsAny(key, "] \t\r\n")
 }
 
+// readOnlyMirrorTag leads the heading of a mirror delivery so that a comment
+// that cannot answer the decision is never mistaken for the actionable prompt.
+const readOnlyMirrorTag = "[READ-ONLY MIRROR]"
+
 func renderDecision(d contract.DecisionDelivery) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Wolong decision `%s` revision %d\n\n%s", d.DecisionID, d.DecisionRevision, d.Summary)
+	mirror := d.DeliveryRole == contract.RoleMirror
+	if mirror {
+		fmt.Fprintf(&b, "## %s Wolong decision `%s` revision %d\n\n", readOnlyMirrorTag, d.DecisionID, d.DecisionRevision)
+		b.WriteString("_Status copy only: replies here do not answer or close the decision. Answer it on the project's primary decision channel._\n\n")
+		b.WriteString(d.Summary)
+	} else {
+		fmt.Fprintf(&b, "## Wolong decision `%s` revision %d\n\n%s", d.DecisionID, d.DecisionRevision, d.Summary)
+	}
 	if len(d.Evidence) > 0 {
 		b.WriteString("\n\nEvidence:\n")
 		for _, ev := range d.Evidence {
@@ -538,7 +691,11 @@ func renderDecision(d contract.DecisionDelivery) string {
 		}
 	}
 	if len(d.Choices) > 0 {
-		b.WriteString("\nChoices:\n")
+		if mirror {
+			b.WriteString("\nChoices (answer on the primary channel):\n")
+		} else {
+			b.WriteString("\nChoices:\n")
+		}
 		for _, choice := range d.Choices {
 			fmt.Fprintf(&b, "- `%s`: %s\n", choice.ChoiceID, choice.Label)
 		}
@@ -582,6 +739,58 @@ func (a *Adapter) addComment(ctx context.Context, issueID, text string) (connect
 		return connector.DeliveryOutcome{}, errors.New("bd comments add succeeded without a comment id; the comment may have landed")
 	}
 	return connector.DeliveryOutcome{Status: contract.DeliveryDelivered, ExternalMessageID: comment.ID, ExternalThreadID: issueID}, nil
+}
+
+// closedTag leads the follow-up comment that marks a mirror prompt closed.
+const closedTag = "[CLOSED]"
+
+// locateComment finds the issue holding the comment with the given id. An
+// update_message writeback names only the message (ExternalRef.ID), which in
+// beads is the comment that carried the prompt, so the issue is looked up; a
+// ParentRef, when the intent carries one, names it directly.
+func (a *Adapter) locateComment(ctx context.Context, w contract.ExternalWriteback) (string, bool, error) {
+	if w.ExternalRef.ParentRef != nil && w.ExternalRef.ParentRef.ID != "" {
+		return w.ExternalRef.ParentRef.ID, true, nil
+	}
+	issues, err := a.listIssues(ctx, false)
+	if err != nil {
+		return "", false, err
+	}
+	sort.Slice(issues, func(i, j int) bool { return issues[i].ID < issues[j].ID })
+	for _, issue := range issues {
+		comments, err := a.comments(ctx, issue.ID)
+		if err != nil {
+			return "", false, err
+		}
+		for _, c := range comments {
+			if c.ID == w.ExternalRef.ID {
+				return issue.ID, true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
+// writeClosed handles update_message. Beads has no way to edit a comment, so the
+// closure of a mirror (or fallback) prompt is a marked follow-up comment on the
+// same issue that names the message it closes. The marker makes it reconcilable
+// exactly like any other comment.
+func (a *Adapter) writeClosed(ctx context.Context, w contract.ExternalWriteback) (connector.DeliveryOutcome, error) {
+	issueID, found, err := a.locateComment(ctx, w)
+	if err != nil {
+		return deliveryError(err)
+	}
+	if !found {
+		return connector.DeliveryOutcome{Status: contract.DeliveryPermanentError, Error: fmt.Sprintf("no beads comment with id %q to mark closed", w.ExternalRef.ID)}, nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "## %s Wolong decision message %s\n\n", closedTag, w.ExternalRef.ID)
+	if w.Payload.BodyMarkdown != "" {
+		b.WriteString(w.Payload.BodyMarkdown)
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "\n%s\n", deliveryMarker(w.DeliveryKey))
+	return a.addComment(ctx, issueID, b.String())
 }
 
 func (a *Adapter) decisionIssue(d contract.DecisionDelivery) string {
@@ -669,7 +878,8 @@ func (a *Adapter) writeTransition(ctx context.Context, w contract.ExternalWriteb
 // Writeback implements connector.Adapter. Comments and artifacts are comments
 // with a marker; a status card is the deterministic wolong_status_card metadata
 // value (a true upsert); a transition updates the beads status and records its
-// marker in a delivery-keyed metadata entry for reconcile.
+// marker in a delivery-keyed metadata entry for reconcile; update_message (the
+// closure of a mirror prompt) is a marked "[CLOSED]" follow-up comment.
 func (a *Adapter) Writeback(ctx context.Context, w contract.ExternalWriteback) (connector.DeliveryOutcome, error) {
 	if !validMarkerKey(w.DeliveryKey) {
 		return connector.DeliveryOutcome{Status: contract.DeliveryPermanentError, Error: "deliveryKey cannot be embedded in a wolong marker"}, nil
@@ -684,6 +894,8 @@ func (a *Adapter) Writeback(ctx context.Context, w contract.ExternalWriteback) (
 		return a.writeStatusCard(ctx, w)
 	case contract.ActionTransitionState:
 		return a.writeTransition(ctx, w)
+	case contract.ActionUpdateMessage:
+		return a.writeClosed(ctx, w)
 	}
 	return connector.DeliveryOutcome{Status: contract.DeliveryPermanentError, Error: "beads does not support writeback action " + string(w.Action)}, nil
 }

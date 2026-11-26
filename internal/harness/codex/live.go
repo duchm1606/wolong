@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -122,6 +123,7 @@ func (l *Live) args(spec harness.SeatSpec, workdir string) ([]string, error) {
 	root := workdir
 	var more []string
 	var sandbox string
+	writable := []string{workdir} // what a workspace-write launch pins writable_roots to
 	switch auth := spec.Authority; {
 	case auth.ReadOnly:
 		sandbox = "read-only"
@@ -138,6 +140,7 @@ func (l *Live) args(spec harness.SeatSpec, workdir string) ([]string, error) {
 			}
 		}
 		root, more = scope[0], scope[1:]
+		writable = scope
 	default:
 		sandbox = "workspace-write"
 	}
@@ -145,9 +148,19 @@ func (l *Live) args(spec harness.SeatSpec, workdir string) ([]string, error) {
 	for _, d := range more {
 		a = append(a, "--add-dir", d)
 	}
-	if sandbox == "workspace-write" && len(spec.Authority.WriteScope) > 0 {
-		// The temp dirs are writable roots by default; a write scope excludes them.
-		a = append(a, "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
+	if sandbox == "workspace-write" {
+		// Pin the writable roots by argv: a -c override beats the operator's own
+		// config.toml, which could otherwise add roots (a home directory, /etc)
+		// that this seat's authority never granted.
+		wr, err := tomlStringArray(writable)
+		if err != nil {
+			return nil, err
+		}
+		a = append(a, "-c", "sandbox_workspace_write.writable_roots="+wr)
+		if len(spec.Authority.WriteScope) > 0 {
+			// The temp dirs are writable roots by default; a write scope excludes them.
+			a = append(a, "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
+		}
 	}
 
 	model := spec.Model
@@ -198,6 +211,28 @@ func (l *Live) args(spec harness.SeatSpec, workdir string) ([]string, error) {
 	}
 	a = append(a, l.cfg.ExtraArgs...)
 	return append(a, "-"), nil
+}
+
+// tomlStringArray renders paths as a TOML array of basic strings, the form
+// codex parses a -c value as. JSON string escapes are a subset of TOML's.
+func tomlStringArray(items []string) (string, error) {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, s := range items {
+		if strings.ContainsAny(s, "\x00\r\n") {
+			return "", fmt.Errorf("codex live: path %q has control characters", s)
+		}
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		q, err := json.Marshal(s)
+		if err != nil {
+			return "", err
+		}
+		b.Write(q)
+	}
+	b.WriteByte(']')
+	return b.String(), nil
 }
 
 func isIn(list []string, s string) bool {

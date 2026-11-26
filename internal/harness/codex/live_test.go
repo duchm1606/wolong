@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,15 @@ func TestStubIsUnchangedAndLiveNeverClaimsMoreThanItEnforces(t *testing.T) {
 	}
 }
 
+// wr is the writable_roots override a workspace-write launch must carry.
+func wr(roots ...string) string {
+	q := make([]string, len(roots))
+	for i, r := range roots {
+		q[i] = strconv.Quote(r)
+	}
+	return "sandbox_workspace_write.writable_roots=[" + strings.Join(q, ",") + "]"
+}
+
 func TestArgvPerAuthorityTier(t *testing.T) {
 	w := workdir(t)
 	cases := []struct {
@@ -92,16 +102,16 @@ func TestArgvPerAuthorityTier(t *testing.T) {
 		want []string
 	}{
 		{"unconstrained is workspace-write on the workdir", harness.Authority{},
-			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w, "-"}},
+			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w, "-c", wr(w), "-"}},
 		{"read only", harness.Authority{ReadOnly: true},
 			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-"}},
 		{"read only wins over a write scope", harness.Authority{ReadOnly: true, WriteScope: []string{"src"}},
 			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-"}},
 		{"one-dir write scope", harness.Authority{WriteScope: []string{"src"}},
-			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src",
+			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "-c", wr(w + "/src"),
 				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-"}},
 		{"multi-dir write scope, duplicates folded", harness.Authority{WriteScope: []string{"src", "docs/api", w + "/src"}},
-			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "--add-dir", w + "/docs/api",
+			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "--add-dir", w + "/docs/api", "-c", wr(w+"/src", w+"/docs/api"),
 				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-"}},
 	}
 	for _, tc := range cases {
@@ -112,6 +122,41 @@ func TestArgvPerAuthorityTier(t *testing.T) {
 				t.Fatalf("argv\n got %q\nwant %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// The operator's own ~/.codex/config.toml may list writable_roots; a -c override
+// beats it, so every workspace-write launch pins the roots to the seat's scope.
+func TestWorkspaceWriteAlwaysPinsWritableRoots(t *testing.T) {
+	w := workdir(t)
+	for name, tc := range map[string]struct {
+		auth harness.Authority
+		want string
+	}{
+		"unconstrained":  {harness.Authority{}, wr(w)},
+		"scoped":         {harness.Authority{WriteScope: []string{"src"}}, wr(w + "/src")},
+		"scoped several": {harness.Authority{WriteScope: []string{"src", "docs/api"}}, wr(w+"/src", w+"/docs/api")},
+	} {
+		d, rec := fake(t, proctest.BehaviorOK, nil)
+		launch(t, d, harness.SeatSpec{Workdir: w, Authority: tc.auth})
+		if got := proctest.ReadRecord(t, rec).Args; !contains(got, "-c", tc.want) {
+			t.Errorf("%s: writable_roots not pinned to %s: %q", name, tc.want, got)
+		}
+	}
+	// a read-only seat has no writable roots to pin
+	d, rec := fake(t, proctest.BehaviorOK, nil)
+	launch(t, d, harness.SeatSpec{Workdir: w, Authority: harness.Authority{ReadOnly: true}})
+	for _, a := range proctest.ReadRecord(t, rec).Args {
+		if strings.Contains(a, "writable_roots") {
+			t.Errorf("read-only must not carry writable_roots: %q", a)
+		}
+	}
+	// operator config cannot set them either
+	d, _ = fake(t, proctest.BehaviorOK, func(c *codex.LiveConfig) {
+		c.ConfigOverrides = map[string]string{"sandbox_workspace_write.writable_roots": `["/"]`}
+	})
+	if _, err := d.Launch(context.Background(), harness.SeatSpec{Workdir: w, Prompt: "p"}); err == nil {
+		t.Error("a ConfigOverride of writable_roots must be rejected")
 	}
 }
 
@@ -148,7 +193,7 @@ func TestModelProfileProviderAndConfigOverrides(t *testing.T) {
 		c.ExtraArgs = []string{"--skip-git-repo-check"}
 	})
 	launch(t, d, harness.SeatSpec{Workdir: w})
-	want := []string{"exec", "--color", "never", "-s", "workspace-write", "-C", w,
+	want := []string{"exec", "--color", "never", "-s", "workspace-write", "-C", w, "-c", wr(w),
 		"-m", "deepseek-chat", "-p", "wolong", "-c", "model_provider=deepseek",
 		"-c", "model_providers.deepseek.base_url=https://api.deepseek.com/v1",
 		"-c", "model_providers.deepseek.env_key=DEEPSEEK_API_KEY",
@@ -195,6 +240,11 @@ func TestReservedAndInvalidConfigAndExtraArgsAreRejected(t *testing.T) {
 		"empty key":             func(c *codex.LiveConfig) { c.ConfigOverrides = map[string]string{"": "c"} },
 		"bypass flag":           func(c *codex.LiveConfig) { c.ExtraArgs = []string{"--dangerously-bypass-approvals-and-sandbox"} },
 		"sandbox flag":          func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-s", "danger-full-access"} },
+		"sandbox attached":      func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-sdanger-full-access"} },
+		"sandbox attached eq":   func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-s=danger-full-access"} },
+		"config attached":       func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-csandbox_mode=danger-full-access"} },
+		"config attached roots": func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-csandbox_workspace_write.writable_roots=[\"/\"]"} },
+		"cd attached":           func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-C/"} },
 		"sandbox equals form":   func(c *codex.LiveConfig) { c.ExtraArgs = []string{"--sandbox=danger-full-access"} },
 		"config flag":           func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-c", "sandbox_mode=x"} },
 		"flag-like profile":     func(c *codex.LiveConfig) { c.Profile = "--yolo" },

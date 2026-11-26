@@ -536,3 +536,249 @@ func TestDecodeShapes(t *testing.T) {
 }
 
 var _ connector.Adapter = (*Adapter)(nil)
+
+// ---- remediation: durable baseline (S1) -----------------------------------------
+
+func restartedAdapter(t *testing.T, dir string, mutate ...func(*Config)) *Adapter {
+	t.Helper()
+	cfg := Config{BdPath: fakeBd, Dir: dir, ConnectionID: "conn_beads", ProjectID: "proj", Actor: "wolong", SeedBaseline: true}
+	for _, m := range mutate {
+		m(&cfg)
+	}
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// --bd-seed-baseline must seed only the very first poll of a connection. A
+// worker restart has an empty in-memory cursor; if that re-seeded, every issue
+// and comment created while the worker was down would be dropped for good.
+func TestSeedBaselineRestartDoesNotDropDowntimeWork(t *testing.T) {
+	base := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	first := []seedIssue{{ID: "bd-1", Title: "existing", CreatedBy: "alice", UpdatedAt: base}}
+	seed(t, dir, first...)
+
+	a1 := restartedAdapter(t, dir)
+	sigs, cur1 := poll(t, a1, "")
+	if len(sigs) != 0 || cur1 == "" {
+		t.Fatalf("the bootstrap poll seeds the baseline and emits nothing: %+v", sigs)
+	}
+	if !fileExists(filepath.Join(dir, ".wolong-beads-state-conn_beads.json")) {
+		t.Fatal("the baseline cursor must be persisted in the default state file")
+	}
+
+	// The worker is down: a new issue appears and the existing one gets a comment.
+	seed(t, dir,
+		seedIssue{ID: "bd-1", Title: "existing", CreatedBy: "alice", UpdatedAt: base.Add(30 * time.Minute),
+			Comments: []seedComment{{ID: "c-down", Author: "bob", Text: "commented while down", At: base.Add(30 * time.Minute)}}},
+		seedIssue{ID: "bd-2", Title: "created while down", CreatedBy: "alice", UpdatedAt: base.Add(time.Hour)})
+
+	a2 := restartedAdapter(t, dir) // a new process: nothing in memory
+	sigs, cur2 := poll(t, a2, "")
+	if s := find(sigs, "bd:bd-2:issue:"+timeKey(base.Add(time.Hour))); s == nil || s.SignalKind != contract.WorkRequested {
+		t.Fatalf("bd-2 was created while the worker was down and must be emitted: %+v", sigs)
+	}
+	if find(sigs, "c-down") == nil {
+		t.Fatalf("a comment added while the worker was down must be emitted: %+v", sigs)
+	}
+	if len(sigs) != 3 { // bd-2 issue, bd-1 updated, c-down
+		t.Fatalf("exactly the downtime changes, not the baselined backlog: %d %+v", len(sigs), sigs)
+	}
+
+	// The worker crashes before Core accepted that batch: the next start replays it (at-least-once).
+	a3 := restartedAdapter(t, dir)
+	sigs, _ = poll(t, a3, "")
+	if find(sigs, "bd:bd-2:issue:"+timeKey(base.Add(time.Hour))) == nil {
+		t.Fatalf("an unacknowledged batch must be replayed after a restart: %+v", sigs)
+	}
+
+	// Once the batch was accepted the worker carries cur2 into its next poll, which
+	// commits it: a later restart does not replay it forever.
+	if sigs, _ := poll(t, a3, cur2); len(sigs) != 0 {
+		t.Fatalf("nothing changed since cur2: %+v", sigs)
+	}
+	a4 := restartedAdapter(t, dir)
+	if sigs, _ := poll(t, a4, ""); len(sigs) != 0 {
+		t.Fatalf("an acknowledged batch must not be emitted again: %+v", sigs)
+	}
+}
+
+func TestSeedBaselineStateFileIsConfigurableAndOnlyUsedWhenSeeding(t *testing.T) {
+	base := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	dir, stateDir := t.TempDir(), t.TempDir()
+	seed(t, dir, seedIssue{ID: "bd-1", Title: "t", CreatedBy: "alice", UpdatedAt: base})
+	custom := filepath.Join(stateDir, "baseline.json")
+	a := restartedAdapter(t, dir, func(c *Config) { c.StateFile = custom })
+	poll(t, a, "")
+	if !fileExists(custom) {
+		t.Fatal("an explicit StateFile must be honoured")
+	}
+	if entries, _ := filepath.Glob(filepath.Join(dir, ".wolong-beads-state*")); len(entries) != 0 {
+		t.Fatalf("the default file must not be written when StateFile is set: %v", entries)
+	}
+	// atomic replacement leaves no temporary files behind
+	if tmp, _ := filepath.Glob(filepath.Join(stateDir, "*.tmp")); len(tmp) != 0 {
+		t.Fatalf("temporary files left behind: %v", tmp)
+	}
+
+	// without SeedBaseline an empty cursor re-emits the backlog and nothing is persisted
+	b, dirB := newAdapter(t)
+	seed(t, dirB, seedIssue{ID: "bd-1", Title: "t", CreatedBy: "alice", UpdatedAt: base})
+	if sigs, _ := poll(t, b, ""); len(sigs) != 1 {
+		t.Fatalf("backlog: %+v", sigs)
+	}
+	if entries, _ := filepath.Glob(filepath.Join(dirB, ".wolong-beads-state*")); len(entries) != 0 {
+		t.Fatalf("no state file without SeedBaseline: %v", entries)
+	}
+}
+
+// An untrustworthy state file must stop the connection: re-baselining on top of
+// it is exactly the silent loss this file exists to prevent.
+func TestSeedBaselineUnreadableStateFileFailsClosed(t *testing.T) {
+	base := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	for name, content := range map[string]string{
+		"not json":         "{{{",
+		"wrong version":    `{"v":9,"connectionId":"conn_beads","cursor":"{\"v\":1,\"issues\":{}}"}`,
+		"another conn":     `{"v":1,"connectionId":"conn_other","cursor":"{\"v\":1,\"issues\":{}}"}`,
+		"empty cursor":     `{"v":1,"connectionId":"conn_beads","cursor":""}`,
+		"undecodable":      `{"v":1,"connectionId":"conn_beads","cursor":"nope"}`,
+		"empty state file": ``,
+	} {
+		dir := t.TempDir()
+		seed(t, dir, seedIssue{ID: "bd-1", Title: "t", CreatedBy: "alice", UpdatedAt: base})
+		path := filepath.Join(dir, ".wolong-beads-state-conn_beads.json")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := restartedAdapter(t, dir)
+		sigs, _, err := a.Poll(context.Background(), "")
+		if err == nil || len(sigs) != 0 {
+			t.Errorf("%s: want an error and no signals, got %v %+v", name, err, sigs)
+		}
+		if got, _ := os.ReadFile(path); string(got) != content {
+			t.Errorf("%s: the state file was overwritten", name)
+		}
+	}
+}
+
+func TestStateFileNameIsSafeForAnyConnectionID(t *testing.T) {
+	for _, id := range []string{"conn_a", "a.b-c", "../evil", "a/b", ".", ".."} {
+		a, err := New(Config{ConnectionID: id, Dir: "/d", SeedBaseline: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(a.cfg.StateFile) != "/d" {
+			t.Errorf("%q: state file escapes the directory: %s", id, a.cfg.StateFile)
+		}
+	}
+	x, _ := New(Config{ConnectionID: "a/b", Dir: "/d", SeedBaseline: true})
+	y, _ := New(Config{ConnectionID: "a_b", Dir: "/d", SeedBaseline: true})
+	if x.cfg.StateFile == y.cfg.StateFile {
+		t.Fatal("distinct connections must not share a state file")
+	}
+}
+
+// ---- remediation: mirror rendering and closure (S2) --------------------------------
+
+func TestMirrorDecisionIsMarkedReadOnlyAndDistinctFromPrimary(t *testing.T) {
+	a, dir := newAdapter(t)
+	seed(t, dir, seedIssue{ID: "bd-1", Title: "t", CreatedBy: "alice"})
+	mk := func(role, key string) contract.DecisionDelivery {
+		return contract.DecisionDelivery{
+			DeliveryKey: key, DeliveryRole: role, DecisionID: "dec_1", DecisionRevision: 1, Summary: "Grant write?",
+			Choices: []contract.Choice{{ChoiceID: "grant_write", Label: "Grant"}}, Target: &contract.Target{ChannelID: "bd-1"},
+		}
+	}
+	body := func(role, key string) string {
+		out, err := a.DeliverDecision(context.Background(), mk(role, key))
+		if err != nil || out.Status != contract.DeliveryDelivered {
+			t.Fatalf("%s: %+v %v", role, out, err)
+		}
+		sigs, _ := poll(t, a, "")
+		echo := find(sigs, "bd:bd-1:comment:"+out.ExternalMessageID)
+		if echo == nil {
+			t.Fatalf("%s: no echo", role)
+		}
+		return echo.UntrustedPayload.Body
+	}
+	mirror := body(contract.RoleMirror, "del_m")
+	if !strings.Contains(mirror, "[READ-ONLY MIRROR]") || !strings.Contains(mirror, "primary") || !strings.Contains(mirror, "Grant write?") {
+		t.Fatalf("a mirror must say it is read-only: %q", mirror)
+	}
+	for _, role := range []string{contract.RolePrimary, contract.RoleFallback} {
+		if got := body(role, "del_"+role); strings.Contains(got, "READ-ONLY") || strings.Contains(got, "MIRROR") || !strings.Contains(got, "`grant_write`") {
+			t.Fatalf("%s must stay the actionable prompt: %q", role, got)
+		}
+	}
+}
+
+// Core closes a mirror prompt with an update_message whose externalRef is the
+// delivered message (the prompt comment). Beads cannot edit a comment, so a
+// marked [CLOSED] follow-up lands on the same issue and is reconcilable.
+func TestUpdateMessageClosesAMirrorPromptWithAReconcilableFollowUp(t *testing.T) {
+	ctx := context.Background()
+	a, dir := newAdapter(t)
+	seed(t, dir, seedIssue{ID: "bd-1", Title: "t", CreatedBy: "alice"}, seedIssue{ID: "bd-2", Title: "other", CreatedBy: "alice"})
+	m := a.Manifest()
+	if !m.Reconcilable(contract.ActionUpdateMessage) || m.Idempotent(contract.ActionUpdateMessage) {
+		t.Fatalf("update_message is reconcilable and, being a new comment, not idempotent: %+v", m)
+	}
+	has := false
+	for _, act := range m.WritebackActions {
+		has = has || act == contract.ActionUpdateMessage
+	}
+	if !has {
+		t.Fatal("update_message must be a declared writeback action")
+	}
+	if err := m.CapabilityManifest.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	prompt, err := a.DeliverDecision(ctx, contract.DecisionDelivery{DeliveryKey: "del_m", DeliveryRole: contract.RoleMirror, DecisionID: "dec_1", DecisionRevision: 1, Summary: "Grant?", Target: &contract.Target{ChannelID: "bd-2"}})
+	if err != nil || prompt.Status != contract.DeliveryDelivered {
+		t.Fatalf("%+v %v", prompt, err)
+	}
+	closed := contract.ExternalWriteback{
+		DeliveryKey: "wb_closed_del_m", ConnectionID: "conn_beads", Action: contract.ActionUpdateMessage,
+		ExternalRef: contract.ExternalRef{Kind: "message", ID: prompt.ExternalMessageID},
+		Payload:     contract.WritebackPayload{CanonicalState: "closed", Headline: "Closed", BodyMarkdown: "Decision `dec_1` is **closed**: Grant (by usr_alice via portal).", Artifacts: []contract.Artifact{}},
+	}
+	out, err := a.Writeback(ctx, closed)
+	if err != nil || out.Status != contract.DeliveryDelivered || out.ExternalMessageID == "" || out.ExternalMessageID == prompt.ExternalMessageID || out.ExternalThreadID != "bd-2" {
+		t.Fatalf("the closure must be delivered on the prompt's own issue (bd-2): %+v %v", out, err)
+	}
+	res, err := a.Reconcile(ctx, closed.DeliveryKey)
+	if err != nil || !res.Landed || res.ExternalMessageID != out.ExternalMessageID || res.ExternalThreadID != "bd-2" {
+		t.Fatalf("reconcile: %+v %v", res, err)
+	}
+	cs, err := a.comments(ctx, "bd-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var follow bdComment
+	for _, c := range cs {
+		if c.ID == out.ExternalMessageID {
+			follow = c
+		}
+	}
+	if !strings.Contains(follow.Text, "[CLOSED]") || !strings.Contains(follow.Text, prompt.ExternalMessageID) || !strings.Contains(follow.Text, "[wolong:deliveryKey=wb_closed_del_m]") || !strings.Contains(follow.Text, "is **closed**") {
+		t.Fatalf("follow-up comment: %q", follow.Text)
+	}
+
+	// a message that does not exist is a permanent error, not an uncertain delivery
+	gone := closed
+	gone.DeliveryKey, gone.ExternalRef.ID = "wb_closed_x", "no-such-comment"
+	if o, err := a.Writeback(ctx, gone); err != nil || o.Status != contract.DeliveryPermanentError {
+		t.Fatalf("%+v %v", o, err)
+	}
+	// a ParentRef names the issue directly
+	viaParent := closed
+	viaParent.DeliveryKey = "wb_closed_p"
+	viaParent.ExternalRef = contract.ExternalRef{Kind: "message", ID: "whatever", ParentRef: &contract.ParentRef{Kind: "issue", ID: "bd-1"}}
+	if o, err := a.Writeback(ctx, viaParent); err != nil || o.Status != contract.DeliveryDelivered || o.ExternalThreadID != "bd-1" {
+		t.Fatalf("%+v %v", o, err)
+	}
+}

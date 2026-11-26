@@ -71,7 +71,7 @@ func TestStubIsUnchangedAndLiveNeverClaimsMoreThanItEnforces(t *testing.T) {
 }
 
 func TestArgvPerAuthorityTier(t *testing.T) {
-	base := []string{"-p", "--output-format", "text", "--permission-prompts", "none"}
+	base := []string{"-p", "--output-format", "text", "--permission-prompts", "none", "--setting-sources", "user"}
 	cases := []struct {
 		name string
 		spec harness.SeatSpec
@@ -100,6 +100,42 @@ func TestArgvPerAuthorityTier(t *testing.T) {
 				t.Fatalf("argv\n got %q\nwant %q", got, want)
 			}
 		})
+	}
+}
+
+// A seat runs inside an untrusted repository: its .claude/settings*.json (hooks,
+// env, permission rules) must never load, on any authority tier, and operator
+// ExtraArgs cannot widen the sources again.
+func TestEveryLaunchIsolatesProjectSettingsAndExtraArgsCannotWidenThem(t *testing.T) {
+	for name, spec := range map[string]harness.SeatSpec{
+		"unconstrained": {},
+		"read only":     {Authority: harness.Authority{ReadOnly: true}},
+		"allowlist":     {Authority: harness.Authority{ToolAllowlist: []string{"Read"}}},
+	} {
+		d, rec := fake(t, proctest.BehaviorOK, nil)
+		launch(t, d, spec)
+		args := proctest.ReadRecord(t, rec).Args
+		if !contains(args, "--setting-sources", "user") {
+			t.Errorf("%s: project settings are not isolated: %q", name, args)
+		}
+		n := 0
+		for _, a := range args {
+			if a == "--setting-sources" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s: --setting-sources appears %d times", name, n)
+		}
+	}
+	for _, extra := range [][]string{{"--setting-sources", "user,project"}, {"--setting-sources=project,local"}} {
+		d, rec := fake(t, proctest.BehaviorOK, func(c *claude.LiveConfig) { c.ExtraArgs = extra })
+		if _, err := d.Launch(context.Background(), harness.SeatSpec{Workdir: t.TempDir(), Prompt: "p"}); err == nil {
+			t.Errorf("%v must be rejected", extra)
+		}
+		if _, err := os.Stat(filepath.Join(rec, "record.json")); err == nil {
+			t.Errorf("%v spawned the CLI", extra)
+		}
 	}
 }
 

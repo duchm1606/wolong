@@ -212,8 +212,73 @@ func TestDeniedFlagMatchesBareAndEqualsForms(t *testing.T) {
 	if got := proc.DeniedFlag([]string{"-s", "read-only"}, "-s"); got != "-s" {
 		t.Fatalf("%q", got)
 	}
-	if got := proc.DeniedFlag([]string{"--model-extra", "-sx", "value=-s"}, "--model", "-s"); got != "" {
+	if got := proc.DeniedFlag([]string{"--model-extra", "-xs", "value=-s", "-", "--sandbox"}, "--model", "-s"); got != "" {
 		t.Fatalf("near-misses must not match: %q", got)
+	}
+}
+
+// A short flag also matches its attached forms, which a command line parser
+// reads exactly like the detached one.
+func TestDeniedFlagCatchesAttachedShortForms(t *testing.T) {
+	for _, tc := range []struct {
+		arg    string
+		denied []string
+		want   string
+	}{
+		{"-sdanger-full-access", []string{"-s", "-c"}, "-s"},
+		{"-s=danger-full-access", []string{"-s", "-c"}, "-s"},
+		{"-csandbox_mode=danger-full-access", []string{"-s", "-c"}, "-c"},
+		{"-c=sandbox_mode=x", []string{"-c"}, "-c"},
+		{"-rabc", []string{"--model", "-r"}, "-r"},
+		{"-s", []string{"-s"}, "-s"},
+		{"-sdanger-full-access", []string{"--sandbox"}, ""}, // -s is not denied here
+		{"--sandbox=read-only", []string{"-s"}, ""},         // a long flag is never a short one
+	} {
+		if got := proc.DeniedFlag([]string{"--ok", tc.arg}, tc.denied...); got != tc.want {
+			t.Errorf("%q denied %v: got %q want %q", tc.arg, tc.denied, got, tc.want)
+		}
+	}
+}
+
+// A seat runs an untrusted agent that can read its environment: control-plane
+// credentials in the daemon's environment must not be inherited, while an
+// explicit BaseEnv / spec.Env layer is still honoured.
+func TestInheritedEnvironStripsControlPlaneCredentials(t *testing.T) {
+	t.Setenv("WOLONG_TOKEN", "operator-secret")
+	t.Setenv("WOLONG_CONNECTOR_TOKEN", "connector-secret")
+	t.Setenv("WOLONG_HOST_TOKEN", "host-secret")
+	t.Setenv("WOLONG_API", "http://127.0.0.1:1")
+	t.Setenv("UNRELATED_KEEP", "kept")
+	env := proc.Environ()
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "WOLONG_") {
+			t.Fatalf("a control-plane variable was inherited: %s", strings.SplitN(kv, "=", 2)[0])
+		}
+	}
+	if !strings.Contains(strings.Join(env, "\n"), "UNRELATED_KEEP=kept") {
+		t.Fatal("ordinary variables are still inherited")
+	}
+
+	// end to end: the child never sees WOLONG_TOKEN, but an explicit layer can pass one
+	c, dir := cfg(t, proctest.BehaviorOK)
+	c.Env = proc.MergeEnv(proc.Environ(), proctest.Env(dir, proctest.BehaviorOK), map[string]string{"WOLONG_HOST_TOKEN": "explicit"})
+	s, err := proc.Start(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r := proctest.ReadRecord(t, dir)
+	seen := r.Env
+	if _, ok := seen["WOLONG_TOKEN"]; ok {
+		t.Fatal("the child inherited WOLONG_TOKEN")
+	}
+	if _, ok := seen["WOLONG_CONNECTOR_TOKEN"]; ok {
+		t.Fatal("the child inherited WOLONG_CONNECTOR_TOKEN")
+	}
+	if seen["WOLONG_HOST_TOKEN"] != "explicit" {
+		t.Fatalf("an explicitly passed variable must reach the child: %q", seen["WOLONG_HOST_TOKEN"])
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"reflect"
 	"sort"
@@ -44,6 +45,11 @@ const (
 	EventConfigPromoted = "config.promoted"
 	EventConfigDenied   = "config.denied"
 	EventConfigConflict = "config.conflict"
+	// EventConfigSuperseded records queued changes discarded because another
+	// command mutated the same live state out of band (BindIdentity,
+	// UnbindIdentity, UpdateHostQuota, BindConnection): a stale queued document
+	// must never resurrect what that command revoked or tightened.
+	EventConfigSuperseded = "config.superseded"
 )
 
 // MaxHostQuota bounds a configured host quota; larger values are a typo, not a policy.
@@ -72,7 +78,18 @@ type diff struct {
 	// bindPrincipals are the principals a loosening identity-binding change
 	// newly lends an external account to.
 	bindPrincipals []string
+	// unbindPrincipals are the principals an identity-binding change removes an
+	// account from (a removal, or the displaced side of a re-point).
+	unbindPrincipals []string
+	// bindTenants are the (connectorType, externalTenantId) pairs whose bindings
+	// change; the caller must hold policy_loosen in a project of a connection on each.
+	bindTenants [][2]string
 }
+
+// touchesBindings reports whether the change creates, re-points or removes an
+// identity binding. Every such change, removals included, is authorized like
+// BindIdentity / UnbindIdentity.
+func (d *diff) touchesBindings() bool { return len(d.bindTenants) > 0 }
 
 func newDiff() *diff { return &diff{dir: contract.DirectionTighten} }
 
@@ -359,8 +376,10 @@ func (e *Engine) PutConfig(ctx context.Context, c Caller, req ConfigPut) (contra
 			return err
 		}
 		// 5. Directional authority.
-		if err := t.authorizeConfigDirection(c, w, project, req.Resource, key, rev, d); err != nil {
+		if code, msg, err := t.configAuthority(c.PrincipalID, project, d); err != nil {
 			return err
+		} else if code != "" {
+			return t.configDeny(project, w, req.Resource, key, rev, d.dir, code, msg)
 		}
 		if req.Resource.Keyed() {
 			if err := t.checkPrimaryFree(key, project, decoded.(contract.ConnectionConfigPayload), w, req.Resource, rev, d.dir); err != nil {
@@ -438,53 +457,141 @@ func (t *tc) dropPending(res contract.ConfigResource, key string, rev int64) ([]
 	return gone, err
 }
 
-// authorizeConfigDirection: a tighten needs nothing beyond the grant already
-// checked (a service principal may tighten). A lateral or loosen is human-only
-// and needs policy_loosen (in the connection's project, or in any project for a
-// document that is not project-scoped). A change that binds an external account
-// to a principal also needs policy_loosen in every project that principal holds
-// grants in, as BindIdentity does.
-func (t *tc) authorizeConfigDirection(c Caller, w who, project string, res contract.ConfigResource, key string, rev int64, d *diff) error {
-	if d.dir == contract.DirectionTighten {
-		return nil
+// configAuthority decides whether principalID may put the classified change in
+// force; it returns a refusal (code, message) or "" when allowed, and an error
+// only for a ledger failure. It writes nothing, so PutConfig records the denial
+// itself while a boundary promotion (which runs inside another command's
+// transaction) can drop the queued change and record its own audit row.
+//
+// A tighten needs nothing beyond the grant already checked (a service principal
+// may tighten), except an identity-binding change: creating, re-pointing or
+// REMOVING a binding is authorized exactly like BindIdentity / UnbindIdentity
+// (human, policy_loosen in a project of a connection on the tenant and in every
+// project of every principal bound or unbound). A lateral or loosen is
+// human-only and needs policy_loosen (in the connection's project, or in any
+// project for a document that is not project-scoped).
+func (t *tc) configAuthority(principalID, project string, d *diff) (code, msg string, err error) {
+	p, ok, err := t.loadPrincipal(principalID)
+	if err != nil {
+		return "", "", err
 	}
-	deny := func(code, msg string) error { return t.configDeny(project, w, res, key, rev, d.dir, code, msg) }
-	if w.kind != contract.PrincipalHuman {
-		return deny("human_principal_required", fmt.Sprintf("a %s config change requires a human principal; caller is %s", d.dir, w.kind))
+	if !ok {
+		return "unknown_principal", "principal is not known to the ledger", nil
+	}
+	if d.touchesBindings() {
+		return t.bindingsAuthority(p, d)
+	}
+	if d.dir == contract.DirectionTighten {
+		return "", "", nil
+	}
+	if p.Kind != contract.PrincipalHuman {
+		return "human_principal_required", fmt.Sprintf("a %s config change requires a human principal; caller is %s", d.dir, p.Kind), nil
 	}
 	if project != "" {
-		ok, err := t.grants(c.PrincipalID, project, contract.TierPolicyLoosen)
+		ok, err := t.grants(principalID, project, contract.TierPolicyLoosen)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 		if !ok {
-			return deny("no_authority", fmt.Sprintf("principal has no policy_loosen authority in project %s", project))
+			return "no_authority", fmt.Sprintf("principal has no policy_loosen authority in project %s", project), nil
 		}
-	} else {
-		var n int
-		if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM principal_grants WHERE principal_id=? AND (','||tiers||',') LIKE '%,policy_loosen,%'`, c.PrincipalID).Scan(&n); err != nil {
-			return err
-		}
-		if n == 0 {
-			return deny("no_authority", "principal holds no policy_loosen authority in any project")
+		return "", "", nil
+	}
+	var n int
+	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM principal_grants WHERE principal_id=? AND (','||tiers||',') LIKE '%,policy_loosen,%'`, principalID).Scan(&n); err != nil {
+		return "", "", err
+	}
+	if n == 0 {
+		return "no_authority", "principal holds no policy_loosen authority in any project", nil
+	}
+	return "", "", nil
+}
+
+// bindingsAuthority mirrors BindIdentity and UnbindIdentity for a whole-document
+// identity-bindings change. A binding is keyed by (connectorType, tenant,
+// actor), not by project, so it lends the account everything its principal can
+// do in every project: the caller must be able to loosen every project of every
+// principal bound or unbound, and a project of some connection on each tenant
+// (what naming that connection would require of the per-binding commands).
+func (t *tc) bindingsAuthority(p principal, d *diff) (code, msg string, err error) {
+	if p.Kind != contract.PrincipalHuman {
+		return "human_principal_required", fmt.Sprintf("an identity-binding change requires a human principal; caller is %s", p.Kind), nil
+	}
+	affected := map[string]bool{}
+	for _, list := range [][]string{d.bindPrincipals, d.unbindPrincipals} {
+		for _, pid := range list {
+			affected[pid] = true
 		}
 	}
-	for _, pid := range d.bindPrincipals {
+	pids := make([]string, 0, len(affected))
+	for pid := range affected {
+		pids = append(pids, pid)
+	}
+	sort.Strings(pids)
+	for _, pid := range pids {
 		projects, err := t.grantedProjects(pid)
 		if err != nil {
-			return err
+			return "", "", err
 		}
 		for _, pr := range projects {
-			ok, err := t.grants(c.PrincipalID, pr, contract.TierPolicyLoosen)
+			ok, err := t.grants(p.ID, pr, contract.TierPolicyLoosen)
 			if err != nil {
-				return err
+				return "", "", err
 			}
 			if !ok {
-				return deny("cross_project_authority", fmt.Sprintf("principal %s holds grants in project %s where the caller has no policy_loosen authority", pid, pr))
+				return "cross_project_authority", fmt.Sprintf("principal %s holds grants in project %s where the caller has no policy_loosen authority", pid, pr), nil
 			}
 		}
 	}
-	return nil
+	for _, tn := range d.bindTenants {
+		rows, err := t.tx.QueryContext(t.ctx, `SELECT DISTINCT project_id FROM connections WHERE connector_type=? AND external_tenant_id=? ORDER BY project_id`, tn[0], tn[1])
+		if err != nil {
+			return "", "", err
+		}
+		var projects []string
+		for rows.Next() {
+			var pr string
+			if err := rows.Scan(&pr); err != nil {
+				rows.Close()
+				return "", "", err
+			}
+			projects = append(projects, pr)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return "", "", err
+		}
+		held := false
+		for _, pr := range projects {
+			if held, err = t.grants(p.ID, pr, contract.TierPolicyLoosen); err != nil {
+				return "", "", err
+			} else if held {
+				break
+			}
+		}
+		if !held {
+			return "no_authority", fmt.Sprintf("principal has no policy_loosen authority in the project of any connection on %s/%s", tn[0], tn[1]), nil
+		}
+	}
+	return "", "", nil
+}
+
+// supersedePending discards every queued change of (res, key) because another
+// command has just mutated the same live state out of band, and records one
+// immutable config.superseded event naming the dropped revisions. Without this
+// a stale queued loosen would be promoted at the next boundary and silently
+// undo the mutation (re-bind a revoked identity, re-raise a tightened quota,
+// re-enable a disabled connection). It is a no-op when nothing is queued.
+func (t *tc) supersedePending(res contract.ConfigResource, key, project string, w who, cause string) error {
+	gone, err := t.dropPending(res, key, math.MaxInt64)
+	if err != nil || len(gone) == 0 {
+		return err
+	}
+	detail := cfgDetail(res, key, gone[len(gone)-1], "", "superseded", w.principalID)
+	detail["supersededRevs"] = gone
+	detail["cause"] = cause
+	_, err = t.event("", project, EventConfigSuperseded, fmt.Sprintf("Queued config %s/%s revs %v discarded: superseded by %s", res, key, gone, cause), w, "ok", detail)
+	return err
 }
 
 // ---- semantic validation ----------------------------------------------------
@@ -773,6 +880,15 @@ func (t *tc) liveBindings() (map[[3]string]string, error) {
 // authority (loosen); removing one revokes it (tighten).
 func classifyBindings(d *diff, live map[[3]string]string, next contract.IdentityBindingsConfig) {
 	seen := map[[3]string]bool{}
+	touch := func(k [3]string) {
+		tn := [2]string{k[0], k[1]}
+		for _, have := range d.bindTenants {
+			if have == tn {
+				return
+			}
+		}
+		d.bindTenants = append(d.bindTenants, tn)
+	}
 	for _, b := range next.Bindings {
 		k := [3]string{b.ConnectorType, b.ExternalTenantID, b.ExternalActorID}
 		seen[k] = true
@@ -781,9 +897,12 @@ func classifyBindings(d *diff, live map[[3]string]string, next contract.Identity
 		case !had:
 			d.raise(contract.DirectionLoosen, "binding created for %s/%s/%s", k[0], k[1], k[2])
 			d.bindPrincipals = append(d.bindPrincipals, b.PrincipalID)
+			touch(k)
 		case cur != b.PrincipalID:
 			d.raise(contract.DirectionLoosen, "binding %s/%s/%s re-pointed", k[0], k[1], k[2])
 			d.bindPrincipals = append(d.bindPrincipals, b.PrincipalID)
+			d.unbindPrincipals = append(d.unbindPrincipals, cur)
+			touch(k)
 		}
 	}
 	keys := make([][3]string, 0, len(live))
@@ -795,6 +914,8 @@ func classifyBindings(d *diff, live map[[3]string]string, next contract.Identity
 	sort.Slice(keys, func(i, j int) bool { return fmt.Sprint(keys[i]) < fmt.Sprint(keys[j]) })
 	for _, k := range keys {
 		d.raise(contract.DirectionTighten, "binding removed for %s/%s/%s", k[0], k[1], k[2])
+		d.unbindPrincipals = append(d.unbindPrincipals, live[k])
+		touch(k)
 	}
 }
 
@@ -930,13 +1051,24 @@ func (t *tc) promoteOne(p pendingRow) error {
 		}
 	}
 	if verr != nil {
-		if _, err := t.dropPending(p.res, p.key, p.rev); err != nil {
-			return err
-		}
-		detail := cfgDetail(p.res, p.key, p.rev, contract.ConfigDirection(p.dir), "denied", p.owner)
-		detail["code"] = "promotion_invalid"
-		_, err := t.event("", project, EventConfigDenied, fmt.Sprintf("Queued config %s/%s rev %d could not be applied at the boundary: %v", p.res, p.key, p.rev, verr), sys, "denied", detail)
+		return t.discardPromotion(p, project, sys, "promotion_invalid", "", fmt.Sprintf("could not be applied at the boundary: %v", verr))
+	}
+	// The grants that authorized the proposal may have been revoked while it was
+	// queued: authority is re-checked now, against the live ledger, not trusted
+	// from the PUT.
+	d, err := t.classifyConfig(p.res, p.key, decoded)
+	if err != nil {
 		return err
+	}
+	if q := contract.ConfigDirection(p.dir); dirRank[q] > dirRank[d.dir] {
+		d.dir = q // the queued direction is a floor: the live state moving cannot lower the bar
+	}
+	code, msg, err := t.configAuthority(p.owner, project, d)
+	if err != nil {
+		return err
+	}
+	if code != "" {
+		return t.discardPromotion(p, project, sys, "promotion_unauthorized", code, "proposer no longer holds the authority: "+msg)
 	}
 	if err := t.applyConfig(p.res, p.key, decoded, p.owner); err != nil {
 		return err
@@ -953,6 +1085,21 @@ func (t *tc) promoteOne(p pendingRow) error {
 		detail["supersededRevs"] = superseded[:len(superseded)-1]
 	}
 	_, err = t.event("", project, EventConfigPromoted, fmt.Sprintf("Config %s/%s rev %d (%s, proposed by %s) took effect at the next boundary", p.res, p.key, p.rev, p.dir, p.owner), sys, "ok", detail)
+	return err
+}
+
+// discardPromotion drops a queued change that cannot be applied at the boundary
+// and records why as a config.denied event; the effective document is left alone.
+func (t *tc) discardPromotion(p pendingRow, project string, sys who, code, reason, why string) error {
+	if _, err := t.dropPending(p.res, p.key, p.rev); err != nil {
+		return err
+	}
+	detail := cfgDetail(p.res, p.key, p.rev, contract.ConfigDirection(p.dir), "denied", p.owner)
+	detail["code"] = code
+	if reason != "" {
+		detail["reason"] = reason
+	}
+	_, err := t.event("", project, EventConfigDenied, fmt.Sprintf("Queued config %s/%s rev %d %s", p.res, p.key, p.rev, why), sys, "denied", detail)
 	return err
 }
 

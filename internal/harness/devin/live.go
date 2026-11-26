@@ -18,6 +18,11 @@ import (
 // protocolVersion is the ACP major version this client speaks.
 const protocolVersion = 1
 
+// ErrReadOnlyViolation is the error of a read-only seat whose agent switched
+// itself out of the read-only session mode mid-session. The agent's process
+// tree has been killed by the time it is reported.
+var ErrReadOnlyViolation = errors.New("read-only enforcement violated")
+
 // LiveConfig configures the opt-in live Devin driver. The zero value runs
 // `devin acp` from PATH but claims no capability: read-only is only claimed
 // once ReadOnlyMode names the ACP session mode that makes a seat read-only.
@@ -67,7 +72,10 @@ type LiveConfig struct {
 //     FAILS if the agent does not offer the mode or refuses it; in addition
 //     every session/request_permission is answered with a rejection, and the
 //     client advertises no fs or terminal capability, so the agent cannot ask
-//     this client to write anything.
+//     this client to write anything. The mode is also watched for the whole
+//     session: a session/update that moves a read-only seat to any other mode
+//     (current_mode_update) fails the seat closed at once: the turn is
+//     cancelled, the process tree killed and Wait returns ErrReadOnlyViolation.
 //
 // It does NOT claim enforce_write_scope or enforce_tool_allowlist (ACP has no
 // such control) nor session_resume (not wired). A seat that needs one is
@@ -219,15 +227,18 @@ type Session struct {
 	transcript *buffer
 	diag       *buffer // stdout lines that were not JSON-RPC
 
-	mu       sync.Mutex
-	stopping bool
-	denied   int
-	stopStr  string
-	err      error
-	closedIn bool
-	turnDone chan struct{} // closed when the prompt turn has a result (or the connection died)
-	done     chan struct{} // closed when the session is over
-	promptCh chan promptResult
+	mu        sync.Mutex
+	stopping  bool
+	modeArmed bool   // the read-only mode is confirmed: a later move out of it is a violation
+	modeSeen  string // the newest session mode the agent reported ("" none)
+	violation error  // a read-only violation, once seen; it outranks every other outcome
+	denied    int
+	stopStr   string
+	err       error
+	closedIn  bool
+	turnDone  chan struct{} // closed when the prompt turn has a result (or the connection died)
+	done      chan struct{} // closed when the session is over
+	promptCh  chan promptResult
 }
 
 type promptResult struct {
@@ -418,9 +429,17 @@ func (s *Session) setup(ctx context.Context, dir, thinking, prompt string) error
 			return fmt.Errorf("session/new: agent does not offer session mode %q", want)
 		}
 		if created.Modes.CurrentModeID != want {
+			s.mu.Lock()
+			s.modeSeen = "" // anything reported so far is the mode this call replaces
+			s.mu.Unlock()
 			if _, err := s.conn.call(ctx, "session/set_mode", map[string]any{"sessionId": created.SessionID, "modeId": want}); err != nil {
 				return err
 			}
+		}
+	}
+	if s.readOnly {
+		if err := s.armReadOnlyGuard(); err != nil {
+			return err
 		}
 	}
 	if thinking != "" {
@@ -459,6 +478,54 @@ func (s *Session) setup(ctx context.Context, dir, thinking, prompt string) error
 	return nil
 }
 
+// armReadOnlyGuard starts enforcing the read-only mode for the rest of the
+// session. An agent that already announced another mode after the mode was set
+// (an update that raced the set_mode reply) has left read-only: the launch fails.
+func (s *Session) armReadOnlyGuard() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.modeArmed = true
+	if s.modeSeen != "" && s.modeSeen != s.cfg.ReadOnlyMode {
+		return fmt.Errorf("%w: the agent moved to session mode %q during setup", ErrReadOnlyViolation, s.modeSeen)
+	}
+	return nil
+}
+
+// modeChanged handles the agent's report of its current session mode.
+func (s *Session) modeChanged(mode string) {
+	s.mu.Lock()
+	s.modeSeen = mode
+	enforce := s.readOnly && s.modeArmed && mode != s.cfg.ReadOnlyMode
+	s.mu.Unlock()
+	if enforce {
+		s.violate(fmt.Errorf("%w: the agent switched to session mode %q", ErrReadOnlyViolation, mode))
+	}
+}
+
+// violate fails a read-only seat closed: the turn is cancelled and the whole
+// process tree killed without waiting for the agent to cooperate. It never
+// blocks the connection's reader.
+func (s *Session) violate(err error) {
+	s.mu.Lock()
+	if s.violation != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.violation = err
+	sid := s.sessionID
+	s.mu.Unlock()
+	s.transcript.WriteString("[read-only violation: " + oneLine(err.Error()) + "]\n")
+	go func() {
+		if sid != "" {
+			_ = s.conn.notify("session/cancel", map[string]any{"sessionId": sid})
+		}
+		s.closeStdin()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = s.proc.Stop(ctx)
+	}()
+}
+
 // finish waits for the prompt turn, then shuts the agent down and settles the
 // session's outcome.
 func (s *Session) finish() {
@@ -488,6 +555,8 @@ func (s *Session) finish() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
+	case s.violation != nil:
+		s.err = s.violation
 	case s.proc.TimedOut():
 		s.err = proc.ErrTimeout
 	case s.stopping:
@@ -559,9 +628,11 @@ func (s *Session) notify(method string, params json.RawMessage) {
 	var u struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
-			Kind    string `json:"sessionUpdate"`
-			Title   string `json:"title"`
-			Content struct {
+			Kind          string `json:"sessionUpdate"`
+			Title         string `json:"title"`
+			CurrentModeID string `json:"currentModeId"`
+			ModeID        string `json:"modeId"`
+			Content       struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
@@ -574,6 +645,13 @@ func (s *Session) notify(method string, params json.RawMessage) {
 		return
 	}
 	switch u.Update.Kind {
+	case "current_mode_update", "mode_update":
+		mode := u.Update.CurrentModeID
+		if mode == "" {
+			mode = u.Update.ModeID
+		}
+		// An update with no mode id cannot be read as "still read-only": fail closed.
+		s.modeChanged(mode)
 	case "agent_message_chunk":
 		if u.Update.Content.Type == "text" {
 			s.transcript.WriteString(u.Update.Content.Text)

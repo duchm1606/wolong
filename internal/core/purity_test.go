@@ -11,7 +11,7 @@ import (
 
 // vendorWords are connector vendors and harness names that must never appear
 // in Core's non-test sources: connectorType and driver IDs are opaque there.
-var vendorWords = []string{"claude", "codex", "deepseek", "anthropic", "openai", "jira", "slack", "github", "gitlab", "telegram", "linear", "atlassian", "beads"}
+var vendorWords = []string{"claude", "codex", "deepseek", "anthropic", "openai", "jira", "slack", "github", "gitlab", "telegram", "linear", "atlassian", "beads", "devin"}
 
 // modulePath is this repository's own import path; it is not a vendor reference.
 const modulePath = "github.com/duchoang/wolong"

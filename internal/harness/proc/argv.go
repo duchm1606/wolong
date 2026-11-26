@@ -8,23 +8,38 @@ import (
 	"strings"
 )
 
-// DeniedFlag returns the first argument in args that is (or is `--flag=value`
-// of) one of the denied flags, or "". Live drivers use it to keep operator
-// supplied extra arguments from overriding the authority flags the driver
-// itself derives from a seat's Authority.
+// DeniedFlag returns the first denied flag that an argument in args sets, or "".
+// Live drivers use it to keep operator supplied extra arguments from overriding
+// the authority flags the driver itself derives from a seat's Authority.
+//
+// A long flag matches bare and as `--flag=value`. A short flag (`-s`) also
+// matches every attached form a command line parser accepts: `-sVALUE` and
+// `-s=VALUE` (so `-sdanger-full-access` and `-csandbox_mode=...` are caught
+// when -s / -c are denied). Any other single-dash argument that merely begins
+// with a different letter (`-xs`) or a long flag that shares a prefix
+// (`--model-extra` vs `--model`) is not a match.
 func DeniedFlag(args []string, denied ...string) string {
 	for _, a := range args {
+		long := strings.HasPrefix(a, "--")
 		name := a
-		if strings.HasPrefix(a, "--") {
+		if long {
 			name, _, _ = strings.Cut(a, "=")
 		}
 		for _, d := range denied {
-			if name == d {
-				return name
+			switch {
+			case name == d:
+				return d
+			case !long && isShortFlag(d) && strings.HasPrefix(a, d):
+				return d
 			}
 		}
 	}
 	return ""
+}
+
+// isShortFlag reports whether f is a single-dash, single-letter flag like "-s".
+func isShortFlag(f string) bool {
+	return len(f) == 2 && f[0] == '-' && f[1] != '-'
 }
 
 // ValidFlagValue rejects an empty value or one that a command line parser could

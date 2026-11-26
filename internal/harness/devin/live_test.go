@@ -181,6 +181,10 @@ func runFakeACP() {
 				}
 				_ = os.WriteFile(filepath.Join(dir, "permission.json"), r.Result, 0o600)
 			}
+			if v, ok := opts["modeswitch"]; ok {
+				// the agent moves itself to another session mode (ACP current_mode_update)
+				update(sid, map[string]any{"sessionUpdate": "current_mode_update", "currentModeId": v})
+			}
 			if has("fsread") {
 				send(map[string]any{"jsonrpc": "2.0", "id": 901, "method": "fs/read_text_file", "params": map[string]any{"sessionId": sid, "path": "/etc/passwd"}})
 				r, ok := await("901")
@@ -423,6 +427,54 @@ func TestReadOnlySeatIsPutInTheReadOnlyModeBeforeItIsPrompted(t *testing.T) {
 	if m := params(t, dir, "session/set_mode"); m["modeId"] != "plan" || m["sessionId"] != "sess-fake-1" {
 		t.Fatalf("%v", m)
 	}
+}
+
+// An agent that was put in the read-only mode can still announce, mid-session,
+// that it moved itself to another mode. The seat must then fail closed: the turn
+// is cancelled, the whole tree is killed, and Wait reports the violation.
+func TestReadOnlySeatFailsClosedWhenTheAgentSwitchesModeMidSession(t *testing.T) {
+	// "hang=ignore-cancel" proves the kill does not depend on the agent cooperating.
+	d, dir := fake(t, "modeswitch=agent,hang=ignore-cancel,grandchild", nil)
+	sp := spec(t)
+	sp.Authority = harness.Authority{ReadOnly: true}
+	seat, err := d.Launch(context.Background(), sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gc := proctest.WaitGrandchild(t, dir)
+	leader := seat.Session.PID()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err = seat.Session.Wait(ctx)
+	if !errors.Is(err, devin.ErrReadOnlyViolation) || !strings.Contains(err.Error(), `"agent"`) {
+		t.Fatalf("want a read-only violation naming the mode, got %v", err)
+	}
+	if !proctest.Gone(leader) || !proctest.Gone(gc) {
+		t.Fatalf("leader %d or grandchild %d survived the violation", leader, gc)
+	}
+	if !containsStr(received(dir), "session/cancel") {
+		t.Fatalf("the turn must be cancelled: %v", received(dir))
+	}
+}
+
+func TestReadOnlySeatMayAnnounceTheReadOnlyModeItIsAlreadyIn(t *testing.T) {
+	d, _ := fake(t, "modeswitch=plan", nil)
+	sp := spec(t)
+	sp.Authority = harness.Authority{ReadOnly: true}
+	seat, err := d.Launch(context.Background(), sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitOK(t, seat)
+}
+
+func TestModeSwitchIsAllowedForSeatsThatAreNotReadOnly(t *testing.T) {
+	d, _ := fake(t, "modeswitch=agent", nil)
+	seat, err := d.Launch(context.Background(), spec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitOK(t, seat)
 }
 
 func TestWriteModeAppliesToNonReadOnlySeatsOnly(t *testing.T) {

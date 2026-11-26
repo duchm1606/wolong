@@ -91,6 +91,10 @@ func (e *Engine) BindConnection(ctx context.Context, c Caller, b ConnectionBindi
 		if err := t.applyOutboundSettings(b); err != nil {
 			return err
 		}
+		// A stale queued connection document must not revert this change at the next boundary.
+		if err := t.supersedePending(contract.ResourceConnections, b.ConnectionID, b.ProjectID, w, "connection.bind"); err != nil {
+			return err
+		}
 		_, err = t.event("", b.ProjectID, "connection.bound", fmt.Sprintf("Connection %s bound (enabled=%v primary=%v)", b.ConnectionID, b.Enabled, b.PrimaryDecisionChannel), w, "ok", map[string]any{"connectionId": b.ConnectionID})
 		return err
 	})
@@ -189,6 +193,10 @@ func (e *Engine) BindIdentity(ctx context.Context, c Caller, connectionID, exter
 				conn.Type, conn.Tenant, externalActorID, principalID, c.PrincipalID, t.now); err != nil {
 				return err
 			}
+			// A stale queued bindings document must not overwrite the binding just made.
+			if err := t.supersedePending(contract.ResourceIdentityBindings, contract.DefaultConfigKey, conn.ProjectID, w, "identity.bind"); err != nil {
+				return err
+			}
 		}
 		// Re-binding the same principal is idempotent: the original binding row stands.
 		_, err = t.event("", conn.ProjectID, "identity.bound", fmt.Sprintf("Bound external actor %s on %s to %s", externalActorID, conn.ID, principalID), w, "ok", map[string]any{"connectionId": conn.ID, "externalActorId": externalActorID})
@@ -241,6 +249,10 @@ func (e *Engine) UnbindIdentity(ctx context.Context, c Caller, connectionID, ext
 		}
 		if _, err := t.tx.ExecContext(t.ctx, `DELETE FROM identity_bindings WHERE connector_type=? AND external_tenant_id=? AND external_actor_id=?`,
 			conn.Type, conn.Tenant, externalActorID); err != nil {
+			return err
+		}
+		// A stale queued bindings document must never re-create the binding just revoked.
+		if err := t.supersedePending(contract.ResourceIdentityBindings, contract.DefaultConfigKey, conn.ProjectID, w, "identity.unbind"); err != nil {
 			return err
 		}
 		_, err = t.event("", conn.ProjectID, "identity.unbound", fmt.Sprintf("Unbound external actor %s on %s from %s", externalActorID, conn.ID, bound), w, "ok",

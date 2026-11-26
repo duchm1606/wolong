@@ -250,8 +250,30 @@ func MergeEnv(base []string, layers ...map[string]string) []string {
 	return out
 }
 
-// Environ is os.Environ(); a variable so tests can pin the inherited environment.
-var Environ = os.Environ
+// ControlPlanePrefix marks the variables that carry this system's own control
+// plane credentials and addressing (WOLONG_TOKEN, WOLONG_CONNECTOR_TOKEN,
+// WOLONG_HOST_TOKEN, WOLONG_API, ...).
+const ControlPlanePrefix = "WOLONG_"
+
+// Environ is the environment a launched seat inherits from this process: the
+// parent's, minus every WOLONG_* variable. A seat runs an untrusted agent that
+// can read its own environment, so daemon and operator credentials must never
+// reach it by inheritance; a driver passes one on only explicitly, through its
+// BaseEnv or a seat's spec.Env (MergeEnv layers). It is a variable so tests can
+// pin the inherited environment.
+var Environ = inheritedEnviron
+
+func inheritedEnviron() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, ControlPlanePrefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
 
 // ring keeps the newest limit bytes written to it. It is safe for concurrent use.
 type ring struct {

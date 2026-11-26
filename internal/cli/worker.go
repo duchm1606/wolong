@@ -53,11 +53,13 @@ func runWorker(args []string, globals globalOptions, stdout, stderr io.Writer) i
 	bdDir := fs.String("bd-dir", "", "beads adapter: working directory of the beads database (default: the current directory)")
 	bdActor := fs.String("bd-actor", "wolong", "beads adapter: author written on comments; comments by this author are marked isSelfBot")
 	bdLabel := fs.String("bd-label", "", "beads adapter: only poll issues carrying this label (comma-separated labels must all match)")
-	bdSeed := fs.Bool("bd-seed-baseline", false, "beads adapter: the first poll records the existing backlog as a baseline and emits nothing")
+	bdSeed := fs.Bool("bd-seed-baseline", false, "beads adapter: the first poll ever records the existing backlog as a baseline and emits nothing; the baseline is persisted, so a restarted worker resumes from it and still emits work created while it was down")
+	bdState := fs.String("bd-state-file", "", "beads adapter: file holding the --bd-seed-baseline cursor (default: <bd-dir>/.wolong-beads-state-<connection>.json); needs --bd-seed-baseline and a single --connection")
 	poll := fs.Duration("poll-interval", connector.DefaultPollInterval, "idle wait between claim polls")
 	claimTTL := fs.Duration("claim-ttl", connector.DefaultClaimTTL, "how long a claimed delivery stays leased to this worker; Core reports it delivery_uncertain if no receipt arrives in time; must exceed --attempt-timeout")
 	attemptTimeout := fs.Duration("attempt-timeout", 0, fmt.Sprintf("bound on one platform call, after which the attempt is delivery_uncertain; must be shorter than --claim-ttl (default: %s, or 90%% of --claim-ttl when that is shorter)", connector.DefaultAttemptTimeout))
-	positional, err := parseInterspersed(fs, args)
+	// bd-seed-baseline is a bool flag: without saying so the parser would take the next token as its value.
+	positional, err := parseInterspersed(fs, args, "bd-seed-baseline")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -106,6 +108,14 @@ func runWorker(args []string, globals globalOptions, stdout, stderr io.Writer) i
 		}
 		newAdapter = func(string) (connector.Adapter, error) { return fake.FromScript(*script) }
 	case "beads":
+		if *bdState != "" && !*bdSeed {
+			fmt.Fprintln(stderr, "error: --bd-state-file only applies with --bd-seed-baseline")
+			return 2
+		}
+		if *bdState != "" && len(connections) != 1 {
+			fmt.Fprintln(stderr, "error: --bd-state-file names one file, so it needs exactly one --connection (omit it to get one state file per connection)")
+			return 2
+		}
 		if *bdDir != "" {
 			if info, err := os.Stat(*bdDir); err != nil || !info.IsDir() {
 				fmt.Fprintf(stderr, "error: --bd-dir %q is not a directory\n", *bdDir)
@@ -115,7 +125,7 @@ func runWorker(args []string, globals globalOptions, stdout, stderr io.Writer) i
 		newAdapter = func(connectionID string) (connector.Adapter, error) {
 			return beads.New(beads.Config{
 				BdPath: *bdPath, Dir: *bdDir, ConnectionID: connectionID, ProjectID: projectIDs[connectionID],
-				Actor: *bdActor, LabelFilter: *bdLabel, SeedBaseline: *bdSeed,
+				Actor: *bdActor, LabelFilter: *bdLabel, SeedBaseline: *bdSeed, StateFile: *bdState,
 			})
 		}
 	default:

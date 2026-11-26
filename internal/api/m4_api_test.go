@@ -321,7 +321,8 @@ func TestConfigPutRoutingPolicyAndBindings(t *testing.T) {
 	if resp := decodeBody[contract.ConfigPutResponse](t, raw); code != 200 || resp.Status != contract.ApplyEffective || r.count(t, `SELECT quota_limit FROM hosts WHERE host_id='host_local'`) != 1 {
 		t.Fatalf("%d %s", code, raw)
 	}
-	// identity bindings: removing one is a tighten (a service principal may revoke)
+	// identity bindings: removing one is a tighten, but like UnbindIdentity it is human-only
+	// (a service principal is refused and nothing moves)
 	live := func() int { return r.count(t, `SELECT COUNT(*) FROM identity_bindings`) }
 	if live() != 2 {
 		t.Fatalf("fixture bindings: %d", live())
@@ -330,7 +331,10 @@ func TestConfigPutRoutingPolicyAndBindings(t *testing.T) {
 		{ConnectorType: "typeX", ExternalTenantID: coretest.Tenant, ExternalActorID: "U_ALICE", PrincipalID: coretest.Alice},
 	}}
 	// the fixture binds U_ALICE and U_BOB on typeX/tenant_1 (conn_a and conn_b share typeX/tenant_1, so there are two rows)
-	code, raw = r.do(t, "PUT", "/v1/config/identity-bindings", leadToken, putBody{Config: keep})
+	if code, _ := r.do(t, "PUT", "/v1/config/identity-bindings", leadToken, putBody{Config: keep}); code != 403 || live() != 2 {
+		t.Fatalf("a service principal must not remove bindings: %d, %d bindings", code, live())
+	}
+	code, raw = r.do(t, "PUT", "/v1/config/identity-bindings", aliceToken, putBody{Config: keep})
 	if resp := decodeBody[contract.ConfigPutResponse](t, raw); code != 200 || resp.Direction != contract.DirectionTighten || resp.Status != contract.ApplyEffective {
 		t.Fatalf("%d %s", code, raw)
 	}

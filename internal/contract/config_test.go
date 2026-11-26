@@ -53,6 +53,7 @@ func TestDecodeConfigPutRequest(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"missing expectedConfigRev": `{"config":{}}`,
+		"null expectedConfigRev":    `{"expectedConfigRev":null,"config":{}}`,
 		"negative rev":              `{"expectedConfigRev":-1,"config":{}}`,
 		"missing config":            `{"expectedConfigRev":1}`,
 		"null config":               `{"expectedConfigRev":1,"config":null}`,
