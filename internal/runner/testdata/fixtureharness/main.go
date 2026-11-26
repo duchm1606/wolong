@@ -19,6 +19,8 @@
 //	FIXTURE_SLEEP   duration of slowcommit / hang
 //	FIXTURE_PIDFILE where hang records "<pid> <grandchild pid>"
 //	FIXTURE_STATE   directory for per-run markers (defects_once)
+//	FIXTURE_REVIEW_SLEEP  duration a reviewer seat takes before it answers (default none)
+//	FIXTURE_PROBE   file this seat appends one line to describing where and with what it ran: "cwd=<dir> head=<git HEAD of cwd> files=<top-level files> wolong_env=<names of the WOLONG_* variables it can see>"
 package main
 
 import (
@@ -40,11 +42,46 @@ func main() {
 	prompt, _ := io.ReadAll(os.Stdin)
 	p := string(prompt)
 	args := os.Args[1:]
+	probe()
 	if len(args) > 0 && args[0] == "exec" {
 		builder(args, p)
 		return
 	}
 	readOnly(p)
+}
+
+// probe records where the seat runs, what git commit that directory is at and
+// whether any control-plane variable leaked into its environment.
+func probe() {
+	path := os.Getenv("FIXTURE_PROBE")
+	if path == "" {
+		return
+	}
+	cwd, _ := os.Getwd()
+	head := "none"
+	if out, err := exec.Command("git", "-C", cwd, "rev-parse", "HEAD").Output(); err == nil {
+		head = strings.TrimSpace(string(out))
+	}
+	var files []string
+	if entries, err := os.ReadDir(cwd); err == nil {
+		for _, e := range entries {
+			if e.Name() != ".git" {
+				files = append(files, e.Name())
+			}
+		}
+	}
+	var leaked []string
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "WOLONG_") {
+			leaked = append(leaked, k)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "cwd=%s head=%s files=%s wolong_env=%s\n", cwd, head, strings.Join(files, ","), strings.Join(leaked, ","))
 }
 
 func env(k, def string) string {
@@ -165,6 +202,9 @@ func readOnly(prompt string) {
 		}
 	case strings.Contains(prompt, "independent read-only reviewer"):
 		fmt.Println("reviewer: read the diff")
+		if d, err := time.ParseDuration(os.Getenv("FIXTURE_REVIEW_SLEEP")); err == nil {
+			time.Sleep(d)
+		}
 		switch env("FIXTURE_REVIEW", "clean") {
 		case "fail":
 			fmt.Fprintln(os.Stderr, "reviewer: crashed")

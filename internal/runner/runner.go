@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
-	"github.com/duchoang/wolong/internal/core"
 	"github.com/duchoang/wolong/internal/harness"
 	"github.com/duchoang/wolong/internal/harness/proc"
 )
@@ -70,7 +69,10 @@ type ProjectConfig struct {
 
 // Config configures a Runner.
 type Config struct {
-	Engine   *core.Engine
+	// Core is the runner's whole view of Core: the in-process engine of a
+	// single-host daemon (internal/runner/inproc) or an HTTPClient. It must be
+	// bound to HostID.
+	Core     CoreClient
 	Registry *harness.Registry
 	// HostID is the host this runner provides compute for.
 	HostID string
@@ -102,6 +104,10 @@ type Config struct {
 	UnrestrictedBuilders bool
 	// Interval paces the poll loop (0: 2s).
 	Interval time.Duration
+	// RemoteSeatTimeout bounds how long this host waits for the verdict of a
+	// review seat another host runs (0: SeatTimeout plus a minute). When it runs
+	// out the seat's slot is released and the review is asked for again.
+	RemoteSeatTimeout time.Duration
 	// SeatTimeout bounds one seat session (0: 30 minutes).
 	SeatTimeout time.Duration
 	// VerifyTimeout bounds one verification run (0: 10 minutes).
@@ -117,6 +123,9 @@ const (
 	kindBuild    jobKind = "build"
 	kindReview   jobKind = "review"
 	kindComplete jobKind = "complete"
+	// kindPlaced is a read-only seat of ANOTHER host's task that Core placed here.
+	// It belongs to no lease this host holds, so the lease reconciler leaves it alone.
+	kindPlaced jobKind = "placed"
 )
 
 type job struct {
@@ -190,6 +199,17 @@ type Runner struct {
 	// reclaimed is set once the read-only slots a previous process leaked on this
 	// host have been given back.
 	reclaimed bool
+	// claims are the (task, seat) pairs a dispatcher job of this runner is placing
+	// or running itself, so the placed-seat poll never runs the same seat twice.
+	claims map[string]bool
+	// ran are the slots this runner already ran (slot id -> when), so a stale read
+	// of the placed seats can never run one again.
+	ran map[string]time.Time
+	// held are the write leases this runner knows it holds (task id -> lease
+	// epoch), the ones its heartbeat reports.
+	held map[string]int
+	// stopping are the tasks a stop is being carried out for.
+	stopping map[string]bool
 
 	logMu sync.Mutex
 }
@@ -198,8 +218,8 @@ type Runner struct {
 func New(cfg Config) (*Runner, error) {
 	hasDefault := strings.TrimSpace(cfg.Repo) != ""
 	switch {
-	case cfg.Engine == nil || cfg.Registry == nil:
-		return nil, errors.New("runner: an engine and a harness registry are required")
+	case cfg.Core == nil || cfg.Registry == nil:
+		return nil, errors.New("runner: a Core client and a harness registry are required")
 	case cfg.HostID == "":
 		return nil, errors.New("runner: a host id is required")
 	case (!hasDefault && len(cfg.Projects) == 0) || strings.TrimSpace(cfg.WorkspaceRoot) == "":
@@ -224,6 +244,10 @@ func New(cfg Config) (*Runner, error) {
 		seats:        map[*seatRun]struct{}{},
 		state:        map[string]*taskState{},
 		cool:         map[string]time.Time{},
+		claims:       map[string]bool{},
+		ran:          map[string]time.Time{},
+		held:         map[string]int{},
+		stopping:     map[string]bool{},
 	}
 	if hasDefault {
 		r.fallback = &project{wt: r.wt, verifyCmd: cfg.VerifyCmd}
@@ -365,39 +389,6 @@ func (r *Runner) ActivePIDs(taskID string) []int {
 	return pids
 }
 
-// ---- classification of Core errors --------------------------------------------
-
-func coreErr(err error) *core.Error {
-	var ce *core.Error
-	if errors.As(err, &ce) {
-		return ce
-	}
-	return nil
-}
-
-// fenced reports whether Core refused a write because this runner no longer
-// holds the task: the lease fence (stale epoch, wrong host, stop, freeze, pause,
-// archive: every fence_* code), no write authority, or a finished task. Other
-// conflicts (a seat that is already placed, an unmet floor, no capacity, a
-// superseded commit) are retryable and go through the cool-down instead, so they
-// can never be written to the ledger on every tick.
-func fenced(err error) bool {
-	ce := coreErr(err)
-	if ce == nil || ce.Kind != core.KindConflict && ce.Kind != core.KindDenied {
-		return false
-	}
-	switch ce.Code {
-	case "task_done", "no_write_authority", "task_not_live", "task_purged":
-		return true
-	}
-	return strings.HasPrefix(ce.Code, "fence_")
-}
-
-func noCapacity(err error) bool {
-	ce := coreErr(err)
-	return ce != nil && ce.Kind == core.KindConflict && (ce.Code == core.WaitHostQuotaExhausted || ce.Code == "no_capable_host")
-}
-
 // ---- the poll ------------------------------------------------------------------
 
 // Tick is one pass of the loop: reconcile what is running against what Core says
@@ -407,23 +398,26 @@ func (r *Runner) Tick(ctx context.Context) error {
 	if err := r.reclaimOrphans(ctx); err != nil {
 		return err
 	}
-	tasks, err := r.cfg.Engine.ListRunnableTasks(ctx, r.cfg.HostID)
+	tasks, err := r.cfg.Core.ListRunnableTasks(ctx)
 	if err != nil {
 		return err
 	}
 	writes := map[string]contract.RunnableTask{}
+	r.mu.Lock()
 	for _, t := range tasks {
 		if t.Kind == contract.RunnableWrite {
 			writes[t.TaskID] = t
+			r.held[t.TaskID] = t.LeaseEpoch
 		}
 	}
+	r.mu.Unlock()
 	// A seat of a task that is no longer runnable here (stop requested, paused,
 	// frozen by a partition, archived) or whose lease epoch moved on is cancelled
 	// at once: its process tree is killed, and nothing it still writes is accepted.
 	r.mu.Lock()
 	var stale []*job
 	for _, j := range r.jobs {
-		if j.kind == kindScout {
+		if j.kind == kindScout || j.kind == kindPlaced {
 			continue
 		}
 		if t, ok := writes[j.taskID]; (!ok || t.LeaseEpoch != j.epoch) && !j.cancelled {
@@ -448,7 +442,7 @@ func (r *Runner) Tick(ctx context.Context) error {
 			r.drive(ctx, t)
 		}
 	}
-	return nil
+	return r.pickPlaced(ctx)
 }
 
 // reclaimOrphans runs once, before the first poll acts: a read-only seat lives
@@ -462,7 +456,7 @@ func (r *Runner) reclaimOrphans(ctx context.Context) error {
 	if done {
 		return nil
 	}
-	n, err := r.cfg.Engine.ReleaseHostReadOnlySlots(ctx, r.cfg.HostID)
+	n, err := r.cfg.Core.ReleaseReadOnlySlots(ctx)
 	if err != nil {
 		return fmt.Errorf("reclaiming orphaned read-only slots: %w", err)
 	}
@@ -518,7 +512,7 @@ func (r *Runner) taskBusy(taskID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, j := range r.jobs {
-		if j.taskID == taskID && j.kind != kindScout {
+		if j.taskID == taskID && j.kind != kindScout && j.kind != kindPlaced {
 			return true
 		}
 	}
@@ -598,7 +592,15 @@ func (r *Runner) StopTask(ctx context.Context, taskID string, leaseEpoch int) er
 	if pids := r.ActivePIDs(taskID); len(pids) > 0 {
 		return fmt.Errorf("runner: task %s still has live processes %v; not confirming the stop", taskID, pids)
 	}
-	return r.cfg.Engine.ConfirmHostStopped(ctx, r.cfg.HostID, contract.StopConfirmation{TaskID: taskID, LeaseEpoch: leaseEpoch})
+	if err := r.cfg.Core.ConfirmHostStopped(ctx, contract.StopConfirmation{TaskID: taskID, LeaseEpoch: leaseEpoch}); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if r.held[taskID] <= leaseEpoch {
+		delete(r.held, taskID) // the lease is ended: it is no longer one this host reports
+	}
+	r.mu.Unlock()
+	return nil
 }
 
 // ---- seats ---------------------------------------------------------------------
@@ -619,7 +621,7 @@ func (r *Runner) track(taskID string, epoch int, label string, sess harness.Sess
 func (r *Runner) say(taskID, seatID, kind, line string) {
 	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
 	defer cancel()
-	if err := r.cfg.Engine.RecordSeatActivity(ctx, taskID, seatID, kind, line); err != nil {
+	if err := r.cfg.Core.RecordSeatActivity(ctx, taskID, seatID, kind, line); err != nil {
 		r.logf("task %s seat %s: activity not recorded: %v", taskID, seatID, err)
 	}
 }

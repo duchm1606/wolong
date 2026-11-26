@@ -41,6 +41,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "serve":
 		return runServe(args, stdout, stderr)
+	case "host-runner", "runner":
+		return runHostRunner(args, globals, stdout, stderr)
 	case "worker":
 		return runWorker(args, globals, stdout, stderr)
 	case "ps":
@@ -90,6 +92,7 @@ Commands:
         [--claude-bin PATH] [--codex-bin PATH] [--devin-bin PATH]
         [--repo DIR --verify-cmd CMD [--base-branch REF] [--runner-interval D]]
         [--projects-file PATH] [--full-access-builders]
+        [--host-token HOSTID=TOKEN ...] [--host-tokens-file PATH]
                                          --repo turns on the seat launcher: read-only scouts, builders in per-task git
                                          worktrees under --workspace-root, independent verifiers/reviewers per the
                                          blast-radius rules, and acceptance only on a runner-verified commit
@@ -102,6 +105,21 @@ Commands:
                                          permissions of the host user, in the task's worktree (claude-code
                                          bypassPermissions, codex danger-full-access, devin auto-approve); scouts,
                                          verifiers and reviewers stay read-only
+                                         --host-token / --host-tokens-file give each REMOTE host its own credential
+                                         (one token per host, never shared): a host holding it reaches only
+                                         /v1/hosts/<its id>/..., and an operator registers the host first with
+                                         "wolong host register". host_local keeps its credential in the token file
+  host-runner [--api URL] --host-id ID [--host-token TOKEN] --workspace-root DIR
+        (--repo DIR --verify-cmd CMD [--base-branch REF] | --projects-file PATH)
+        [--runner-interval D] [--heartbeat-interval D] [--full-access-builders]
+        [--claude-bin PATH] [--codex-bin PATH] [--devin-bin PATH] [--harness-timeout D] ...
+                                         the runner of ONE host in a separate process (alias: runner): it heartbeats
+                                         to Core (advertising the harnesses it can enforce and the write leases it
+                                         holds), runs the tasks homed on it, and runs the independent read-only
+                                         seats (scouts, verifiers, reviewers) Core places on it, each against a
+                                         detached checkout of the exact commit it is pinned to. It talks to Core
+                                         over HTTP with the host credential only (--host-token or WOLONG_HOST_TOKEN,
+                                         never WOLONG_TOKEN); the repository must contain the commits to review
   worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D] [--attempt-timeout D]
   ps [--json|--view]
   top [--once]                           live ViewDoc dashboard driven by view_changed SSE
@@ -118,6 +136,9 @@ Commands:
   stop <taskId>                          request a stop (stop_requested; the owning host must confirm)
   pause|resume|archive|unarchive|reopen <taskId>
   drain <hostId> | undrain <hostId>      stop / resume new placement on a host
+  host register <hostId> [--label TEXT] [--quota N] [--open-tasks N]
+                                         register a host that runs on another machine (it is placeable once its
+                                         runner's first heartbeat arrives)
   host declare-dead <hostId> --reason "..."
                                          revoke the leases of an unreachable host (lease_revoked_unconfirmed)
 
@@ -125,8 +146,8 @@ ingest-signal and worker authenticate with a connector token (the "connector"
 entry of wolong-local-tokens.json); every other command uses an Operator API
 token ("human" or "service"). The two are not interchangeable. stop, drain, undrain,
 host declare-dead and the other task commands are human-only: a "service" token
-is refused. The "host" entry of the token file is for a host agent talking to the
-host API and is accepted by no CLI command. worker is the
+is refused. The "host" entry of the token file (and every --host-token) is for a host
+runner talking to the host API and is accepted by no other CLI command. worker is the
 connector worker pool: a separate process that talks to "wolong serve" over
 HTTP only.
 

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
@@ -50,17 +51,24 @@ type WorktreeManager struct {
 	VerifyTimeout time.Duration
 }
 
-// repoLocks serializes the git operations that mutate one repository's shared
-// metadata (worktree add, prune, commit). It is keyed by repository (see
-// repoLockKey), not by manager: two projects that point at the same repository
-// share the lock, however each one spells the path to it.
+// repoLocks serializes, inside this process, the git operations that mutate one
+// repository's shared metadata (worktree add, prune, commit). It is keyed by
+// repository (see repoLockKey), not by manager: two projects that point at the
+// same repository share the lock, however each one spells the path to it.
+// Another PROCESS on the same repository is kept out by a file lock (flockFile)
+// taken on top of it.
 var repoLocks sync.Map // repoLockKey -> *sync.Mutex
+
+// repoLockFile is the advisory lock file inside a repository's git common
+// directory. Git ignores it; every runner process that shares the repository
+// takes it, so two of them never contend on git's own metadata locks.
+const repoLockFile = "wolong-worktree.lock"
 
 // repoLockKey names the repository a path belongs to: the real path of its git
 // common directory, which is the same for the repository's root, any directory
 // inside it, and every linked worktree of it. When git cannot say (the path is
-// not a repository yet) the real path of the path itself is used.
-func repoLockKey(repo string) string {
+// not a repository yet) the real path of the path itself is used and isGit is false.
+func repoLockKey(repo string) (key string, isGit bool) {
 	canon := func(p string) string {
 		if abs, err := filepath.Abs(p); err == nil {
 			p = abs
@@ -76,17 +84,35 @@ func repoLockKey(repo string) string {
 		if !filepath.IsAbs(common) {
 			common = filepath.Join(repo, common)
 		}
-		return canon(common)
+		return canon(common), true
 	}
-	return canon(repo)
+	return canon(repo), false
 }
 
-// lock takes the metadata lock of the manager's repository and returns its release.
-func (m *WorktreeManager) lock() func() {
-	v, _ := repoLocks.LoadOrStore(repoLockKey(m.Repo), &sync.Mutex{})
+// lock takes the metadata lock of the manager's repository, in this process and
+// across processes, and returns its release. A repository whose common directory
+// cannot take the lock file (read-only) is locked in-process only: git's own
+// locks then still arbitrate, as they did before the file lock existed.
+func (m *WorktreeManager) lock(ctx context.Context) (func(), error) {
+	key, isGit := repoLockKey(m.Repo)
+	v, _ := repoLocks.LoadOrStore(key, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
 	mu.Lock()
-	return mu.Unlock
+	if !isGit {
+		return mu.Unlock, nil
+	}
+	unlockFile, err := flockFile(ctx, filepath.Join(key, repoLockFile))
+	switch {
+	case err == nil:
+		return func() { unlockFile(); mu.Unlock() }, nil
+	case ctx.Err() != nil:
+		mu.Unlock()
+		return nil, ctx.Err()
+	case errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EROFS):
+		return mu.Unlock, nil
+	}
+	mu.Unlock()
+	return nil, fmt.Errorf("runner: locking repository %s: %w", key, err)
 }
 
 // baseRef is the ref task worktrees fork from: BaseBranch, or HEAD when unset.
@@ -170,7 +196,11 @@ func (m *WorktreeManager) Provision(ctx context.Context, taskID string) (Worktre
 	if err := validTaskID(taskID); err != nil {
 		return Worktree{}, err
 	}
-	defer m.lock()()
+	unlock, err := m.lock(ctx)
+	if err != nil {
+		return Worktree{}, err
+	}
+	defer unlock()
 	wt := Worktree{TaskID: taskID, Path: m.Path(taskID), Branch: BranchPrefix + taskID, m: m}
 	if err := os.MkdirAll(m.Root, 0o700); err != nil {
 		return wt, err
@@ -250,7 +280,11 @@ const (
 // not. Hooks and signing are off: the commit is a mechanical snapshot of what the
 // seat left, and what it left is verified and reviewed afterwards like any other.
 func (w Worktree) CommitPending(ctx context.Context, message string) (string, error) {
-	defer w.m.lock()()
+	unlock, err := w.m.lock(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	var extra []string
 	for k, v := range map[string]string{
 		"GIT_AUTHOR_NAME": runnerIdentityName, "GIT_AUTHOR_EMAIL": runnerIdentityEmail,

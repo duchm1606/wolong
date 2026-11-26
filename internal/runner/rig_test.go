@@ -19,6 +19,7 @@ import (
 	"github.com/duchoang/wolong/internal/core/coretest"
 	"github.com/duchoang/wolong/internal/harness"
 	"github.com/duchoang/wolong/internal/harness/proc"
+	"github.com/duchoang/wolong/internal/runner/inproc"
 )
 
 var fixtureBin string
@@ -164,7 +165,7 @@ func newRig(t *testing.T, mut ...func(*Config)) *rig {
 		}
 	}
 	cfg := Config{
-		Engine: g.env.E, Registry: reg, HostID: "host_local", Repo: g.repo, WorkspaceRoot: g.root,
+		Core: inproc.New(g.env.E, "host_local"), Registry: reg, HostID: "host_local", Repo: g.repo, WorkspaceRoot: g.root,
 		VerifyCmd: "test -f plain.txt -o -f danger.txt -o -f fix-danger.txt", Interval: 10 * time.Millisecond,
 		SeatTimeout: time.Minute, VerifyTimeout: 30 * time.Second, Log: g.log,
 	}

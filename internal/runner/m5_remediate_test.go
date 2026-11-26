@@ -360,19 +360,21 @@ func TestAnOrphanedReadOnlySlotIsReclaimedWhenTheRunnerStarts(t *testing.T) {
 }
 
 func TestOnlyLeaseFenceCodesAreFenced(t *testing.T) {
-	mk := func(kind core.Kind, code string) error { return &core.Error{Kind: kind, Code: code, Message: "x"} }
+	mk := func(kind contract.ErrorKind, code string) error {
+		return &contract.CoreError{Kind: kind, Code: code, Message: "x"}
+	}
 	fencedCodes := []string{"fence_stale_epoch", "fence_wrong_host", "fence_frozen_partition", "fence_stop_requested", "fence_lease_revoked", "fence_task_not_active", "task_done", "no_write_authority"}
 	for _, c := range fencedCodes {
-		k := core.KindConflict
+		k := contract.ErrConflict
 		if c == "fence_wrong_host" || c == "no_write_authority" {
-			k = core.KindDenied
+			k = contract.ErrDenied
 		}
 		if !fenced(mk(k, c)) {
 			t.Errorf("%s must be a lease fence", c)
 		}
 	}
-	for _, c := range []string{"seat_already_placed", core.WaitHostQuotaExhausted, "no_capable_host", "commit_mismatch", "facts_required", core.CodeEvidenceFloorUnsatisfied} {
-		if fenced(mk(core.KindConflict, c)) {
+	for _, c := range []string{"seat_already_placed", contract.WaitHostQuotaExhausted, "no_capable_host", "commit_mismatch", contract.CodeFactsRequired, contract.CodeEvidenceFloorUnsatisfied} {
+		if fenced(mk(contract.ErrConflict, c)) {
 			t.Errorf("%s is retryable, not a lease fence: it must go through the cool-down", c)
 		}
 	}

@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/duchoang/wolong/internal/contract"
-	"github.com/duchoang/wolong/internal/core"
 )
 
 // The runner's side of the Scout Ambiguity Funnel. A scout or a builder that
@@ -35,10 +34,17 @@ const (
 
 	// Per-run cap on how many assumptions one seat may put in the ledger.
 	maxRunAssumptions = 20
-	// The packet bounds are Core's own: a packet that passes here is not refused
-	// for its size there.
-	maxPacketChoices  = core.MaxChoices
-	maxPacketEvidence = core.MaxEvidenceItems
+	// The packet bounds are Core's own (a drift test in this package compares them
+	// with Core's exported ones): a packet that passes here is not refused for its
+	// size there. They are copied, not imported, because the runner never imports Core.
+	maxPacketChoices  = 10
+	maxPacketEvidence = 20
+
+	maxAssumptionBytes    = 2000
+	maxSummaryBytes       = 1000
+	maxEvidenceBytes      = 1000
+	maxCostOfWaitingBytes = 500
+	maxChoiceLabelBytes   = 200
 
 	// Failure families of a builder cycle that asked a question the ledger did
 	// not take. They are failed cycles, so a builder that keeps doing it trips the
@@ -51,7 +57,7 @@ var choiceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // reservedChoiceIDs are the choice ids a ledger ruling gives a meaning to. A
 // seat may never offer one of them, whatever its letter case.
-var reservedChoiceIDs = []string{core.ChoiceAbortTask, core.ChoiceGrantWrite, core.ChoiceKeepReadOnly, core.ChoiceRetryFresh}
+var reservedChoiceIDs = []string{"abort_task", "grant_write", "keep_read_only", "retry_fresh"}
 
 // funnelReport is what a seat's answer asked of the ledger.
 type funnelReport struct {
@@ -110,8 +116,8 @@ func parseFunnel(out, prompt string) funnelReport {
 			switch {
 			case text == "":
 				rep.dropped = append(rep.dropped, "an ASSUMPTION line with no text")
-			case !validFunnelText(text, core.MaxAssumptionBytes):
-				rep.dropped = append(rep.dropped, fmt.Sprintf("an ASSUMPTION longer than %d bytes (or not valid text)", core.MaxAssumptionBytes))
+			case !validFunnelText(text, maxAssumptionBytes):
+				rep.dropped = append(rep.dropped, fmt.Sprintf("an ASSUMPTION longer than %d bytes (or not valid text)", maxAssumptionBytes))
 			case seen[text]:
 			case len(rep.assumptions) >= maxRunAssumptions:
 				rep.dropped = append(rep.dropped, fmt.Sprintf("more than %d assumptions in one run", maxRunAssumptions))
@@ -194,14 +200,14 @@ func parsePacket(raw string) (*packet, error) {
 	switch {
 	case p.summary == "":
 		return nil, fmt.Errorf("no question")
-	case !validFunnelText(p.summary, core.MaxSummaryBytes):
-		return nil, fmt.Errorf("the question is longer than %d bytes or not valid text", core.MaxSummaryBytes)
+	case !validFunnelText(p.summary, maxSummaryBytes):
+		return nil, fmt.Errorf("the question is longer than %d bytes or not valid text", maxSummaryBytes)
 	case len(w.Choices) < 2 || len(w.Choices) > maxPacketChoices:
 		return nil, fmt.Errorf("needs between 2 and %d choices", maxPacketChoices)
 	case p.cost == "":
 		return nil, fmt.Errorf("no costOfWaiting")
-	case !validFunnelText(p.cost, core.MaxCostOfWaitingBytes):
-		return nil, fmt.Errorf("costOfWaiting is longer than %d bytes or not valid text", core.MaxCostOfWaitingBytes)
+	case !validFunnelText(p.cost, maxCostOfWaitingBytes):
+		return nil, fmt.Errorf("costOfWaiting is longer than %d bytes or not valid text", maxCostOfWaitingBytes)
 	case len(w.Evidence) == 0 || len(w.Evidence) > maxPacketEvidence:
 		return nil, fmt.Errorf("needs between 1 and %d evidence citations", maxPacketEvidence)
 	}
@@ -215,8 +221,8 @@ func parsePacket(raw string) (*packet, error) {
 			return nil, fmt.Errorf("duplicate choice id %q", id)
 		case label == "":
 			return nil, fmt.Errorf("choice %q has no label", id)
-		case !validFunnelText(label, core.MaxChoiceLabelBytes):
-			return nil, fmt.Errorf("the label of choice %q is longer than %d bytes or not valid text", id, core.MaxChoiceLabelBytes)
+		case !validFunnelText(label, maxChoiceLabelBytes):
+			return nil, fmt.Errorf("the label of choice %q is longer than %d bytes or not valid text", id, maxChoiceLabelBytes)
 		}
 		for _, reserved := range reservedChoiceIDs {
 			if strings.EqualFold(id, reserved) {
@@ -233,8 +239,8 @@ func parsePacket(raw string) (*packet, error) {
 		if e = strings.TrimSpace(e); e == "" {
 			return nil, fmt.Errorf("an evidence citation is blank")
 		}
-		if !validFunnelText(e, core.MaxEvidenceBytes) {
-			return nil, fmt.Errorf("an evidence citation is longer than %d bytes or not valid text", core.MaxEvidenceBytes)
+		if !validFunnelText(e, maxEvidenceBytes) {
+			return nil, fmt.Errorf("an evidence citation is longer than %d bytes or not valid text", maxEvidenceBytes)
 		}
 		p.evidence = append(p.evidence, e)
 	}
@@ -282,7 +288,8 @@ type funnelOutcome struct {
 // logged and written to the tail, and the outcome tells the caller what it was
 // (a builder fails its cycle on a rejected question; a scout just moves on).
 func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, prompt string) funnelOutcome {
-	say := r.emitter(t.TaskID, seatID)
+	taskID := t.TaskID
+	say := r.emitter(taskID, seatID)
 	rep := parseFunnel(out, prompt)
 	for _, why := range rep.dropped {
 		say("funnel_dropped", "ignored "+why)
@@ -290,17 +297,17 @@ func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, 
 	var res funnelOutcome
 	for _, text := range rep.assumptions {
 		c, cancel := bg()
-		a, err := r.cfg.Engine.RecordAssumption(c, r.cfg.HostID, contract.AssumptionInput{
-			TaskID: t.TaskID, LeaseEpoch: epoch, DedupKey: funnelKey("asm", t.TaskID, epoch, text), Text: text,
+		a, err := r.cfg.Core.RecordAssumption(c, contract.AssumptionInput{
+			TaskID: taskID, LeaseEpoch: epoch, DedupKey: funnelKey("asm", taskID, epoch, text), Text: text,
 		})
 		cancel()
 		if err != nil {
 			if fenced(err) {
-				r.logf("funnel %s: the lease no longer allows recording: %v", t.TaskID, err)
+				r.logf("funnel %s: the lease no longer allows recording: %v", taskID, err)
 				res.fenced = true
 				return res
 			}
-			r.logf("funnel %s: assumption refused: %v", t.TaskID, err)
+			r.logf("funnel %s: assumption refused: %v", taskID, err)
 			say("funnel_dropped", "an assumption Core refused: "+clip(err.Error(), 160))
 			continue
 		}
@@ -316,17 +323,17 @@ func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, 
 	p := rep.decision
 	c, cancel := bg()
 	defer cancel()
-	ref, err := r.cfg.Engine.OpenHostDecision(c, r.cfg.HostID, contract.HostDecisionInput{
-		TaskID: t.TaskID, LeaseEpoch: epoch, DedupKey: funnelKey("dec", t.TaskID, epoch, p.canonical()),
+	ref, err := r.cfg.Core.OpenHostDecision(c, contract.HostDecisionInput{
+		TaskID: taskID, LeaseEpoch: epoch, DedupKey: funnelKey("dec", taskID, epoch, p.canonical()),
 		Summary: p.summary, Evidence: p.evidence, Choices: p.choices, DefaultChoiceID: p.def, CostOfWaiting: p.cost,
 	})
 	if err != nil {
 		if fenced(err) {
-			r.logf("funnel %s: the lease no longer allows a decision: %v", t.TaskID, err)
+			r.logf("funnel %s: the lease no longer allows a decision: %v", taskID, err)
 			res.fenced = true
 			return res
 		}
-		r.logf("funnel %s: decision refused: %v", t.TaskID, err)
+		r.logf("funnel %s: decision refused: %v", taskID, err)
 		say("funnel_dropped", "a decision Core refused: "+clip(err.Error(), 160))
 		res.rejected = "your NEEDS_DECISION was refused by the ledger, so no question was asked: " + clip(err.Error(), 160)
 		res.family = FamilyDecisionRejected

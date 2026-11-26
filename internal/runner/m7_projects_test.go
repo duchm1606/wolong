@@ -11,6 +11,7 @@ import (
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/core/coretest"
 	"github.com/duchoang/wolong/internal/harness"
+	"github.com/duchoang/wolong/internal/runner/inproc"
 )
 
 // releaseRepo is a repository whose checked-out HEAD (main) is NOT the branch the
@@ -186,7 +187,7 @@ func TestScoutOfAProjectUsesItsRepoAndBaseBranch(t *testing.T) {
 
 func TestNewResolvesProjectsAndRejectsUnusableOnes(t *testing.T) {
 	g := newRig(t)
-	base := Config{Engine: g.env.E, Registry: harness.NewRegistry(), HostID: "h", WorkspaceRoot: "/w"}
+	base := Config{Core: inproc.New(g.env.E, "h"), Registry: harness.NewRegistry(), HostID: "h", WorkspaceRoot: "/w"}
 	with := func(mut func(*Config)) Config { c := base; mut(&c); return c }
 	for name, c := range map[string]Config{
 		"projects alone":                with(func(c *Config) { c.Projects = map[string]ProjectConfig{"p": {RepoPath: "/r", VerifyCmd: "true"}} }),
@@ -271,14 +272,21 @@ func TestManagersOfOneRepositoryShareALock(t *testing.T) {
 	}
 	linked := filepath.Join(t.TempDir(), "linked-worktree")
 	runGit(t, repo, "worktree", "add", "-q", "-b", "side", linked)
-	want := repoLockKey(repo)
+	keyOf := func(p string) string {
+		k, isGit := repoLockKey(p)
+		if !isGit {
+			t.Fatalf("%s is not a git repository", p)
+		}
+		return k
+	}
+	want := keyOf(repo)
 	for name, spelled := range map[string]string{"trailing slash": repo + "/", "subdirectory": sub, "symlink": link, "linked worktree": linked} {
-		if got := repoLockKey(spelled); got != want {
+		if got := keyOf(spelled); got != want {
 			t.Errorf("%s: key %q, want %q", name, got, want)
 		}
 	}
 	otherRepo := newRepo(t)
-	if repoLockKey(otherRepo) == want {
+	if keyOf(otherRepo) == want {
 		t.Fatal("a different repository shares the key")
 	}
 	// the manager's own lock: held through the root, blocks a manager rooted in a subdirectory
@@ -286,14 +294,22 @@ func TestManagersOfOneRepositoryShareALock(t *testing.T) {
 	b := &WorktreeManager{Repo: sub, Root: t.TempDir(), BaseBranch: "main"}
 	other := &WorktreeManager{Repo: otherRepo, Root: t.TempDir()}
 	done := make(chan struct{})
-	release := a.lock()
-	go func() { defer close(done); defer b.lock()() }()
+	mustLock := func(m *WorktreeManager) func() {
+		t.Helper()
+		unlock, err := m.lock(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return unlock
+	}
+	release := mustLock(a)
+	go func() { defer close(done); defer mustLock(b)() }()
 	select {
 	case <-done:
 		t.Fatal("a manager rooted in a subdirectory took the lock while the root's was held")
 	case <-time.After(300 * time.Millisecond):
 	}
-	other.lock()() // a different repository is never blocked
+	mustLock(other)() // a different repository is never blocked
 	release()
 	select {
 	case <-done:
@@ -302,7 +318,7 @@ func TestManagersOfOneRepositoryShareALock(t *testing.T) {
 	}
 	// a path that is not a repository yet falls back to its own real path
 	notRepo := t.TempDir()
-	if got := repoLockKey(notRepo); got == want || got == "" {
-		t.Fatalf("fallback key %q", got)
+	if got, isGit := repoLockKey(notRepo); isGit || got == want || got == "" {
+		t.Fatalf("fallback key %q (isGit %v)", got, isGit)
 	}
 }

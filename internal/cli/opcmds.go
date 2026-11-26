@@ -139,16 +139,56 @@ func runHostCommand(cmd contract.HostCommand, name string, args []string, global
 	return 0
 }
 
+// runHostRegister serves `wolong host register <hostId> [--label TEXT] [--quota N] [--open-tasks N]`:
+// an operator's registration of a host that runs on another machine. The host
+// starts with no capabilities and is not placeable until its own runner's first
+// heartbeat (wolong host-runner) advertises them.
+func runHostRegister(args []string, globals globalOptions, stdout, stderr io.Writer) int {
+	fs := newFlagSet("host register", stderr)
+	apiFlag, tokenFlag := addConnectionFlags(fs, globals)
+	label := fs.String("label", "", "a name for people (default: the host id)")
+	quota := fs.Int("quota", 4, "hard limit of seats the host runs at once")
+	openTasks := fs.Int("open-tasks", 8, "limit of open tasks homed on the host")
+	positional, err := parseInterspersed(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if len(positional) != 1 || positional[0] == "" {
+		fmt.Fprintln(stderr, "error: host register requires exactly one <hostId>")
+		return 2
+	}
+	hostID := positional[0]
+	if strings.TrimSpace(*label) == "" {
+		*label = hostID
+	}
+	ctx, cancel := commandContext()
+	defer cancel()
+	var res contract.RegisterHostResponse
+	err = newAPIClient(*apiFlag, *tokenFlag).postJSON(ctx, "/v1/hosts", contract.RegisterHostRequest{HostID: hostID, Label: *label, QuotaLimit: *quota, OpenTasksLimit: *openTasks}, &res)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "host %s: registered (%s; quota %d, open tasks %d)\n", printable(res.HostID), res.Status, res.QuotaLimit, res.OpenTasksLimit)
+	fmt.Fprintln(stdout, "it is placeable once its runner's first heartbeat arrives: wolong host-runner --host-id", printable(res.HostID))
+	return 0
+}
+
 // runHostGroup serves `wolong host <subcommand>`.
 func runHostGroup(args []string, globals globalOptions, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "error: host requires a subcommand: declare-dead")
+		fmt.Fprintln(stderr, "error: host requires a subcommand: register, declare-dead")
 		return 2
 	}
 	switch args[0] {
+	case "register":
+		return runHostRegister(args[1:], globals, stdout, stderr)
 	case "declare-dead":
 		return runHostCommand(contract.HostCmdDeclareDead, "host declare-dead", args[1:], globals, stdout, stderr)
 	}
-	fmt.Fprintf(stderr, "error: unknown host subcommand %q (want declare-dead)\n", args[0])
+	fmt.Fprintf(stderr, "error: unknown host subcommand %q (want register or declare-dead)\n", args[0])
 	return 2
 }

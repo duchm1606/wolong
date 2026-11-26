@@ -13,16 +13,17 @@ import (
 	"github.com/duchoang/wolong/internal/core"
 	"github.com/duchoang/wolong/internal/core/coretest"
 	"github.com/duchoang/wolong/internal/harness"
+	"github.com/duchoang/wolong/internal/runner/inproc"
 )
 
 func TestNewRequiresWhatAcceptanceNeeds(t *testing.T) {
 	g := newRig(t)
-	ok := Config{Engine: g.env.E, Registry: harness.NewRegistry(), HostID: "h", Repo: "/r", WorkspaceRoot: "/w", VerifyCmd: "true"}
+	ok := Config{Core: inproc.New(g.env.E, "h"), Registry: harness.NewRegistry(), HostID: "h", Repo: "/r", WorkspaceRoot: "/w", VerifyCmd: "true"}
 	if _, err := New(ok); err != nil {
 		t.Fatal(err)
 	}
 	for name, mut := range map[string]func(*Config){
-		"no engine":   func(c *Config) { c.Engine = nil },
+		"no core":     func(c *Config) { c.Core = nil },
 		"no registry": func(c *Config) { c.Registry = nil },
 		"no host":     func(c *Config) { c.HostID = "" },
 		"no repo":     func(c *Config) { c.Repo = "" },

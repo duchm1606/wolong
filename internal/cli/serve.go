@@ -30,6 +30,7 @@ import (
 	"github.com/duchoang/wolong/internal/harness/codex"
 	"github.com/duchoang/wolong/internal/harness/devin"
 	"github.com/duchoang/wolong/internal/runner"
+	"github.com/duchoang/wolong/internal/runner/inproc"
 	"github.com/duchoang/wolong/internal/store"
 )
 
@@ -343,6 +344,10 @@ type daemonOptions struct {
 	runner runnerOptions
 	// log receives the runner's decision log (nil: discarded).
 	log io.Writer
+	// hostTokens are the credentials of remote hosts (--host-token, --host-tokens-file):
+	// token -> the hostId it speaks for. They are added to host_local's own
+	// credential of the token file; no credential is shared between hosts.
+	hostTokens hostTokenFlag
 }
 
 // runnerOptions are the opt-in knobs of the execution loop.
@@ -623,6 +628,9 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 	} else {
 		return fail(err)
 	}
+	if len(opts.hostTokens) > 0 {
+		hostTokens = withRemoteHostTokens(hostTokens, opts.hostTokens)
+	}
 	if err := engine.RegisterHost(ctx, localHostID, "local isolated host", 4, 8); err != nil {
 		return fail(err)
 	}
@@ -630,7 +638,7 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 	var run *runner.Runner
 	if opts.runner.enabled() {
 		run, err = runner.New(runner.Config{
-			Engine: engine, Registry: reg, HostID: localHostID, Repo: opts.runner.repo, BaseBranch: opts.runner.baseBranch,
+			Core: inproc.New(engine, localHostID), Registry: reg, HostID: localHostID, Repo: opts.runner.repo, BaseBranch: opts.runner.baseBranch,
 			Projects: opts.runner.projects, UnrestrictedBuilders: opts.runner.fullAccessBuilders, WorkspaceRoot: opts.hosts.workspaceRoot,
 			VerifyCmd: opts.runner.verifyCmd, Interval: opts.runner.interval, Log: opts.log,
 		})
@@ -735,6 +743,35 @@ func runLocalHeartbeats(ctx context.Context, parts *daemonParts, interval time.D
 	})
 }
 
+// addHarnessFlags registers the live-driver flags `wolong serve` and `wolong
+// host-runner` share, and returns the (space separated) --devin-args value.
+func addHarnessFlags(fs *flag.FlagSet, ho *harnessOptions) (devinArgs *string) {
+	fs.StringVar(&ho.claudeBin, "claude-bin", "", "opt in to the live claude-code driver using this claude executable (default: isolated stub)")
+	fs.StringVar(&ho.codexBin, "codex-bin", "", "opt in to the live codex driver using this codex executable (default: isolated stub)")
+	fs.StringVar(&ho.codexModel, "codex-model", "", "default codex model (-m) for seats that name none; needs --codex-bin")
+	fs.StringVar(&ho.codexProfile, "codex-profile", "", "codex profile (-p); needs --codex-bin")
+	fs.StringVar(&ho.codexProvider, "codex-provider", "", "codex model provider (-c model_provider=...); needs --codex-bin")
+	fs.Var(&ho.codexConfig, "codex-config", "codex config override passed as -c key=value (repeatable), e.g. model_providers.deepseek.base_url=https://...; needs --codex-bin")
+	fs.StringVar(&ho.devinBin, "devin-bin", "", "opt in to the live devin driver (ACP over stdio) using this devin executable (devin is not registered by default)")
+	devinArgs = fs.String("devin-args", "", "arguments that start the ACP server, space separated (default \"acp --process-model in-process\"); needs --devin-bin")
+	fs.StringVar(&ho.devinReadOnlyMode, "devin-read-only-mode", "", "ACP session mode id that makes a devin seat read-only; without it devin cannot enforce read-only; needs --devin-bin")
+	fs.StringVar(&ho.devinWriteMode, "devin-write-mode", "", "ACP session mode id applied to devin seats that are not read-only; needs --devin-bin")
+	fs.BoolVar(&ho.devinAutoApprove, "devin-auto-approve", false, "grant the devin agent's permission requests for seats that are not read-only (default: deny); needs --devin-bin")
+	fs.DurationVar(&ho.timeout, "harness-timeout", 0, "default session timeout of every live harness driver (0: none)")
+	return devinArgs
+}
+
+// addRunnerFlags registers the execution-loop flags `wolong serve` and `wolong
+// host-runner` share.
+func addRunnerFlags(fs *flag.FlagSet, ro *runnerOptions) {
+	fs.StringVar(&ro.repo, "repo", "", "opt in to the seat launcher and execution loop: the source git repository task worktrees are created from (never modified); needs --verify-cmd and a live harness driver")
+	fs.StringVar(&ro.verifyCmd, "verify-cmd", "", "verification command the runner itself runs (sh -c) in a task worktree after the builder commits; exit 0 is the pass the evidence floor is measured against; needs --repo (or is the default of --projects-file entries that set none)")
+	fs.DurationVar(&ro.interval, "runner-interval", 0, "how often the runner polls for runnable work (default 2s); needs --repo or --projects-file")
+	fs.StringVar(&ro.baseBranch, "base-branch", "", "ref of --repo that task worktrees fork from and changes are measured against (default: the repository's HEAD); needs --repo")
+	fs.StringVar(&ro.projectsFile, "projects-file", "", `JSON file mapping a project id to its own repository: {"proj_a": {"repoPath": "...", "baseBranch": "main", "verifyCmd": "..."}}; one runner then serves several projects at once, and --repo/--verify-cmd stay the default of every project not listed`)
+	fs.BoolVar(&ro.fullAccessBuilders, "full-access-builders", false, "run builder seats with NO sandbox: the full permissions of the host user, in the task's worktree (claude-code bypassPermissions, codex danger-full-access, devin auto-approve); read-only seats stay read-only; needs --repo or --projects-file")
+}
+
 func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("serve", stderr)
 	dbPath := fs.String("db", "", "path to the SQLite ledger database")
@@ -751,26 +788,13 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&hosts.hostSweepInterval, "host-sweep-interval", hosts.hostSweepInterval, "how often hosts are checked for missed heartbeats")
 	fs.DurationVar(&hosts.lifecycleSweepInterval, "lifecycle-sweep-interval", hosts.lifecycleSweepInterval, "how often the 4-tier lifecycle sweep runs (archive teardown, purge)")
 	var ho harnessOptions
-	fs.StringVar(&ho.claudeBin, "claude-bin", "", "opt in to the live claude-code driver using this claude executable (default: isolated stub)")
-	fs.StringVar(&ho.codexBin, "codex-bin", "", "opt in to the live codex driver using this codex executable (default: isolated stub)")
-	fs.StringVar(&ho.codexModel, "codex-model", "", "default codex model (-m) for seats that name none; needs --codex-bin")
-	fs.StringVar(&ho.codexProfile, "codex-profile", "", "codex profile (-p); needs --codex-bin")
-	fs.StringVar(&ho.codexProvider, "codex-provider", "", "codex model provider (-c model_provider=...); needs --codex-bin")
-	fs.Var(&ho.codexConfig, "codex-config", "codex config override passed as -c key=value (repeatable), e.g. model_providers.deepseek.base_url=https://...; needs --codex-bin")
-	fs.StringVar(&ho.devinBin, "devin-bin", "", "opt in to the live devin driver (ACP over stdio) using this devin executable (devin is not registered by default)")
-	devinArgs := fs.String("devin-args", "", "arguments that start the ACP server, space separated (default \"acp --process-model in-process\"); needs --devin-bin")
-	fs.StringVar(&ho.devinReadOnlyMode, "devin-read-only-mode", "", "ACP session mode id that makes a devin seat read-only; without it devin cannot enforce read-only; needs --devin-bin")
-	fs.StringVar(&ho.devinWriteMode, "devin-write-mode", "", "ACP session mode id applied to devin seats that are not read-only; needs --devin-bin")
-	fs.BoolVar(&ho.devinAutoApprove, "devin-auto-approve", false, "grant the devin agent's permission requests for seats that are not read-only (default: deny); needs --devin-bin")
-	fs.DurationVar(&ho.timeout, "harness-timeout", 0, "default session timeout of every live harness driver (0: none)")
+	devinArgs := addHarnessFlags(fs, &ho)
 	workspaceRoot := fs.String("workspace-root", "", "directory under which archive teardown may delete workspaces (default: <db dir>/workspaces)")
 	var ro runnerOptions
-	fs.StringVar(&ro.repo, "repo", "", "opt in to the seat launcher and execution loop: the source git repository task worktrees are created from (never modified); needs --verify-cmd and a live harness driver")
-	fs.StringVar(&ro.verifyCmd, "verify-cmd", "", "verification command the runner itself runs (sh -c) in a task worktree after the builder commits; exit 0 is the pass the evidence floor is measured against; needs --repo (or is the default of --projects-file entries that set none)")
-	fs.DurationVar(&ro.interval, "runner-interval", 0, "how often the runner polls for runnable work (default 2s); needs --repo or --projects-file")
-	fs.StringVar(&ro.baseBranch, "base-branch", "", "ref of --repo that task worktrees fork from and changes are measured against (default: the repository's HEAD); needs --repo")
-	fs.StringVar(&ro.projectsFile, "projects-file", "", `JSON file mapping a project id to its own repository: {"proj_a": {"repoPath": "...", "baseBranch": "main", "verifyCmd": "..."}}; one runner then serves several projects at once, and --repo/--verify-cmd stay the default of every project not listed`)
-	fs.BoolVar(&ro.fullAccessBuilders, "full-access-builders", false, "run builder seats with NO sandbox: the full permissions of the host user, in the task's worktree (claude-code bypassPermissions, codex danger-full-access, devin auto-approve); read-only seats stay read-only; needs --repo or --projects-file")
+	addRunnerFlags(fs, &ro)
+	var hostTok hostTokenFlag
+	fs.Var(&hostTok, "host-token", "credential of a remote host, `<hostId>=<token>` (repeatable; every host needs its own token, and a registered host (wolong host register) reaches /v1/hosts/<hostId>/... with it)")
+	hostTokensFile := fs.String("host-tokens-file", "", `JSON file {"<hostId>": "<token>", ...} of remote host credentials (mode 0600); an alternative to --host-token that keeps tokens out of the process list`)
 	positional, err := parseInterspersed(fs, args, "bootstrap-local", "devin-auto-approve", "full-access-builders")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -810,6 +834,21 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 2
 	}
+	remoteTokens := hostTok
+	if *hostTokensFile != "" {
+		fromFile, err := loadHostTokensFile(*hostTokensFile)
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 2
+		}
+		if remoteTokens, err = mergeHostTokens(hostTok, fromFile); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 2
+		}
+	} else if err := hostTok.validate(); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
+	}
 	if ro.enabled() {
 		pctx, pcancel := context.WithTimeout(context.Background(), 20*time.Second)
 		err := runner.PreflightPS(pctx)
@@ -830,7 +869,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: listen:", err)
 		return 1
 	}
-	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String(), hosts: hosts, harnesses: ho, runner: ro, log: stderr})
+	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String(), hosts: hosts, harnesses: ho, runner: ro, log: stderr, hostTokens: remoteTokens})
 	if err != nil {
 		ln.Close()
 		fmt.Fprintln(stderr, "error: prepare daemon:", err)
@@ -856,6 +895,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "database: %s\n", *dbPath)
 	if len(parts.liveDrivers) > 0 {
 		fmt.Fprintf(stdout, "live harness drivers (opt-in): %s\n", strings.Join(parts.liveDrivers, ", "))
+	}
+	if len(remoteTokens) > 0 {
+		fmt.Fprintf(stdout, "remote host credentials for: %s (an operator registers each host with `wolong host register`)\n", remoteTokens.String())
 	}
 	if parts.bootstrap {
 		fmt.Fprintf(stdout, "bootstrap-local: seeded %s, %s, %s and %s\n", localProjectID, localConnectionID, localHumanPrincipal, localServicePrincipal)

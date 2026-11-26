@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -93,6 +94,11 @@ func TestUnrestrictedBuildersAdmitADriverThatClaimsNothing(t *testing.T) {
 	// Core admits a seat against its own registry (one registry in a daemon): a
 	// driver of no capabilities is registered there too, so its ceiling is real.
 	if err := g.env.Reg.Register(bare); err != nil {
+		t.Fatal(err)
+	}
+	// ...and the host row is what Core admits against (what the host advertised):
+	// refresh it from that registry, as a restarted daemon does.
+	if err := g.env.E.RegisterHost(context.Background(), "host_local", "local", 4, 8); err != nil {
 		t.Fatal(err)
 	}
 	task := g.task("UR-3", "plain change")

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/harness"
@@ -41,7 +42,7 @@ func (r *Runner) scout(ctx context.Context, t contract.RunnableTask, key string)
 		r.cooldown(key)
 		return
 	}
-	routing, err := r.cfg.Engine.EffectiveRouting(ctx)
+	routing, err := r.cfg.Core.EffectiveRouting(ctx)
 	if err != nil {
 		r.logf("scout %s: routing: %v", t.TaskID, err)
 		r.cooldown(key)
@@ -54,25 +55,34 @@ func (r *Runner) scout(ctx context.Context, t contract.RunnableTask, key string)
 		r.cooldown(key)
 		return
 	}
-	slot, err := r.cfg.Engine.DispatchReadOnlySeat(ctx, contract.SeatDispatchRequest{TaskID: t.TaskID, SeatID: contract.ScoutSeatID, DriverID: route.DriverID, SnapshotRef: head})
+	// The seat is this runner's to run until Core says where it was placed.
+	defer r.claimSeat(t.TaskID, contract.ScoutSeatID)()
+	slot, err := r.cfg.Core.DispatchReadOnlySeat(ctx, contract.SeatDispatchRequest{
+		TaskID: t.TaskID, SeatID: contract.ScoutSeatID, DriverID: route.DriverID, SnapshotRef: head,
+		Role: RoleScout, Model: route.Model, Thinking: route.Thinking,
+	})
 	if err != nil {
-		if !noCapacity(err) && ctx.Err() == nil {
+		if !noCapacity(err) && !seatAlreadyPlaced(err) && ctx.Err() == nil {
 			r.logf("scout %s: dispatch: %v", t.TaskID, err)
 		}
 		r.cooldown(key)
 		return
 	}
+	if slot.HostID != r.cfg.HostID {
+		// Placed on another host: that host's runner picks the seat up from its own
+		// placed seats, runs it against the pinned snapshot and records what it
+		// found. The slot stays active; it is that host's to release.
+		r.logf("scout %s: placed on host %s (pinned at %s)", t.TaskID, slot.HostID, short(head))
+		return
+	}
 	defer func() {
+		r.markRan(slot.SlotID)
 		c, cancel := bg()
 		defer cancel()
-		if err := r.cfg.Engine.ReleaseSeat(c, slot.SlotID); err != nil {
+		if err := r.cfg.Core.ReleaseSeat(c, slot.SlotID); err != nil {
 			r.logf("scout %s: release slot: %v", t.TaskID, err)
 		}
 	}()
-	if slot.HostID != r.cfg.HostID {
-		say("placed_elsewhere", "scout was placed on host "+slot.HostID+"; this runner serves "+r.cfg.HostID)
-		return
-	}
 	say("started", fmt.Sprintf("read-only scout on %s at %s", route.DriverID, short(head)))
 	prompt := scoutPrompt(t, head) + scoutBaseNote(proj.wt.BaseBranch)
 	out, err := r.runSeat(ctx, route, harness.SeatSpec{
@@ -97,7 +107,7 @@ func (r *Runner) scout(ctx context.Context, t contract.RunnableTask, key string)
 // to (task, lease epoch), then check what it did against reality: a new commit,
 // a clean tree, and a verification command the runner ran itself.
 func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect) {
-	eng, host, epoch := r.cfg.Engine, r.cfg.HostID, t.LeaseEpoch
+	eng, epoch := r.cfg.Core, t.LeaseEpoch
 	say := r.emitter(t.TaskID, contract.LeadSeatID)
 	key := "task:" + t.TaskID
 	proj, ok := r.projectOf(t.ProjectID)
@@ -120,7 +130,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 	lastFail := st.lastFail
 	r.mu.Unlock()
 	if !reported {
-		if _, err := eng.ReportCheckpoint(ctx, host, contract.CheckpointReport{TaskID: t.TaskID, LeaseEpoch: epoch, WIPBranch: wt.Branch, WorkspacePath: wt.Path, Summary: "task worktree provisioned"}); err != nil {
+		if _, err := eng.ReportCheckpoint(ctx, contract.CheckpointReport{TaskID: t.TaskID, LeaseEpoch: epoch, WIPBranch: wt.Branch, WorkspacePath: wt.Path, Summary: "task worktree provisioned"}); err != nil {
 			r.abortOrCool(err, "build "+t.TaskID+": checkpoint", key)
 			return
 		}
@@ -142,7 +152,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		return
 	}
 	// A Lead whose commit awaited review yielded its slot; a fix cycle takes it back.
-	if err := eng.AcquireLeadSlot(ctx, host, epoch, t.TaskID); err != nil {
+	if err := eng.AcquireLeadSlot(ctx, epoch, t.TaskID); err != nil {
 		if noCapacity(err) {
 			r.mu.Lock()
 			st := r.stateOf(t.TaskID, epoch)
@@ -291,7 +301,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		}
 		markers = MatchMarkers(configured, paths, diff, truncated)
 	}
-	eval, err := eng.RecordCompletionFacts(ctx, host, epoch, t.TaskID, contract.CompletionFacts{
+	eval, err := eng.RecordCompletionFacts(ctx, epoch, t.TaskID, contract.CompletionFacts{
 		SeatID: contract.LeadSeatID, Branch: wt.Branch, CommitSHA: head, ChangedPaths: paths, Markers: markers,
 		VerifyCmd: verifyCmd, VerifyExitCode: vr.ExitCode, VerifyOutputDigest: vr.Digest,
 	})
@@ -304,7 +314,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 	st.lastFail, st.failures, st.defects = "", 0, nil
 	r.mu.Unlock()
 	say("verified", fmt.Sprintf("commit %s verified (%q exit 0, %d file(s) changed); evidence floor %s needs %d independent review(s)", short(head), verifyCmd, len(paths), eval.Topology, eval.RequiredReviewers))
-	if _, err := eng.ReportCheckpoint(ctx, host, contract.CheckpointReport{TaskID: t.TaskID, LeaseEpoch: epoch, WIPBranch: wt.Branch, WorkspacePath: wt.Path, Summary: "verified commit " + short(head)}); err != nil {
+	if _, err := eng.ReportCheckpoint(ctx, contract.CheckpointReport{TaskID: t.TaskID, LeaseEpoch: epoch, WIPBranch: wt.Branch, WorkspacePath: wt.Path, Summary: "verified commit " + short(head)}); err != nil {
 		r.abortOrCool(err, "build "+t.TaskID+": checkpoint", key)
 		return
 	}
@@ -333,7 +343,8 @@ func (r *Runner) failCycle(t contract.RunnableTask, phase, family, summary strin
 	say("failed", fmt.Sprintf("%s: %s", family, summary))
 	c, cancel := bg()
 	defer cancel()
-	escalated, decisionID, err := r.cfg.Engine.RecordCycleFailure(c, r.cfg.HostID, t.LeaseEpoch, t.TaskID, phase, family, summary)
+	res, err := r.cfg.Core.RecordCycleFailure(c, contract.CycleFailureRequest{TaskID: t.TaskID, LeaseEpoch: t.LeaseEpoch, Phase: phase, FamilyKey: family, Summary: summary})
+	escalated, decisionID := res.Escalated, res.DecisionID
 	if err != nil {
 		r.abortOrCool(err, "cycle failure of "+t.TaskID, "task:"+t.TaskID)
 		return
@@ -357,7 +368,7 @@ func (r *Runner) failCycle(t contract.RunnableTask, phase, family, summary strin
 	// Alternating failure families never trip the 2-cycle breaker, so the runner
 	// escalates durably itself: the task parks on a needs_decision and its Lead
 	// slot is released, instead of an idle task holding quota forever.
-	id, err := r.cfg.Engine.EscalateExhaustedRetries(c, r.cfg.HostID, t.LeaseEpoch, t.TaskID, maxBuildFailures, family+": "+summary)
+	id, err := r.cfg.Core.EscalateExhaustedRetries(c, contract.EscalationRequest{TaskID: t.TaskID, LeaseEpoch: t.LeaseEpoch, Attempts: maxBuildFailures, Summary: family + ": " + summary})
 	if err != nil {
 		r.abortOrCool(err, "escalation of "+t.TaskID, "task:"+t.TaskID)
 		return
@@ -371,7 +382,7 @@ func (r *Runner) failCycle(t contract.RunnableTask, phase, family, summary strin
 // complete asks Core to accept the task. Core itself refuses unless the ledger
 // holds a passing fact at this lease epoch AND the evidence floor is satisfied.
 func (r *Runner) complete(ctx context.Context, t contract.RunnableTask) {
-	err := r.cfg.Engine.CompleteTask(ctx, r.cfg.HostID, t.LeaseEpoch, t.TaskID)
+	err := r.cfg.Core.CompleteTask(ctx, t.LeaseEpoch, t.TaskID)
 	if err != nil {
 		r.abortOrCool(err, "completion of "+t.TaskID, "task:"+t.TaskID)
 		return
@@ -379,6 +390,7 @@ func (r *Runner) complete(ctx context.Context, t contract.RunnableTask) {
 	r.say(t.TaskID, contract.LeadSeatID, "completed", fmt.Sprintf("task accepted at commit %s", short(t.CommitSHA)))
 	r.mu.Lock()
 	delete(r.state, t.TaskID)
+	delete(r.held, t.TaskID)
 	r.mu.Unlock()
 }
 
@@ -395,8 +407,14 @@ type reviewResult struct {
 // exact commit, runs on a distinct harness from the builder whenever one is
 // available, and holds a host slot through the host quota. When capacity is
 // short the missing reviewers wait: the floor is never lowered to fit.
+//
+// Reviewers are read-only and read a pinned commit, so they need not run on the
+// task's home host: the dispatch asks Core to prefer ANOTHER host (AvoidHostID),
+// and falls back to this one when no other can take the seat. A seat placed here
+// is run here; one placed elsewhere is left to that host's runner and waited for
+// in the ledger, where its verdict is the evidence (see awaitRemoteReview).
 func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
-	eng, epoch, commit := r.cfg.Engine, t.LeaseEpoch, t.CommitSHA
+	eng, epoch, commit := r.cfg.Core, t.LeaseEpoch, t.CommitSHA
 	key := "task:" + t.TaskID
 	proj, ok := r.projectOf(t.ProjectID)
 	if !ok {
@@ -433,6 +451,11 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 		}
 	}
 	wt := Worktree{TaskID: t.TaskID, Path: proj.wt.Path(t.TaskID), Branch: BranchPrefix + t.TaskID, m: proj.wt}
+	base, _ := wt.Base(ctx) // the commit the diff is measured from, for a reviewer that reads it elsewhere ("" when unknown)
+
+	// What the ledger already holds for this commit outranks what this process
+	// remembers: after a restart, or when another host's seat finished meanwhile.
+	found := r.reconcileVerdicts(ctx, t, st)
 
 	var wg sync.WaitGroup
 	results := make(chan reviewResult, n)
@@ -451,8 +474,14 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 			r.cooldown(key)
 			break
 		}
-		slot, err := eng.DispatchReadOnlySeat(ctx, contract.SeatDispatchRequest{TaskID: t.TaskID, SeatID: seatID, DriverID: route.DriverID, SnapshotRef: commit})
+		release := r.claimSeat(t.TaskID, seatID) // from before Core places it: the placed-seat poll must not also run it
+		slot, err := eng.DispatchReadOnlySeat(ctx, contract.SeatDispatchRequest{
+			TaskID: t.TaskID, SeatID: seatID, DriverID: route.DriverID, SnapshotRef: commit,
+			Role: role, Model: route.Model, Thinking: route.Thinking, ReviewIndex: i, ReviewTotal: n,
+			LeaseEpoch: epoch, BaseCommit: base, AvoidHostID: r.cfg.HostID,
+		})
 		if err != nil {
+			release()
 			switch {
 			case noCapacity(err):
 				waiting = true
@@ -463,6 +492,17 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 				if first { // a state transition, not every retry
 					r.say(t.TaskID, seatID, "review_waiting", fmt.Sprintf("no free seat slot for %s: the evidence floor still needs %d independent review(s), it is not lowered", seatID, n))
 				}
+			case seatAlreadyPlaced(err):
+				// The seat holds a slot already: a previous job of this runner placed it
+				// elsewhere and was lost (a restart). Wait for its verdict in the ledger.
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if res, ok := r.awaitRemoteReview(ctx, t, seatID); ok {
+						results <- res
+					}
+				}()
+				continue
 			default:
 				r.abortOrCool(err, "review "+t.TaskID+": dispatch", key)
 			}
@@ -472,16 +512,32 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 		st.reviewWaitCommit = "" // seated: the next wait is a new transition
 		r.mu.Unlock()
 		if slot.HostID != r.cfg.HostID {
-			r.say(t.TaskID, seatID, "placed_elsewhere", "reviewer was placed on host "+slot.HostID+"; this runner serves "+r.cfg.HostID)
-			c, cancel := bg()
-			_ = eng.ReleaseSeat(c, slot.SlotID)
-			cancel()
-			break
+			release()
+			r.say(t.TaskID, seatID, "dispatched", fmt.Sprintf("%s reads commit %s on host %s (%s)", seatID, short(commit), slot.HostID, route.DriverID))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// The slot is this task's own seat: give it back whatever happens here, so
+				// a verdict that never comes (timeout, a new lease epoch) holds no capacity.
+				defer func() {
+					c, cancel := bg()
+					defer cancel()
+					if err := eng.ReleaseSeat(c, slot.SlotID); err != nil {
+						r.logf("review %s: release %s: %v", t.TaskID, slot.SlotID, err)
+					}
+				}()
+				if res, ok := r.awaitRemoteReview(ctx, t, seatID); ok {
+					results <- res
+				}
+			}()
+			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer release()
 			defer func() {
+				r.markRan(slot.SlotID)
 				c, cancel := bg()
 				defer cancel()
 				if err := eng.ReleaseSeat(c, slot.SlotID); err != nil {
@@ -495,7 +551,6 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 	}
 	wg.Wait()
 	close(results)
-	var found []string
 	for res := range results {
 		if res.verdict == contract.VerdictDefectsFound {
 			found = append(found, res.seatID+": "+res.summary)
@@ -508,6 +563,95 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 	}
 	if waiting {
 		r.cooldown(key)
+	}
+}
+
+// reconcileVerdicts folds the verdicts the ledger holds for the task's commit
+// into the runner's memory and returns the defects among them. A failed read is
+// only logged: the runner then works from what it remembers, as it always did.
+func (r *Runner) reconcileVerdicts(ctx context.Context, t contract.RunnableTask, st *taskState) (found []string) {
+	recs, err := r.cfg.Core.ListReviewVerdicts(ctx, t.TaskID, t.LeaseEpoch, t.CommitSHA)
+	if err != nil {
+		if ctx.Err() == nil && !fenced(err) {
+			r.logf("review %s: reading recorded verdicts: %v", t.TaskID, err)
+		}
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rec := range recs {
+		if st.reviews[t.CommitSHA] == nil {
+			st.reviews[t.CommitSHA] = map[string]contract.ReviewVerdict{}
+		}
+		st.reviews[t.CommitSHA][rec.SeatID] = rec.Verdict
+		if rec.Verdict == contract.VerdictDefectsFound {
+			found = append(found, rec.SeatID+": "+rec.Summary)
+		}
+	}
+	return found
+}
+
+// remoteSeatGrace is how long past SeatTimeout the home host waits for a seat
+// another host runs before it gives up on it: the remote seat has its own timeout
+// and needs time to check the snapshot out and to record its verdict.
+const remoteSeatGrace = time.Minute
+
+// awaitRemoteReview waits for the verdict of a seat another host runs, reading
+// the ledger: the verdict is recorded there by the host that ran the seat, and
+// only there does it count. It returns when the verdict is in, when this runner
+// no longer holds the lease (the job is cancelled, or Core fences the read), or
+// when the wait outlasts the seat's own timeout (a host that went away).
+func (r *Runner) awaitRemoteReview(ctx context.Context, t contract.RunnableTask, seatID string) (reviewResult, bool) {
+	epoch, commit := t.LeaseEpoch, t.CommitSHA
+	every := r.cfg.Interval
+	if every < 20*time.Millisecond {
+		every = 20 * time.Millisecond
+	}
+	timeout := r.cfg.RemoteSeatTimeout
+	if timeout <= 0 {
+		timeout = r.cfg.SeatTimeout + remoteSeatGrace
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	logged := false
+	for {
+		recs, err := r.cfg.Core.ListReviewVerdicts(ctx, t.TaskID, epoch, commit)
+		switch {
+		case ctx.Err() != nil:
+			return reviewResult{}, false
+		case err == nil:
+			for _, rec := range recs {
+				if rec.SeatID != seatID {
+					continue
+				}
+				r.mu.Lock()
+				st := r.stateOf(t.TaskID, epoch)
+				if st.reviews[commit] == nil {
+					st.reviews[commit] = map[string]contract.ReviewVerdict{}
+				}
+				st.reviews[commit][seatID] = rec.Verdict
+				r.mu.Unlock()
+				r.say(t.TaskID, seatID, "verdict_received", fmt.Sprintf("%s: %s", rec.Verdict, clip(rec.Summary, 200)))
+				return reviewResult{seatID: seatID, verdict: rec.Verdict, summary: rec.Summary}, true
+			}
+		case fenced(err):
+			r.logf("review %s: the lease no longer allows reading verdicts: %v", t.TaskID, err)
+			return reviewResult{}, false
+		case !logged:
+			logged = true // a transient failure is retried; say it once per wait
+			r.logf("review %s: reading the verdict of %s: %v", t.TaskID, seatID, err)
+		}
+		select {
+		case <-ctx.Done():
+			return reviewResult{}, false
+		case <-deadline.C:
+			r.say(t.TaskID, seatID, "review_timeout", fmt.Sprintf("no verdict from %s within %s: the seat is released and the review is asked for again", seatID, timeout))
+			r.cooldown("task:" + t.TaskID)
+			return reviewResult{}, false
+		case <-tick.C:
+		}
 	}
 }
 
@@ -531,7 +675,9 @@ func (r *Runner) reviewSeat(ctx context.Context, t contract.RunnableTask, wt Wor
 	verdict, summary := parseVerdict(out, prompt, err)
 	c, cancel := bg()
 	defer cancel()
-	if err := r.cfg.Engine.RecordReviewVerdict(c, t.TaskID, epoch, commit, seatID, route.DriverID, route.Model, verdict, summary); err != nil {
+	if err := r.cfg.Core.RecordReviewVerdict(c, contract.ReviewVerdictRequest{
+		TaskID: t.TaskID, LeaseEpoch: epoch, CommitSHA: commit, SeatID: seatID, DriverID: route.DriverID, Model: route.Model, Verdict: verdict, Summary: summary,
+	}); err != nil {
 		r.abortOrCool(err, "review "+t.TaskID+": verdict of "+seatID, "task:"+t.TaskID)
 		return reviewResult{}, false
 	}
@@ -765,8 +911,12 @@ func reviewFocus(index, total int) string {
 func reviewPrompt(t contract.RunnableTask, wt Worktree, commit string, index, total int) string {
 	// The verdict format is described in prose, never as a line of its own: a
 	// harness that echoes its prompt back must not hand the runner a verdict.
-	return fmt.Sprintf("You are an independent read-only reviewer for task %s: %s (%s %s).\nReview commit %s on branch %s in this directory (use git show). Do NOT modify any file. Look for correctness defects, regressions and missing tests.\n%s\n",
-		t.TaskID, oneLine(t.Title), oneLine(t.RefKind), oneLine(t.RefID), commit, wt.Branch, reviewFocus(index, total)) +
+	where := fmt.Sprintf("commit %s on branch %s in this directory", commit, wt.Branch)
+	if wt.Branch == "" {
+		where = fmt.Sprintf("commit %s, which this directory is checked out at (detached)", commit)
+	}
+	return fmt.Sprintf("You are an independent read-only reviewer for task %s: %s (%s %s).\nReview %s (use git show). Do NOT modify any file. Look for correctness defects, regressions and missing tests.\n%s\n",
+		t.TaskID, oneLine(t.Title), oneLine(t.RefKind), oneLine(t.RefID), where, reviewFocus(index, total)) +
 		taskTextBlock(t.Body) +
 		"\nEnd your answer with exactly one final line that starts with the word VERDICT: write `VERDICT: CLEAN` (the keyword, a colon, and CLEAN) when you found no defects, or the keyword VERDICT, a colon, the word DEFECTS, another colon and a one-line summary of the defects when you found any. Put no other text on that line.\n"
 }
