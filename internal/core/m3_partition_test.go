@@ -284,14 +284,15 @@ func TestHeartbeatRecoveryUnfreezesOnlyMatchingEpochs(t *testing.T) {
 	if !ack.Accepted || ack.Status != contract.HostOnline || len(ack.Resumed) != 1 || ack.Resumed[0].TaskID != a {
 		t.Fatalf("ack %+v", ack)
 	}
-	if len(ack.Fenced) != 2 {
+	// c is frozen and was not reported at all: it is told so (it stays frozen).
+	if len(ack.Fenced) != 3 {
 		t.Fatalf("fenced %+v", ack.Fenced)
 	}
 	reasons := map[string]string{}
 	for _, f := range ack.Fenced {
 		reasons[f.TaskID] = f.Reason
 	}
-	if reasons[b] != "stale_epoch" || reasons["task_ghost"] != "unknown_task" {
+	if reasons[b] != "stale_epoch" || reasons["task_ghost"] != "unknown_task" || reasons[c] != "frozen_lease_not_reported" {
 		t.Fatalf("fence reasons %v", reasons)
 	}
 	if s := task(t, v, a); s.Status != "active" || s.Deadline != nil || s.FrozenFrom != "" {
@@ -303,7 +304,7 @@ func TestHeartbeatRecoveryUnfreezesOnlyMatchingEpochs(t *testing.T) {
 	if s := task(t, v, c); s.Status != "frozen_partition" {
 		t.Fatalf("a task the host did not list stays frozen: %+v", s)
 	}
-	if events(v, "host.fenced_lease_reported") != 2 {
+	if events(v, "host.fenced_lease_reported") != 3 { // b stale, ghost unknown, c omitted
 		t.Fatal("fenced reports not audited")
 	}
 	// The host is back: a human cannot declare it dead.

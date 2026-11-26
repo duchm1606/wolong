@@ -271,3 +271,125 @@ func TestSurvivingProcessKeepsTheWorktree(t *testing.T) {
 		t.Fatalf("worktree deleted under a live process: %v", err)
 	}
 }
+
+// A link in a PARENT component must never redirect the removal: root/link ->
+// outside/victim makes root/link/ws a path "inside" the root that really lives
+// outside it.
+func TestCheckRemovableRejectsSymlinkedParentComponent(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	victim := filepath.Join(base, "outside", "victim")
+	if err := os.MkdirAll(filepath.Join(victim, "ws"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	precious := filepath.Join(victim, "precious.txt")
+	if err := os.WriteFile(precious, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(victim, "ws", "w.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(root, "link", "ws"), filepath.Join(root, "link", "ws", "deeper"), filepath.Join(root, "link")} {
+		if err := CheckRemovable(p, root); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("%s: want ErrUnsafePath, got %v", p, err)
+		}
+	}
+	ran := false
+	_, err := Teardown(context.Background(), Spec{Workdir: filepath.Join(root, "link", "ws"), AllowedRoot: root,
+		Checkpointer: CheckpointFunc(func(context.Context) (CheckpointInfo, error) { ran = true; return CheckpointInfo{}, nil })})
+	if !errors.Is(err, ErrUnsafePath) || ran {
+		t.Fatalf("teardown through a symlinked parent: err=%v checkpointRan=%v", err, ran)
+	}
+	for _, p := range []string{precious, filepath.Join(victim, "ws", "w.txt")} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("outside data was touched: %v", err)
+		}
+	}
+	// A link INSIDE the worktree is removed as a link; its target survives.
+	ws := filepath.Join(root, "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(ws, "inner")); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRemovable(ws, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Teardown(context.Background(), Spec{Workdir: ws, AllowedRoot: root,
+		Checkpointer: CheckpointFunc(func(context.Context) (CheckpointInfo, error) { return CheckpointInfo{}, nil })}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(precious); err != nil {
+		t.Fatalf("a link inside the worktree was followed: %v", err)
+	}
+}
+
+// startOrphaned starts a worker whose root process exits at once, leaving one
+// child alive in the group the root led. The root is reaped, so its PID is no
+// longer in the process table.
+func startOrphaned(t *testing.T) (root, child int) {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", "sleep 300 </dev/null >/dev/null 2>&1 & echo $!")
+	Isolate(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root = cmd.Process.Pid
+	child, err = strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("child pid %q: %v", out, err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
+	waitUntil(t, "child up", func() bool { return isAlive(child) })
+	for _, p := range processTable(context.Background()) {
+		if p.pid == root {
+			t.Fatalf("root %d must be gone from the process table", root)
+		}
+	}
+	return root, child
+}
+
+// The root exiting must not hide the children it left in its process group.
+func TestKillTreeKillsGroupChildAfterRootExited(t *testing.T) {
+	root, child := startOrphaned(t)
+	pids, err := KillTree(context.Background(), root, 200*time.Millisecond, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pids) == 0 {
+		t.Fatal("KillTree reported an already-gone tree while a group child was alive")
+	}
+	waitUntil(t, "group child dead", func() bool { return !isAlive(child) })
+}
+
+// Teardown with a root that already exited: the surviving group child is killed
+// BEFORE the worktree goes.
+func TestTeardownKillsGroupChildOfExitedRootBeforeRemovingWorktree(t *testing.T) {
+	root, child := startOrphaned(t)
+	dir := worktree(t)
+	var aliveAtRemoval *bool
+	orig := killTree
+	killTree = func(ctx context.Context, r int, g, w time.Duration) ([]int, error) {
+		pids, err := orig(ctx, r, g, w)
+		a := isAlive(child)
+		aliveAtRemoval = &a
+		return pids, err
+	}
+	defer func() { killTree = orig }()
+	rep, err := Teardown(context.Background(), Spec{Workdir: dir, RootPIDs: []int{root}, TermGrace: 200 * time.Millisecond,
+		Checkpointer: CheckpointFunc(func(context.Context) (CheckpointInfo, error) { return CheckpointInfo{}, nil })})
+	if err != nil || !rep.Removed {
+		t.Fatalf("err=%v report=%+v", err, rep)
+	}
+	if aliveAtRemoval == nil || *aliveAtRemoval {
+		t.Fatalf("the group child was still alive when the worktree was removed (%v)", aliveAtRemoval)
+	}
+}

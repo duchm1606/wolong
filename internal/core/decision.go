@@ -497,6 +497,16 @@ func (t *tc) applyClosure(d decisionRow, choiceID string, w who) error {
 	if open == 0 {
 		switch task.Status {
 		case "parked_needs_decision", "parked_blocked":
+			if task.ArchiveClaimed.Valid && task.ArchiveClaimed.Int64 > t.now-t.e.lifecycleClaimTTL.Milliseconds() {
+				// A lifecycle sweep is checkpointing / tearing this task down right now. The
+				// ruling is recorded, but the task is not reactivated underneath it: the
+				// sweep re-verifies before it tears anything down, and applies this closure
+				// itself (reactivateClosed) when it finishes or aborts.
+				if _, err := t.event(d.TaskID, d.ProjectID, "task.reactivation_deferred", "Last open decision closed while an archive is in progress; the task resumes when the archive step finishes", w, "info", map[string]any{"decisionId": d.ID}); err != nil {
+					return err
+				}
+				break
+			}
 			if _, err := t.settle(d.TaskID); err != nil {
 				return err
 			}

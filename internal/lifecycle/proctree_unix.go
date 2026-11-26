@@ -52,10 +52,16 @@ func processTable(ctx context.Context) []proc {
 	return rows
 }
 
-// descendants returns root and everything below it, following parent links,
-// plus every member of root's process group. Processes that escaped the group
-// with setsid are still found through their parent links while the parent
-// lives, which is why the tree is snapshotted before the first signal.
+// descendants returns root, every member of root's process group, and
+// everything below any of them, following parent links.
+//
+// root being absent from the table does NOT mean the tree is gone: a worker
+// that exited at once (or was killed) leaves its children running in the group
+// it led, and the kernel keeps that group id reserved while any member lives.
+// So the group is found by pgid == root whether or not the root process is
+// still listed. Processes that escaped the group with setsid are still found
+// through their parent links while the parent lives, which is why the tree is
+// snapshotted before the first signal.
 func descendants(table []proc, root int) []proc {
 	byPPID := map[int][]proc{}
 	var rootProc *proc
@@ -78,10 +84,16 @@ func descendants(table []proc, root int) []proc {
 			walk(c)
 		}
 	}
+	// A root that is itself a group member only counts as the group's leader
+	// when it leads it (pgid == pid); a root living in someone else's group
+	// must not drag that whole group in.
+	leader := rootProc == nil || rootProc.pgid == rootProc.pid
 	if rootProc != nil {
 		walk(*rootProc)
+	}
+	if leader {
 		for _, p := range table {
-			if p.pgid == rootProc.pgid && rootProc.pgid == rootProc.pid {
+			if p.pgid == root {
 				walk(p)
 			}
 		}

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -113,6 +114,11 @@ func Teardown(ctx context.Context, s Spec) (Report, error) {
 			return rep, err // never delete a worktree under a live process
 		}
 	}
+	// The tree is dead; re-validate the path right before deleting it, so a
+	// link planted while the checkpoint and the kill ran is not followed.
+	if err := CheckRemovable(s.Workdir, s.AllowedRoot); err != nil {
+		return rep, err
+	}
 	if err := os.RemoveAll(s.Workdir); err != nil {
 		return rep, fmt.Errorf("lifecycle: remove worktree: %w", err)
 	}
@@ -121,8 +127,12 @@ func Teardown(ctx context.Context, s Spec) (Report, error) {
 }
 
 // CheckRemovable reports whether dir is a path Teardown may delete: absolute,
-// clean, not a filesystem root or the user's home directory, not a symlink or file,
-// and (when root is set) strictly inside root.
+// clean, not a filesystem root or the user's home directory, not a symlink or
+// file, and (when root is set) strictly inside root with NO symlink anywhere
+// between root and dir. root itself is the operator's configured anchor and may
+// be reached through links (a /tmp -> /private/tmp style alias); everything
+// beneath it may not, because a link in a parent would redirect the removal of
+// a "workspace" onto a directory outside root.
 func CheckRemovable(dir, root string) error {
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return fmt.Errorf("%w: %q must be a clean absolute path", ErrUnsafePath, dir)
@@ -137,6 +147,25 @@ func CheckRemovable(dir, root string) error {
 		rel, err := filepath.Rel(filepath.Clean(root), dir)
 		if err != nil || rel == "." || rel == ".." || len(rel) >= 3 && rel[:3] == ".."+string(filepath.Separator) {
 			return fmt.Errorf("%w: %q is not inside %q", ErrUnsafePath, dir, root)
+		}
+		cur := filepath.Clean(root)
+		parts := strings.Split(rel, string(filepath.Separator))
+		for i, part := range parts {
+			cur = filepath.Join(cur, part)
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil // nothing below this point exists: already reclaimed
+				}
+				return err
+			}
+			// Lstat does not follow links, so a link in ANY component is seen as one.
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %q traverses a symlink at %q", ErrUnsafePath, dir, cur)
+			}
+			if i < len(parts)-1 && !fi.IsDir() {
+				return fmt.Errorf("%w: %q has a non-directory parent %q", ErrUnsafePath, dir, cur)
+			}
 		}
 	}
 	fi, err := os.Lstat(dir)

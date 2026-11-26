@@ -72,10 +72,24 @@ CREATE INDEX seat_slots_task ON seat_slots(task_id, state);
 -- A task has at most one live Lead slot.
 CREATE UNIQUE INDEX seat_slots_one_lead ON seat_slots(task_id) WHERE seat_id = 'lead' AND state = 'active';
 
--- Active slots of tasks that were already running on the local host.
+-- Active slots of tasks that were already running on the local host. The quota
+-- is a hard ceiling, so only the first quota_limit of them (oldest first, ties
+-- by task_id) get a slot; the trigger below is created after this backfill, so
+-- the ceiling has to be honoured here.
 INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, read_only, lease_epoch, state, started_at)
   SELECT 'slot_m2_' || t.task_id, t.task_id, 'host_local', 'lead', 0, t.lease_epoch, 'active', t.updated_at
-  FROM tasks t WHERE t.write_authority = 1 AND t.status = 'active' AND EXISTS (SELECT 1 FROM hosts WHERE host_id = 'host_local');
+  FROM tasks t
+  WHERE t.write_authority = 1 AND t.status = 'active' AND EXISTS (SELECT 1 FROM hosts WHERE host_id = 'host_local')
+    AND (SELECT COUNT(*) FROM tasks u
+         WHERE u.write_authority = 1 AND u.status = 'active'
+           AND (u.created_at < t.created_at OR (u.created_at = t.created_at AND u.task_id < t.task_id)))
+        < (SELECT quota_limit FROM hosts WHERE host_id = 'host_local');
+
+-- The active tasks above the quota are not running: quarantine them in the
+-- scheduling queue (they take capacity when it frees, ahead of never-started work).
+UPDATE tasks SET status = 'parked_waiting', lifecycle_tier = 'PARKED', waiting_reason = 'host_quota_exhausted', ever_started = 1, queued_at = created_at
+  WHERE write_authority = 1 AND status = 'active' AND EXISTS (SELECT 1 FROM hosts WHERE host_id = 'host_local')
+    AND NOT EXISTS (SELECT 1 FROM seat_slots s WHERE s.task_id = tasks.task_id AND s.seat_id = 'lead' AND s.state = 'active');
 
 -- Mechanical backstop for the hard per-host quota: no code path (present or
 -- future) can hold more active slots on a host than its quota_limit.

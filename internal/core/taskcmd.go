@@ -97,7 +97,9 @@ func (t *tc) applyTaskCommand(task taskRow, cmd contract.TaskCommand, w who) err
 		if err := t.hold(task.ID, WaitPaused); err != nil {
 			return err
 		}
-		if _, err := t.releaseSlots(task.ID); err != nil {
+		// Pausing yields the compute AND ends the lease: whatever the holder
+		// writes under this epoch from now on is stale (resume opens the next one).
+		if err := t.endLease(task, "paused"); err != nil {
 			return err
 		}
 		if _, err := t.event(task.ID, task.Project, "task.paused", summary("Task paused; slot yielded"), w, "ok", nil); err != nil {
@@ -112,6 +114,9 @@ func (t *tc) applyTaskCommand(task taskRow, cmd contract.TaskCommand, w who) err
 				return err
 			}
 		} else {
+			if err := t.advanceEpoch(task, "resume"); err != nil {
+				return err
+			}
 			if _, err := t.event(task.ID, task.Project, "task.resumed", summary("Task resumed"), w, "ok", nil); err != nil {
 				return err
 			}
@@ -184,6 +189,10 @@ func (t *tc) rehydrate(task taskRow, w who, why string) error {
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lifecycle_tier='PARKED', archived_at=NULL, purge_after=NULL, archive_grace_until=NULL, archive_claimed_at=NULL, ever_started=1, updated_at=? WHERE task_id=?`, t.now, task.ID); err != nil {
 		return err
 	}
+	// The archive ended the old lease; the rehydrated task gets a new epoch.
+	if err := t.advanceEpoch(task, "rehydrate"); err != nil {
+		return err
+	}
 	_, err := t.event(task.ID, task.Project, "task.rehydrated", fmt.Sprintf("Rehydrated from ARCHIVED (%s); checkpoint %q preserved", why, task.CheckpointRef), w, "ok",
 		map[string]any{"checkpointRef": task.CheckpointRef, "reason": why})
 	return err
@@ -199,5 +208,23 @@ func (t *tc) reassign(task taskRow, w who) error {
 	}
 	_, err := t.event(task.ID, task.Project, "lease.reassigned", fmt.Sprintf("Lead reassignment: epoch %d -> %d (previous host %s, %s) by %s", task.Epoch, next, task.Home, task.Stop, w.principalID), w, "ok",
 		map[string]any{"previousHostId": task.Home, "previousEpoch": task.Epoch, "leaseEpoch": next, "previousStopState": task.Stop})
+	return err
+}
+
+// advanceEpoch moves a task that has a home host and write authority to the
+// next lease epoch after its lease was ended (paused, archived). The next
+// placement opens the lease row for the new epoch, so a write the previous
+// holder made, or still attempts, under the old epoch can never be mistaken for
+// one made after the task came back.
+func (t *tc) advanceEpoch(task taskRow, why string) error {
+	if task.Home == "" || !task.WriteAuth {
+		return nil
+	}
+	next := task.Epoch + 1
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lease_epoch=?, updated_at=? WHERE task_id=?`, next, t.now, task.ID); err != nil {
+		return err
+	}
+	_, err := t.event(task.ID, task.Project, "lease.advanced", fmt.Sprintf("Lease epoch %d -> %d on %s (host %s)", task.Epoch, next, why, task.Home), who{surface: "core", channel: "lifecycle"}, "ok",
+		map[string]any{"hostId": task.Home, "previousEpoch": task.Epoch, "leaseEpoch": next, "reason": why})
 	return err
 }

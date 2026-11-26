@@ -491,10 +491,15 @@ func runOutboundSweeps(ctx context.Context, engine *core.Engine, interval time.D
 
 // runHostSweeps is the fail-closed partition detector on a timer: a host that
 // missed its heartbeats is partitioned and its write-authority tasks freeze.
-// It never transfers authority.
+// It never transfers authority. Each pass also runs the scheduler.
 func runHostSweeps(ctx context.Context, engine *core.Engine, interval time.Duration, stderr io.Writer) {
 	runSweeps(ctx, "host", interval, stderr, func(ctx context.Context) error {
-		_, err := engine.SweepHosts(ctx)
+		if _, err := engine.SweepHosts(ctx); err != nil {
+			return err
+		}
+		// Safety net: queued work is placed on whatever capacity exists, even if
+		// no transition (a heartbeat, a pause, a quota change) happened to trigger it.
+		_, err := engine.ScheduleWaitingTasks(ctx)
 		return err
 	})
 }

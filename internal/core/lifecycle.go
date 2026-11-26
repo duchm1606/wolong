@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/duchoang/wolong/internal/contract"
@@ -145,7 +147,11 @@ func (e *Engine) archiveOne(ctx context.Context, hooks contract.TeardownHooks, j
 			if err := t.alert(j.Project, "critical", alertKind, fmt.Sprintf("%s@%d", j.ID, t.now), fmt.Sprintf("Archive of task %s aborted: %s. The task stays PARKED.", j.ID, why)); err != nil {
 				return err
 			}
-			_, err = t.event(j.ID, j.Project, "task.archive_aborted", "Archive aborted: "+why, sys, "conflict", map[string]any{"code": alertKind})
+			if _, err := t.event(j.ID, j.Project, "task.archive_aborted", "Archive aborted: "+why, sys, "conflict", map[string]any{"code": alertKind}); err != nil {
+				return err
+			}
+			// A ruling that arrived while the claim held the task was deferred; the claim is gone, so apply it.
+			_, err = t.reactivateClosed(j.ID, sys)
 			return err
 		})
 	}
@@ -153,17 +159,37 @@ func (e *Engine) archiveOne(ctx context.Context, hooks contract.TeardownHooks, j
 	if err != nil {
 		return abort("archive_checkpoint_failed", "checkpoint failed ("+err.Error()+"); workspace left untouched")
 	}
+	// Verify, in the ledger and atomically with persisting the checkpoint, that
+	// the claim is still ours and the task is still PARKED. Teardown kills
+	// processes and deletes a directory, so this is the last point at which a
+	// task that came back to life (a ruling closed its decision while the
+	// checkpoint ran) can be spared: it is superseded here, before teardown, with
+	// its workspace untouched.
 	superseded := false
 	if err := e.run(ctx, func(t *tc) error {
-		var n int
-		if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM tasks WHERE task_id=? AND archive_claimed_at=?`, j.ID, j.claim).Scan(&n); err != nil {
+		superseded = false
+		var tier string
+		err := t.tx.QueryRowContext(t.ctx, `SELECT lifecycle_tier FROM tasks WHERE task_id=? AND archive_claimed_at=?`, j.ID, j.claim).Scan(&tier)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			superseded = true
+			return nil
+		case err != nil:
 			return err
-		}
-		if n == 0 {
+		case tier != "PARKED":
 			superseded = true
 			return nil
 		}
-		_, err := t.saveCheckpoint(j.taskRow, ck.WIPBranch, ck.NativeSessionID, ck.WorkspacePath, ck.Summary, sys)
+		revived, err := t.reactivateClosed(j.ID, sys)
+		if err != nil {
+			return err
+		}
+		if revived {
+			superseded = true
+			_, err = t.event(j.ID, j.Project, "task.archive_aborted", "Archive superseded before teardown: the task's last open decision was closed while the checkpoint ran", sys, "info", map[string]any{"code": "decision_closed_during_archive"})
+			return err
+		}
+		_, err = t.saveCheckpoint(j.taskRow, ck.WIPBranch, ck.NativeSessionID, ck.WorkspacePath, ck.Summary, sys)
 		return err
 	}); err != nil {
 		return false, err
@@ -181,8 +207,9 @@ func (e *Engine) archiveOne(ctx context.Context, hooks contract.TeardownHooks, j
 	done := false
 	err = e.run(ctx, func(t *tc) error {
 		purgeAfter := t.now + t.e.purgeRetention.Milliseconds()
+		// Re-verified here as well: an ACTIVE task is never marked ARCHIVED.
 		r, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lifecycle_tier='ARCHIVED', archived_at=?, purge_after=?, archive_grace_until=NULL, archive_claimed_at=NULL, queued_at=NULL, updated_at=?
-			WHERE task_id=? AND archive_claimed_at=?`, t.now, purgeAfter, t.now, j.ID, j.claim)
+			WHERE task_id=? AND archive_claimed_at=? AND lifecycle_tier='PARKED'`, t.now, purgeAfter, t.now, j.ID, j.claim)
 		if err != nil {
 			return err
 		}
@@ -196,11 +223,55 @@ func (e *Engine) archiveOne(ctx context.Context, hooks contract.TeardownHooks, j
 		if _, err := t.event(j.ID, j.Project, "task.archived", "Checkpointed, torn down and archived; workspace reclaimed", sys, "ok", map[string]any{"purgeAfter": purgeAfter}); err != nil {
 			return err
 		}
+		after, err := t.loadTask(j.ID)
+		if err != nil {
+			return err
+		}
+		if err := t.closeArchivedFences(after); err != nil {
+			return err
+		}
 		if err := t.enqueueStatusCard(j.ID); err != nil {
+			return err
+		}
+		// A ruling that closed the task's last decision while the teardown ran was
+		// deferred: the task was archived, so it comes straight back (late-reply semantics).
+		if _, err := t.reactivateClosed(j.ID, sys); err != nil {
 			return err
 		}
 		_, err = t.schedule()
 		return err
 	})
 	return done, err
+}
+
+// reactivateClosed applies a closure that was deferred because an archive held
+// the task: a decision-parked task with no open decision left is rehydrated (if
+// the archive finished meanwhile) and settled. It reports whether it did.
+func (t *tc) reactivateClosed(taskID string, w who) (bool, error) {
+	task, err := t.loadTask(taskID)
+	if err != nil {
+		return false, err
+	}
+	if task.Status != "parked_needs_decision" && task.Status != "parked_blocked" || task.Tier == "PURGED" {
+		return false, nil
+	}
+	var open int
+	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, taskID).Scan(&open); err != nil {
+		return false, err
+	}
+	if open > 0 {
+		return false, nil
+	}
+	if task.Tier == "ARCHIVED" {
+		if err := t.rehydrate(task, w, "decision_closed_during_archive"); err != nil {
+			return false, err
+		}
+	}
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET archive_claimed_at=NULL, archive_grace_until=NULL WHERE task_id=?`, taskID); err != nil {
+		return false, err
+	}
+	if _, err := t.settle(taskID); err != nil {
+		return false, err
+	}
+	return true, t.enqueueStatusCard(taskID)
 }

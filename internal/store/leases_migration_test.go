@@ -194,3 +194,57 @@ func TestLeasesMigrationFromVersion2WithoutLocalHost(t *testing.T) {
 		t.Fatalf("slots=%d home=%q", n, home)
 	}
 }
+
+// A v2 ledger can hold more running write tasks than host_local's quota. The
+// slot backfill must not exceed the hard ceiling: the oldest quota_limit tasks
+// (ties by task_id) keep their Lead slot, the rest are quarantined in the queue.
+func TestLeasesMigrationFromVersion2RespectsHostQuota(t *testing.T) {
+	db, err := sql.Open("sqlite", "file::memory:?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	ms, _ := loadMigrations()
+	if err := migrate(bg, db, ms[:2]); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, `INSERT INTO hosts(host_id,label,status,last_heartbeat_at,harnesses,quota_limit,open_tasks_limit) VALUES ('host_local','local','online',1,'[]',4,8)`)
+	mustExec(t, db, `INSERT INTO connections(connection_id, connector_type, project_id, external_tenant_id, enabled, primary_decision_channel, created_at) VALUES ('conn','typeX','proj','tenant',1,1,1)`)
+	// created_at, task_id order: a(1) b(2) c(2) d(3) | e(4) f(5)
+	for _, r := range []struct {
+		id string
+		at int
+	}{{"t_f", 5}, {"t_c", 2}, {"t_a", 1}, {"t_e", 4}, {"t_d", 3}, {"t_b", 2}} {
+		mustExec(t, db, `INSERT INTO tasks(task_id, project_id, origin_connection_id, ref_kind, ref_id, status, lifecycle_tier, write_authority, lease_epoch, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			r.id, "proj", "conn", "issue", r.id, "active", "ACTIVE", 1, 1, r.at, 9)
+	}
+	if err := migrate(bg, db, ms); err != nil {
+		t.Fatalf("0003 on an over-quota v2 database: %v", err)
+	}
+	count := func(q string, a ...any) int {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(q, a...).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := count(`SELECT COUNT(*) FROM seat_slots WHERE host_id='host_local' AND state='active'`); n != 4 {
+		t.Fatalf("active slots = %d, want exactly the quota (4)", n)
+	}
+	for _, id := range []string{"t_a", "t_b", "t_c", "t_d"} {
+		if count(`SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND state='active'`, id) != 1 ||
+			count(`SELECT COUNT(*) FROM tasks WHERE task_id=? AND status='active' AND lifecycle_tier='ACTIVE' AND queued_at IS NULL`, id) != 1 {
+			t.Fatalf("%s must keep its slot and stay active", id)
+		}
+	}
+	for id, created := range map[string]int{"t_e": 4, "t_f": 5} {
+		if count(`SELECT COUNT(*) FROM seat_slots WHERE task_id=?`, id) != 0 {
+			t.Fatalf("%s is over the quota and must hold no slot", id)
+		}
+		if count(`SELECT COUNT(*) FROM tasks WHERE task_id=? AND status='parked_waiting' AND lifecycle_tier='PARKED' AND waiting_reason='host_quota_exhausted' AND ever_started=1 AND queued_at=? AND home_host_id='host_local'`, id, created) != 1 {
+			t.Fatalf("%s must be quarantined into the queue", id)
+		}
+	}
+}

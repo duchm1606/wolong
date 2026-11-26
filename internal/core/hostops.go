@@ -115,7 +115,8 @@ func (e *Engine) HostHeartbeat(ctx context.Context, hostID string, hb contract.H
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE hosts SET last_heartbeat_at=?, harnesses=?, capabilities=? WHERE host_id=?`, t.now, mustJSON(nonNilStrings(h.Harnesses)), mustJSON(nonNilCaps(h.Capabilities)), hostID); err != nil {
 			return err
 		}
-		if h.Status == "partitioned" {
+		reconnected := h.Status == "partitioned"
+		if reconnected {
 			if _, err := t.tx.ExecContext(t.ctx, `UPDATE hosts SET status='online', partitioned_at=NULL WHERE host_id=?`, hostID); err != nil {
 				return err
 			}
@@ -123,7 +124,22 @@ func (e *Engine) HostHeartbeat(ctx context.Context, hostID string, hb contract.H
 			if _, err := t.event("", "", "host.reconnected", fmt.Sprintf("Host %s reconnected after partition", hostID), who{surface: SurfaceHost, channel: hostID}, "ok", map[string]any{"hostId": hostID}); err != nil {
 				return err
 			}
-			if ack.Resumed, err = t.unfreezeHostTasks(hostID, held); err != nil {
+		}
+		// Frozen leases are reconciled on EVERY accepted heartbeat, not only the one
+		// that ends the partition: a bare reconnect that omitted a lease must not
+		// strand its task frozen for good. A lease the host reports at the ledger's
+		// epoch unfreezes; one it omits is reported back as fenced.
+		var omitted []taskRow
+		if ack.Resumed, omitted, err = t.unfreezeHostTasks(hostID, held); err != nil {
+			return err
+		}
+		for _, k := range omitted {
+			ack.Fenced = append(ack.Fenced, contract.FencedLease{TaskID: k.ID, HeldEpoch: 0, CurrentEpoch: k.Epoch, Reason: "frozen_lease_not_reported"})
+			if !reconnected {
+				continue // the ledger record is written once, on the reconnect, not on every beat
+			}
+			if _, err := t.event(k.ID, k.Project, "host.fenced_lease_reported", fmt.Sprintf("Host %s reconnected without reporting frozen task %s (lease epoch %d); it stays frozen until the lease is reported", hostID, k.ID, k.Epoch),
+				who{surface: SurfaceHost, channel: hostID}, "denied", map[string]any{"hostId": hostID, "heldEpoch": 0, "currentEpoch": k.Epoch, "reason": "frozen_lease_not_reported"}); err != nil {
 				return err
 			}
 		}
@@ -148,6 +164,14 @@ func (e *Engine) HostHeartbeat(ctx context.Context, hostID string, hb contract.H
 			ack.Fenced = append(ack.Fenced, contract.FencedLease{TaskID: l.TaskID, HeldEpoch: l.LeaseEpoch, CurrentEpoch: cur, Reason: reason})
 			if _, err := t.event(l.TaskID, "", "host.fenced_lease_reported", fmt.Sprintf("Host %s holds task %s at epoch %d: %s", hostID, l.TaskID, l.LeaseEpoch, reason),
 				who{surface: SurfaceHost, channel: hostID}, "denied", map[string]any{"hostId": hostID, "heldEpoch": l.LeaseEpoch, "currentEpoch": cur, "reason": reason}); err != nil {
+				return err
+			}
+		}
+		// The host is online and has capacity to offer: queued work is placed now
+		// (a task that arrived while it was partitioned waits for exactly this
+		// beat), not only when some unrelated transition next frees a slot.
+		if !h.Draining {
+			if _, err := t.schedule(); err != nil {
 				return err
 			}
 		}
@@ -182,37 +206,43 @@ func nonNilCaps(m map[string][]string) map[string][]string {
 	return m
 }
 
-// unfreezeHostTasks restores the frozen tasks of a reconnected host whose
-// lease epoch the host reports exactly.
-func (t *tc) unfreezeHostTasks(hostID string, held map[string]int) ([]contract.HeldLease, error) {
+// unfreezeHostTasks restores the frozen tasks of a host whose lease epoch the
+// host reports exactly, and returns the frozen tasks it did not report at all.
+func (t *tc) unfreezeHostTasks(hostID string, held map[string]int) ([]contract.HeldLease, []taskRow, error) {
 	rows, err := t.tx.QueryContext(t.ctx, `SELECT `+taskCols+` FROM tasks WHERE home_host_id=? AND status='frozen_partition' ORDER BY task_id`, hostID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var frozen []taskRow
 	for rows.Next() {
 		k, err := scanTask(rows)
 		if err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		frozen = append(frozen, k)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := []contract.HeldLease{}
+	var omitted []taskRow
 	for _, k := range frozen {
-		if ep, ok := held[k.ID]; !ok || ep != k.Epoch {
+		ep, ok := held[k.ID]
+		if !ok {
+			omitted = append(omitted, k)
 			continue
 		}
+		if ep != k.Epoch {
+			continue // reported at a stale epoch: HostHeartbeat fences it
+		}
 		if err := t.unfreeze(k); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, contract.HeldLease{TaskID: k.ID, LeaseEpoch: k.Epoch})
 	}
-	return out, nil
+	return out, omitted, nil
 }
 
 // unfreeze puts a frozen task back where it was. A task that was running but

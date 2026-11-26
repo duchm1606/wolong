@@ -242,11 +242,12 @@ func TestTaskCommandsRejectServicePrincipalsAndRunForHumans(t *testing.T) {
 	status, e, _ = r.post(path, aliceToken, map[string]any{"command": "resume"})
 	wantStatusCode(t, "resume", status, e, http.StatusOK, "")
 
-	// stop records stop_requested verbatim at the current epoch and keeps the home host.
+	// stop records stop_requested verbatim at the current epoch (2: the resume
+	// after a pause opened the next lease epoch) and keeps the home host.
 	status, e, raw = r.post(path, aliceToken, map[string]any{"command": "stop"})
 	wantStatusCode(t, "stop", status, e, http.StatusOK, "")
 	got := decodeBody[map[string]any](t, raw)
-	if got["stopState"] != "stop_requested" || got["homeHostId"] != "host_local" || got["leaseEpoch"] != float64(1) {
+	if got["stopState"] != "stop_requested" || got["homeHostId"] != "host_local" || got["leaseEpoch"] != float64(2) {
 		t.Fatalf("stop result %v", got)
 	}
 	status, e, _ = r.post(path, aliceToken, map[string]any{"command": "stop"})

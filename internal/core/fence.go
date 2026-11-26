@@ -13,7 +13,13 @@ import (
 // task's home host and the exact current lease epoch, and the task must still
 // have write authority, not be frozen by a partition, and carry no stop. Each
 // refusal is a recorded denial or conflict with a stable code.
-func (t *tc) requireFence(task taskRow, hostID string, epoch int, action string) error {
+//
+// Only an ACTIVE task has a live compute lease: an ARCHIVED or PURGED task has
+// none at all, and a PARKED one has yielded it (paused, waiting on a decision,
+// queued). allowParked admits the one write a parked task may still receive:
+// the checkpoint its host reports so the work can be saved before an archive.
+// ARCHIVED and PURGED are refused for every write, always.
+func (t *tc) requireFence(task taskRow, hostID string, epoch int, action string, allowParked bool) error {
 	w := who{surface: SurfaceHost, channel: hostID}
 	switch {
 	case task.Status == "done":
@@ -30,11 +36,14 @@ func (t *tc) requireFence(task taskRow, hostID string, epoch int, action string)
 		return t.conflict(task.ID, task.Project, w, action, "fence_stop_requested", "a stop was requested for this lease epoch")
 	case task.Stop != "":
 		return t.conflict(task.ID, task.Project, w, action, "fence_lease_revoked", fmt.Sprintf("this lease epoch ended (%s)", task.Stop))
+	case task.Tier == "ARCHIVED" || task.Tier == "PURGED" || task.Tier == "PARKED" && !allowParked:
+		// Last, so a more specific refusal (stale epoch, wrong host, stop) still names itself.
+		return t.conflict(task.ID, task.Project, w, action, "fence_task_not_active", fmt.Sprintf("task is %s: only an ACTIVE task holds a lease that may write", task.Tier))
 	}
 	return nil
 }
 
-func (e *Engine) fencedTask(t *tc, hostID, taskID string, epoch int, action string) (taskRow, error) {
+func (e *Engine) fencedTask(t *tc, hostID, taskID string, epoch int, action string, allowParked bool) (taskRow, error) {
 	if hostID == "" || taskID == "" {
 		return taskRow{}, invalid("missing_fields", "hostId and taskId are required")
 	}
@@ -42,7 +51,7 @@ func (e *Engine) fencedTask(t *tc, hostID, taskID string, epoch int, action stri
 	if err != nil {
 		return task, err
 	}
-	return task, t.requireFence(task, hostID, epoch, action)
+	return task, t.requireFence(task, hostID, epoch, action, allowParked)
 }
 
 // RecordFencedWrite appends a lease holder's write to the task's ledger. It is
@@ -58,7 +67,7 @@ func (e *Engine) RecordFencedWrite(ctx context.Context, hostID string, f contrac
 	}
 	var seq int64
 	err := e.run(ctx, func(t *tc) error {
-		task, err := e.fencedTask(t, hostID, f.TaskID, f.LeaseEpoch, "task.write")
+		task, err := e.fencedTask(t, hostID, f.TaskID, f.LeaseEpoch, "task.write", false)
 		if err != nil {
 			return err
 		}
@@ -73,11 +82,13 @@ func (e *Engine) RecordFencedWrite(ctx context.Context, hostID string, f contrac
 }
 
 // ReportCheckpoint records where a task's resumable state lives (WIP branch,
-// native session). Fenced like any write.
+// native session). Fenced like any write, except that a PARKED task still
+// accepts it (a paused task's host saves its work before the archive); an
+// ARCHIVED or PURGED task never does.
 func (e *Engine) ReportCheckpoint(ctx context.Context, hostID string, r contract.CheckpointReport) (string, error) {
 	var id string
 	err := e.run(ctx, func(t *tc) error {
-		task, err := e.fencedTask(t, hostID, r.TaskID, r.LeaseEpoch, "task.checkpoint")
+		task, err := e.fencedTask(t, hostID, r.TaskID, r.LeaseEpoch, "task.checkpoint", true)
 		if err != nil {
 			return err
 		}
@@ -110,7 +121,7 @@ func (e *Engine) EnqueueFencedWriteback(ctx context.Context, hostID string, leas
 		return invalid("bad_writeback", "%v", err)
 	}
 	return e.run(ctx, func(t *tc) error {
-		task, err := e.fencedTask(t, hostID, taskID, leaseEpoch, "task.writeback")
+		task, err := e.fencedTask(t, hostID, taskID, leaseEpoch, "task.writeback", false)
 		if err != nil {
 			return err
 		}
@@ -145,7 +156,9 @@ func (e *Engine) EnqueueFencedWriteback(ctx context.Context, hostID string, leas
 // fenceVerdict decides at delivery time whether an outbox row written under a
 // lease epoch may still leave. closed means it never can (stale or revoked
 // lease): the row is closed. hold means not now (the task is frozen by a
-// partition); the row stays queued and is re-checked on the next claim.
+// partition, or parked: a lease that is not ACTIVE writes nothing); the row
+// stays queued and is re-checked on the next claim. An ARCHIVED or PURGED task
+// closes it.
 func (t *tc) fenceVerdict(taskID string, rowEpoch int) (closed, hold bool, reason string, err error) {
 	task, err := t.loadTask(taskID)
 	if err != nil {
@@ -163,6 +176,8 @@ func (t *tc) fenceVerdict(taskID string, rowEpoch int) (closed, hold bool, reaso
 		return true, false, "no_home_host", nil
 	case task.Stop != "":
 		return true, false, "lease_stopped: " + string(task.Stop), nil
+	case task.Tier == "ARCHIVED" || task.Tier == "PURGED":
+		return true, false, "task_" + strings.ToLower(task.Tier), nil
 	}
 	var hostStatus string
 	if err := t.tx.QueryRowContext(t.ctx, `SELECT COALESCE((SELECT status FROM hosts WHERE host_id=?),'dead')`, task.Home).Scan(&hostStatus); err != nil {
@@ -171,5 +186,54 @@ func (t *tc) fenceVerdict(taskID string, rowEpoch int) (closed, hold bool, reaso
 	if hostStatus == "dead" {
 		return true, false, "home_host_dead", nil
 	}
-	return false, task.Status == "frozen_partition", "frozen_partition", nil
+	switch {
+	case task.Status == "frozen_partition":
+		return false, true, "frozen_partition", nil
+	case task.Tier == "PARKED":
+		return false, true, "task_parked", nil
+	}
+	return false, false, "", nil
+}
+
+// closeArchivedFences ends the lease of a task that was just archived and
+// closes every external effect still queued under it: nothing fenced to that
+// lease may leave once the task has no compute and no lease. Each closed row
+// leaves an immutable delivery.fenced_rejected event. A row a connector is
+// delivering right now (claimed) is left to finish its attempt; its next claim
+// is refused by fenceVerdict.
+func (t *tc) closeArchivedFences(task taskRow) error {
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE task_leases SET state='ended', ended_at=?, ended_reason='archived' WHERE task_id=? AND state='active'`, t.now, task.ID); err != nil {
+		return err
+	}
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT delivery_key, lease_epoch FROM outbox WHERE task_id=? AND terminal=0 AND lease_epoch>0 AND claimed_at IS NULL ORDER BY rowid`, task.ID)
+	if err != nil {
+		return err
+	}
+	type pend struct {
+		key   string
+		epoch int
+	}
+	var list []pend
+	for rows.Next() {
+		var p pend
+		if err := rows.Scan(&p.key, &p.epoch); err != nil {
+			rows.Close()
+			return err
+		}
+		list = append(list, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, p := range list {
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE outbox SET terminal=1, claimed_at=NULL, claim_owner='', claim_expires_at=NULL WHERE delivery_key=?`, p.key); err != nil {
+			return err
+		}
+		if _, err := t.event(task.ID, task.Project, "delivery.fenced_rejected", fmt.Sprintf("%s closed, never delivered: the task was archived", p.key), who{surface: "core", channel: "lifecycle_sweep"}, "denied",
+			map[string]any{"deliveryKey": p.key, "outboxLeaseEpoch": p.epoch, "reason": "task_archived"}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

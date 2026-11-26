@@ -83,14 +83,15 @@ func TestParkingReleasesSlotImmediatelyAndRetainsOwnership(t *testing.T) {
 	if s := task(t, v, id); s.Status != "parked_needs_decision" || s.Home != hostLocal || s.Epoch != 1 || s.Everstarted != 1 {
 		t.Fatalf("task %+v", s)
 	}
-	// pause yields too, and resume re-acquires on the same host at the same epoch
+	// pause yields too (and ends the lease), and resume re-acquires on the same
+	// host at the NEXT epoch, so a pre-pause write can never pass for a post-resume one
 	id2 := v.Task("P-2")
 	cmd(t, v, alice, id2, contract.CmdPause)
 	if taskSlots(v, id2) != 0 || task(t, v, id2).Status != "parked_waiting" || task(t, v, id2).Reason != "paused" {
 		t.Fatalf("pause: %+v slots=%d", task(t, v, id2), taskSlots(v, id2))
 	}
 	cmd(t, v, alice, id2, contract.CmdResume)
-	if s := task(t, v, id2); s.Status != "active" || s.Home != hostLocal || s.Epoch != 1 || taskSlots(v, id2) != 1 {
+	if s := task(t, v, id2); s.Status != "active" || s.Home != hostLocal || s.Epoch != 2 || taskSlots(v, id2) != 1 {
 		t.Fatalf("resume: %+v", s)
 	}
 }

@@ -362,31 +362,31 @@ func TestLocalTeardownHooks(t *testing.T) {
 
 	// No checkpoint on record: the archive is aborted and the workspace is untouched.
 	ws := mk("t1")
-	if _, err := h.Checkpoint(ctx, contract.CheckpointRequest{TaskID: "t1", WorkspacePath: ws}); err == nil {
+	if _, err := h.Checkpoint(ctx, contract.CheckpointRequest{HostID: localHostID, TaskID: "t1", WorkspacePath: ws}); err == nil {
 		t.Fatal("checkpointed a workspace with no recorded WIP branch")
 	}
 	if !exists(filepath.Join(ws, "work.txt")) {
 		t.Fatal("a refused checkpoint touched the workspace")
 	}
 	// A recorded checkpoint lets teardown reclaim it, through internal/lifecycle.
-	res, err := h.Checkpoint(ctx, contract.CheckpointRequest{TaskID: "t1", WorkspacePath: ws, WIPBranch: "wip/t1"})
+	res, err := h.Checkpoint(ctx, contract.CheckpointRequest{HostID: localHostID, TaskID: "t1", WorkspacePath: ws, WIPBranch: "wip/t1"})
 	if err != nil || res.WIPBranch != "wip/t1" || res.WorkspacePath != ws {
 		t.Fatalf("checkpoint %+v %v", res, err)
 	}
-	if err := h.Teardown(ctx, contract.TeardownRequest{TaskID: "t1", WorkspacePath: ws}); err != nil {
+	if err := h.Teardown(ctx, contract.TeardownRequest{HostID: localHostID, TaskID: "t1", WorkspacePath: ws}); err != nil {
 		t.Fatal(err)
 	}
 	if exists(ws) {
 		t.Fatal("teardown left the workspace behind")
 	}
 	// Repeating is a no-op; nothing to preserve and nothing to reclaim is fine.
-	if err := h.Teardown(ctx, contract.TeardownRequest{TaskID: "t1", WorkspacePath: ws}); err != nil {
+	if err := h.Teardown(ctx, contract.TeardownRequest{HostID: localHostID, TaskID: "t1", WorkspacePath: ws}); err != nil {
 		t.Fatalf("second teardown: %v", err)
 	}
-	if _, err := h.Checkpoint(ctx, contract.CheckpointRequest{TaskID: "t0"}); err != nil {
+	if _, err := h.Checkpoint(ctx, contract.CheckpointRequest{HostID: localHostID, TaskID: "t0"}); err != nil {
 		t.Fatalf("checkpoint with no workspace: %v", err)
 	}
-	if err := h.Teardown(ctx, contract.TeardownRequest{TaskID: "t0"}); err != nil {
+	if err := h.Teardown(ctx, contract.TeardownRequest{HostID: localHostID, TaskID: "t0"}); err != nil {
 		t.Fatalf("teardown with no workspace: %v", err)
 	}
 
@@ -400,10 +400,10 @@ func TestLocalTeardownHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, path := range map[string]string{"outside the root": outside, "the root itself": root, "a symlink": link, "relative": "workspaces/t2", "dotdot": filepath.Join(root, "..", "x")} {
-		if _, err := h.Checkpoint(ctx, contract.CheckpointRequest{TaskID: "tx", WorkspacePath: path, WIPBranch: "wip/x"}); err == nil {
+		if _, err := h.Checkpoint(ctx, contract.CheckpointRequest{HostID: localHostID, TaskID: "tx", WorkspacePath: path, WIPBranch: "wip/x"}); err == nil {
 			t.Errorf("checkpoint accepted %s (%s)", name, path)
 		}
-		if err := h.Teardown(ctx, contract.TeardownRequest{TaskID: "tx", WorkspacePath: path}); err == nil {
+		if err := h.Teardown(ctx, contract.TeardownRequest{HostID: localHostID, TaskID: "tx", WorkspacePath: path}); err == nil {
 			t.Errorf("teardown accepted %s (%s)", name, path)
 		}
 	}
@@ -423,7 +423,7 @@ func TestLifecycleSweepWithLocalHooksThroughCore(t *testing.T) {
 	ctx := context.Background()
 	human := core.Caller{PrincipalID: localHumanPrincipal}
 	root := filepath.Join(t.TempDir(), "workspaces")
-	ws := filepath.Join(root, "ws_"+task)
+	ws := filepath.Join(root, task)
 	if err := os.MkdirAll(ws, 0o755); err != nil {
 		t.Fatal(err)
 	}

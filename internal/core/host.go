@@ -222,11 +222,18 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET home_host_id=? WHERE task_id=?`, hostID, task.ID); err != nil {
 			return false, "", err
 		}
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_leases(task_id, lease_epoch, host_id, state, granted_at) VALUES (?,?,?,?,?)`, task.ID, task.Epoch, hostID, "active", t.now); err != nil {
-			return false, "", err
-		}
 	}
-	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, wait_deadline_at=NULL, ever_started=1, archive_grace_until=NULL, updated_at=? WHERE task_id=?`, t.now, task.ID); err != nil {
+	// One lease row per (task, epoch): opened on first placement at that epoch.
+	// A task re-placed at an epoch whose row is still open (it only yielded its
+	// slot to a decision) keeps it; pause, archive and reassignment all advance
+	// the epoch, so they always open a new one here.
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_leases(task_id, lease_epoch, host_id, state, granted_at)
+		SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM task_leases WHERE task_id=? AND lease_epoch=?)`, task.ID, task.Epoch, hostID, "active", t.now, task.ID, task.Epoch); err != nil {
+		return false, "", err
+	}
+	// An ACTIVE task carries no archive claim: becoming active supersedes any
+	// archive in flight (archiveOne re-verifies the claim before it tears down).
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, wait_deadline_at=NULL, ever_started=1, archive_grace_until=NULL, archive_claimed_at=NULL, updated_at=? WHERE task_id=?`, t.now, task.ID); err != nil {
 		return false, "", err
 	}
 	_, err := t.event(task.ID, task.Project, "task.placed", fmt.Sprintf("Lead slot acquired on host %s (lease epoch %d)", hostID, task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
@@ -270,7 +277,7 @@ func (t *tc) settle(taskID string) (string, error) {
 	case task.Stop != "":
 		return "parked_waiting", t.hold(taskID, waitReasonForStop(task.Stop))
 	case !task.WriteAuth:
-		_, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, archive_grace_until=NULL, updated_at=? WHERE task_id=?`, t.now, taskID)
+		_, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, archive_grace_until=NULL, archive_claimed_at=NULL, updated_at=? WHERE task_id=?`, t.now, taskID)
 		return "active", err
 	}
 	// Join the queue (keeping an earlier position), then try to place.
