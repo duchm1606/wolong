@@ -93,21 +93,94 @@ func printable(s string) string {
 	return b.String()
 }
 
+// renderStopState shows a task's stop state exactly as the ledger holds it. Only
+// the three states of the contract are ever shown: stop_requested,
+// host_confirmed_stopped and lease_revoked_unconfirmed. Anything else (which a
+// correct daemon never sends) is shown quoted and flagged, never passed off as a
+// state; in particular nothing is ever presented as "killed".
+func renderStopState(s *string) string {
+	if s == nil {
+		return "-"
+	}
+	if contract.StopState(*s).Valid() {
+		return *s
+	}
+	return "unrecognized:" + strconv.Quote(printable(*s))
+}
+
+// orDash renders an empty server-supplied value as "-" and escapes anything else.
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return printable(s)
+}
+
+// renderMillis is a Unix-millisecond instant as UTC RFC 3339.
+func renderMillis(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339) }
+
+// renderDeadline renders a wait deadline with how far it is from the document's
+// own clock ("in 14m59s" / "expired 3s ago"), so it reads the same wherever the
+// CLI runs.
+func renderDeadline(deadline *int64, generatedAt int64) string {
+	if deadline == nil {
+		return "-"
+	}
+	d := time.Duration(*deadline-generatedAt) * time.Millisecond
+	rel := "in " + d.Round(time.Second).String()
+	if d < 0 {
+		rel = "expired " + (-d).Round(time.Second).String() + " ago"
+	}
+	return renderMillis(*deadline) + " (" + rel + ")"
+}
+
+// renderAge is how long before the document was generated an instant was.
+func renderAge(at, generatedAt int64) string {
+	if at <= 0 {
+		return "never"
+	}
+	d := time.Duration(generatedAt-at) * time.Millisecond
+	if d < 0 {
+		d = 0
+	}
+	return d.Round(time.Millisecond).String() + " ago"
+}
+
 func renderPS(w io.Writer, doc viewpkg.Doc) {
 	fmt.Fprintf(w, "principal: %s (%s)\n", doc.Principal.PrincipalID, doc.Principal.PrincipalKind)
 	fmt.Fprintf(w, "summary: %d active, %d parked, %d open decisions\n\n", doc.Summary.TasksActive, doc.Summary.TasksParked, doc.Summary.OpenDecisions)
-	fmt.Fprintln(w, "TASKS")
+	fmt.Fprintln(w, "HOSTS")
+	if len(doc.Hosts) == 0 {
+		fmt.Fprintln(w, "  (no hosts visible to this principal)")
+	} else {
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "HOST ID\tSTATUS\tQUOTA\tHARNESSES\tLAST HEARTBEAT")
+		for _, h := range doc.Hosts {
+			harnesses := "-"
+			if len(h.Harnesses) > 0 {
+				parts := make([]string, len(h.Harnesses))
+				for i, id := range h.Harnesses {
+					parts[i] = printable(id)
+				}
+				harnesses = strings.Join(parts, ",")
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%d/%d\t%s\t%s\n", printable(h.HostID), printable(h.Status), h.QuotaUsed, h.QuotaLimit, harnesses, renderAge(h.LastHeartbeatAt, doc.GeneratedAt))
+		}
+		tw.Flush()
+	}
+	fmt.Fprintln(w, "\nTASKS")
 	if len(doc.Board.Rows) == 0 {
 		fmt.Fprintln(w, "  (no tasks)")
 	} else {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "TASK ID\tSTATUS\tWRITE AUTH\tTITLE (untrusted)")
+		fmt.Fprintln(tw, "TASK ID\tSTATUS\tTIER\tHOME HOST\tEPOCH\tSTOP STATE\tWAIT DEADLINE\tWRITE AUTH\tTITLE (untrusted)")
 		for _, r := range doc.Board.Rows {
 			write := "no"
 			if r.WriteAuthority {
 				write = "yes"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.TaskID, r.Status, write, quoteUntrusted(r.Title))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n", r.TaskID, r.Status, printable(r.LifecycleTier), orDash(r.HomeHostID), r.LeaseEpoch,
+				renderStopState(r.StopState), renderDeadline(r.WaitDeadlineAt, doc.GeneratedAt), write, quoteUntrusted(r.Title))
 		}
 		tw.Flush()
 	}
@@ -254,8 +327,15 @@ func renderTaskWhy(w io.Writer, doc viewpkg.Doc, r viewpkg.Row) {
 	fmt.Fprintf(w, "external ref: %s %s\n", untrusted(r.ExternalRef.Kind), quoteUntrusted(r.ExternalRef.ID))
 	fmt.Fprintf(w, "title: %s\n", untrusted(r.Title))
 	fmt.Fprintf(w, "write authority: %v (lease epoch %d)\n", r.WriteAuthority, r.LeaseEpoch)
+	fmt.Fprintf(w, "home host: %s\n", orDash(r.HomeHostID))
+	fmt.Fprintf(w, "lease epoch: %d\n", r.LeaseEpoch)
+	fmt.Fprintf(w, "lifecycle tier: %s\n", orDash(r.LifecycleTier))
+	fmt.Fprintf(w, "stop state: %s\n", renderStopState(r.StopState))
 	if r.WaitingReason != "" {
-		fmt.Fprintf(w, "waiting: %s\n", r.WaitingReason)
+		fmt.Fprintf(w, "waiting: %s\n", printable(r.WaitingReason))
+	}
+	if r.WaitDeadlineAt != nil {
+		fmt.Fprintf(w, "wait deadline: %s\n", renderDeadline(r.WaitDeadlineAt, doc.GeneratedAt))
 	}
 	open := 0
 	for _, d := range doc.DecisionInbox {
@@ -372,6 +452,7 @@ func runDoctor(args []string, globals globalOptions, stdout, stderr io.Writer) i
 	} else {
 		fmt.Fprintf(stdout, "view: ok (principal %s, kind %s, version %d)\n", doc.Principal.PrincipalID, doc.Principal.PrincipalKind, doc.Version)
 		degraded := reportConnections(stdout, doc)
+		degraded = append(degraded, reportHosts(stdout, doc)...)
 		if len(degraded) > 0 {
 			fmt.Fprintf(stdout, "doctor: degraded (%s)\n", strings.Join(degraded, ", "))
 			return 1
@@ -382,6 +463,44 @@ func runDoctor(args []string, globals globalOptions, stdout, stderr io.Writer) i
 	}
 	fmt.Fprintln(stdout, "doctor: ok")
 	return 0
+}
+
+// hostAlertKinds are the alerts of the host and lifecycle machinery. The view
+// lists an alert only while the trouble it describes still holds, so every one
+// that shows up is a standing problem for a human.
+var hostAlertKinds = map[string]bool{"host_partition": true, "partition_ttl_expired": true, "archive_checkpoint_failed": true, "archive_teardown_failed": true}
+
+// reportHosts prints every host's status and quota, and the host/lifecycle
+// alerts. It returns what is degraded: a partitioned or dead host, and each
+// kind of live host/lifecycle alert. A draining host is shown but is an
+// operator's choice, not a fault.
+func reportHosts(stdout io.Writer, doc viewpkg.Doc) []string {
+	fmt.Fprintf(stdout, "hosts: %d\n", len(doc.Hosts))
+	var degraded []string
+	for _, h := range doc.Hosts {
+		fmt.Fprintf(stdout, "host %s: status=%s quota=%d/%d openTasks=%d/%d lastHeartbeat=%s\n", printable(h.HostID), printable(h.Status),
+			h.QuotaUsed, h.QuotaLimit, h.OpenTasksCount, h.OpenTasksLimit, renderAge(h.LastHeartbeatAt, doc.GeneratedAt))
+		if h.Status == string(contract.HostPartitioned) || h.Status == string(contract.HostDead) {
+			degraded = append(degraded, "host "+printable(h.HostID)+" "+printable(h.Status))
+		}
+	}
+	for _, r := range doc.Board.Rows {
+		if r.Status == "frozen_partition" {
+			fmt.Fprintf(stdout, "task %s: frozen_partition on host %s, wait deadline %s\n", r.TaskID, orDash(r.HomeHostID), renderDeadline(r.WaitDeadlineAt, doc.GeneratedAt))
+		}
+	}
+	seen := map[string]bool{}
+	for _, a := range doc.Alerts {
+		if !hostAlertKinds[a.Kind] {
+			continue
+		}
+		fmt.Fprintf(stdout, "alert %s [%s] %s: %s\n", printable(a.Kind), printable(a.Severity), printable(a.SubjectID), printable(a.Message))
+		if !seen[a.Kind] {
+			seen[a.Kind] = true
+			degraded = append(degraded, "alert "+printable(a.Kind))
+		}
+	}
+	return degraded
 }
 
 // reportConnections prints the outbound health of every connection in the view

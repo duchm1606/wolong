@@ -1,10 +1,13 @@
-// Package api exposes Wolong's local HTTP Operator API and isolated connector
-// ingress API. The two surfaces use disjoint credentials. Operator tokens map
-// to ledger principals (the principal kind is always loaded by Core from the
-// ledger, never trusted from a client) and are accepted only on /v1/view and
-// /v1/decisions/* and /v1/config/*. Connector tokens are bound to the
-// connectionIds they may speak for and are accepted only on /v1/ingress/* and
-// /v1/outbound/*; neither kind of token is honored on the other surface.
+// Package api exposes Wolong's local HTTP Operator API, isolated connector
+// ingress API and host API. The three surfaces use pairwise-disjoint
+// credentials. Operator tokens map to ledger principals (the principal kind is
+// always loaded by Core from the ledger, never trusted from a client) and are
+// accepted only on /v1/view, /v1/decisions/*, /v1/tasks/*, /v1/hosts/{id}/commands
+// and /v1/config/*. Connector tokens are bound to the connectionIds they may
+// speak for and are accepted only on /v1/ingress/* and /v1/outbound/*. Host
+// tokens are bound to the hostIds they may speak for and are accepted only on
+// /v1/hosts/{id}/{heartbeat,stop-confirmations,checkpoints}. No kind of token is
+// honored on another surface.
 package api
 
 import (
@@ -37,6 +40,11 @@ type Config struct {
 	// submit envelopes for. They authenticate /v1/ingress/* only, never carry a
 	// principal, and may not also appear in Tokens.
 	ConnectorTokens map[string][]string
+	// HostTokens maps a host credential to the hostId(s) it may speak for. They
+	// authenticate the host-facing routes only (heartbeat, stop confirmation,
+	// checkpoint), never carry a principal, and may appear in neither Tokens nor
+	// ConnectorTokens.
+	HostTokens map[string][]string
 	// Now is the clock used for health and view generation; defaults to time.Now.
 	Now func() time.Time
 }
@@ -48,6 +56,7 @@ type Server struct {
 	harnesses *harness.Registry
 	tokens    map[string]string
 	connTok   map[string]map[string]bool // connector token -> allowed connectionIds
+	hostTok   map[string]map[string]bool // host token -> allowed hostIds
 	now       func() time.Time
 	started   time.Time
 	mux       *http.ServeMux
@@ -90,7 +99,29 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 		connTok[token] = allowed
 	}
-	s := &Server{st: cfg.Store, engine: cfg.Engine, harnesses: cfg.Harnesses, tokens: tokens, connTok: connTok, now: now, started: now()}
+	hostTok := make(map[string]map[string]bool, len(cfg.HostTokens))
+	for token, hosts := range cfg.HostTokens {
+		if token == "" {
+			continue
+		}
+		if _, dup := tokens[token]; dup {
+			return nil, errors.New("api: a token cannot be both an Operator API token and a host token")
+		}
+		if _, dup := connTok[token]; dup {
+			return nil, errors.New("api: a token cannot be both a connector token and a host token")
+		}
+		allowed := map[string]bool{}
+		for _, h := range hosts {
+			if h != "" {
+				allowed[h] = true
+			}
+		}
+		if len(allowed) == 0 {
+			return nil, errors.New("api: a host token must be bound to at least one hostId")
+		}
+		hostTok[token] = allowed
+	}
+	s := &Server{st: cfg.Store, engine: cfg.Engine, harnesses: cfg.Harnesses, tokens: tokens, connTok: connTok, hostTok: hostTok, now: now, started: now()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("GET /v1/view", s.operatorOnly(s.handleView))
@@ -104,6 +135,11 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /v1/outbound/health", s.connectorOnly(s.handleOutboundHealth))
 	mux.HandleFunc("GET /v1/outbound/connections/{connectionId}/config", s.connectorOnly(s.handleOutboundConfig))
 	mux.HandleFunc("POST /v1/config/identity-bindings/unbind", s.operatorOnly(s.handleUnbindIdentity))
+	mux.HandleFunc("POST /v1/tasks/{taskId}/commands", s.operatorOnly(s.handleTaskCommand))
+	mux.HandleFunc("POST /v1/hosts/{hostId}/commands", s.operatorOnly(s.handleHostCommand))
+	mux.HandleFunc("POST /v1/hosts/{hostId}/heartbeat", s.hostOnly(s.handleHostHeartbeat))
+	mux.HandleFunc("POST /v1/hosts/{hostId}/stop-confirmations", s.hostOnly(s.handleHostStopConfirmation))
+	mux.HandleFunc("POST /v1/hosts/{hostId}/checkpoints", s.hostOnly(s.handleHostCheckpoint))
 	s.mux = mux
 	return s, nil
 }
@@ -113,6 +149,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.Serve
 
 type principalContextKey struct{}
 type connectionsContextKey struct{}
+type hostsContextKey struct{}
 
 func principalFrom(ctx context.Context) string {
 	v, _ := ctx.Value(principalContextKey{}).(string)
@@ -121,6 +158,11 @@ func principalFrom(ctx context.Context) string {
 
 func allowedConnectionsFrom(ctx context.Context) map[string]bool {
 	v, _ := ctx.Value(connectionsContextKey{}).(map[string]bool)
+	return v
+}
+
+func allowedHostsFrom(ctx context.Context) map[string]bool {
+	v, _ := ctx.Value(hostsContextKey{}).(map[string]bool)
 	return v
 }
 
@@ -152,8 +194,35 @@ func invalidToken(w http.ResponseWriter) {
 	writeError(w, http.StatusUnauthorized, "unauthenticated", "invalid_token", "bearer token is not valid for this daemon", nil)
 }
 
-// operatorOnly admits Operator API tokens. A connector credential is valid but
-// not for this surface: 403, never a silent upgrade.
+// wrongCredential answers a token that is valid, but for another surface: 403,
+// never a silent upgrade. have is the class the token belongs to.
+func wrongCredential(w http.ResponseWriter, have, want string) {
+	writeError(w, http.StatusForbidden, "denied", "wrong_credential_type", have+" credentials cannot call the "+want+" API", nil)
+}
+
+// otherClass reports which credential class token belongs to among those not
+// listed as accepted ("" when it is none of them).
+func (s *Server) otherClass(token string, skip string) string {
+	if skip != "operator" {
+		if _, ok := lookup(s.tokens, token); ok {
+			return "operator"
+		}
+	}
+	if skip != "connector" {
+		if _, ok := lookup(s.connTok, token); ok {
+			return "connector"
+		}
+	}
+	if skip != "host" {
+		if _, ok := lookup(s.hostTok, token); ok {
+			return "host"
+		}
+	}
+	return ""
+}
+
+// operatorOnly admits Operator API tokens. A connector or host credential is
+// valid but not for this surface.
 func (s *Server) operatorOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, ok := bearerToken(w, r)
@@ -164,8 +233,8 @@ func (s *Server) operatorOnly(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r.WithContext(context.WithValue(r.Context(), principalContextKey{}, principal)))
 			return
 		}
-		if _, ok := lookup(s.connTok, token); ok {
-			writeError(w, http.StatusForbidden, "denied", "wrong_credential_type", "connector credentials cannot call the Operator API", nil)
+		if have := s.otherClass(token, "operator"); have != "" {
+			wrongCredential(w, have, "Operator")
 			return
 		}
 		invalidToken(w)
@@ -173,7 +242,7 @@ func (s *Server) operatorOnly(next http.HandlerFunc) http.HandlerFunc {
 }
 
 // connectorOnly admits connector tokens and remembers which connectionIds they
-// are bound to. An Operator API token is valid but not for ingress: 403.
+// are bound to. An Operator or host credential is valid but not for ingress.
 func (s *Server) connectorOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, ok := bearerToken(w, r)
@@ -184,12 +253,42 @@ func (s *Server) connectorOnly(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r.WithContext(context.WithValue(r.Context(), connectionsContextKey{}, allowed)))
 			return
 		}
-		if _, ok := lookup(s.tokens, token); ok {
-			writeError(w, http.StatusForbidden, "denied", "wrong_credential_type", "Operator API tokens cannot submit connector ingress; use a connector credential", nil)
+		if have := s.otherClass(token, "connector"); have != "" {
+			wrongCredential(w, have, "connector")
 			return
 		}
 		invalidToken(w)
 	}
+}
+
+// hostOnly admits host tokens and remembers which hostIds they are bound to.
+// An Operator or connector credential is valid but not for the host surface.
+func (s *Server) hostOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := bearerToken(w, r)
+		if !ok {
+			return
+		}
+		if allowed, ok := lookup(s.hostTok, token); ok {
+			next(w, r.WithContext(context.WithValue(r.Context(), hostsContextKey{}, allowed)))
+			return
+		}
+		if have := s.otherClass(token, "host"); have != "" {
+			wrongCredential(w, have, "host")
+			return
+		}
+		invalidToken(w)
+	}
+}
+
+// requireBoundHost rejects a request for a host the calling credential is not
+// bound to.
+func requireBoundHost(w http.ResponseWriter, r *http.Request, hostID string) bool {
+	if allowedHostsFrom(r.Context())[hostID] {
+		return true
+	}
+	writeError(w, http.StatusForbidden, "denied", "host_not_bound", "host credential is not bound to this hostId", nil)
+	return false
 }
 
 // requireBoundConnection rejects an envelope for a connection the calling

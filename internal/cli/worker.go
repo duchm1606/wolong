@@ -17,6 +17,13 @@ import (
 	"github.com/duchoang/wolong/internal/connector/fake"
 )
 
+// Bounds of --claim-ttl: the API sends it as whole milliseconds and accepts at
+// most one hour.
+const (
+	minClaimTTL = time.Millisecond
+	maxClaimTTL = time.Hour
+)
+
 // stringList is a repeatable, comma-splittable string flag.
 type stringList []string
 
@@ -63,8 +70,14 @@ func runWorker(args []string, globals globalOptions, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "error: worker requires a connector token (--token or WOLONG_TOKEN)")
 		return 2
 	}
-	if *poll <= 0 || *claimTTL <= 0 {
-		fmt.Fprintln(stderr, "error: --poll-interval and --claim-ttl must be positive")
+	if *poll <= 0 {
+		fmt.Fprintln(stderr, "error: --poll-interval must be positive")
+		return 2
+	}
+	// The outbound API accepts claimTtlMs up to one hour (and whole milliseconds):
+	// refuse here what the daemon would refuse, rather than fail on every claim.
+	if *claimTTL < minClaimTTL || *claimTTL > maxClaimTTL {
+		fmt.Fprintf(stderr, "error: --claim-ttl must be between %s and %s\n", minClaimTTL, maxClaimTTL)
 		return 2
 	}
 	if *attemptTimeout < 0 {

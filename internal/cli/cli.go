@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/duchoang/wolong/internal/contract"
 )
 
 const defaultAPIURL = "http://127.0.0.1:7420"
@@ -51,6 +53,14 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runDoctor(args, globals, stdout, stderr)
 	case "ingest-signal":
 		return runIngestSignal(args, globals, stdout, stderr)
+	case "stop", "pause", "resume", "archive", "unarchive", "reopen":
+		return runTaskCommand(contract.TaskCommand(cmd), args, globals, stdout, stderr)
+	case "drain":
+		return runHostCommand(contract.HostCmdDrain, "drain", args, globals, stdout, stderr)
+	case "undrain":
+		return runHostCommand(contract.HostCmdUndrain, "undrain", args, globals, stdout, stderr)
+	case "host":
+		return runHostGroup(args, globals, stdout, stderr)
 	case "help":
 		usage(stdout)
 		return 0
@@ -69,17 +79,26 @@ Usage:
 
 Commands:
   serve --db PATH [--listen ADDR] [--bootstrap-local] [--expiry-interval D] [--decision-ttl D]
-        [--outbound-sweep-interval D]
+        [--outbound-sweep-interval D] [--heartbeat-interval D] [--heartbeat-timeout D] [--partition-ttl D]
+        [--archive-grace D] [--host-sweep-interval D] [--lifecycle-sweep-interval D] [--workspace-root DIR]
   worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D] [--attempt-timeout D]
   ps [--json|--view]
   why <taskId|decisionId>
   decide <decisionId> --choice <choiceId> [--rev N]
   doctor
   ingest-signal [--sample | --file PATH]
+  stop <taskId>                          request a stop (stop_requested; the owning host must confirm)
+  pause|resume|archive|unarchive|reopen <taskId>
+  drain <hostId> | undrain <hostId>      stop / resume new placement on a host
+  host declare-dead <hostId> --reason "..."
+                                         revoke the leases of an unreachable host (lease_revoked_unconfirmed)
 
 ingest-signal and worker authenticate with a connector token (the "connector"
 entry of wolong-local-tokens.json); every other command uses an Operator API
-token ("human" or "service"). The two are not interchangeable. worker is the
+token ("human" or "service"). The two are not interchangeable. stop, drain, undrain,
+host declare-dead and the other task commands are human-only: a "service" token
+is refused. The "host" entry of the token file is for a host agent talking to the
+host API and is accepted by no CLI command. worker is the
 connector worker pool: a separate process that talks to "wolong serve" over
 HTTP only.
 

@@ -30,6 +30,7 @@ import (
 const (
 	localProjectID         = "proj_local"
 	localConnectionID      = "conn_local"
+	localHostID            = "host_local"
 	localConnectorType     = "local"
 	localTenantID          = "tenant_local"
 	localHumanPrincipal    = "usr_local_human"
@@ -51,16 +52,29 @@ type localConnectorToken struct {
 	Token        string `json:"token"`
 }
 
+// localHostToken is the host credential: bound to one host, it authenticates
+// /v1/hosts/{id}/{heartbeat,stop-confirmations,checkpoints} and nothing else,
+// and carries no principal.
+type localHostToken struct {
+	HostID string `json:"hostId"`
+	Token  string `json:"token"`
+}
+
 type localTokenFile struct {
 	Warning   string              `json:"warning"`
 	Human     localTokenPrincipal `json:"human"`
 	Service   localTokenPrincipal `json:"service"`
 	Connector localConnectorToken `json:"connector"`
+	Host      localHostToken      `json:"host"`
 }
 
 // errNoConnectorToken marks a token file written before connector credentials
 // existed (the 82238e2 layout, which reused the service Operator token for ingress).
 var errNoConnectorToken = errors.New("local token file has no connector token")
+
+// errNoHostToken marks a token file written before host credentials existed
+// (Milestone 2 and earlier).
+var errNoHostToken = errors.New("local token file has no host token")
 
 func (f localTokenFile) validate() error {
 	if f.Human.PrincipalID == "" || f.Human.Token == "" || f.Service.PrincipalID == "" || f.Service.Token == "" {
@@ -69,10 +83,22 @@ func (f localTokenFile) validate() error {
 	if f.Connector.ConnectionID == "" || f.Connector.Token == "" {
 		return errNoConnectorToken
 	}
-	if f.Human.Token == f.Service.Token || f.Connector.Token == f.Human.Token || f.Connector.Token == f.Service.Token {
-		return errors.New("local token file reuses one token for several credentials")
+	if f.Host.HostID == "" || f.Host.Token == "" {
+		return errNoHostToken
+	}
+	seen := map[string]bool{}
+	for _, tok := range []string{f.Human.Token, f.Service.Token, f.Connector.Token, f.Host.Token} {
+		if seen[tok] {
+			return errors.New("local token file reuses one token for several credentials")
+		}
+		seen[tok] = true
 	}
 	return nil
+}
+
+// hostTokenMap is the host credential set: token -> hostIds.
+func (f localTokenFile) hostTokenMap() map[string][]string {
+	return map[string][]string{f.Host.Token: {f.Host.HostID}}
 }
 
 // tokenMap is the Operator API credential set.
@@ -155,19 +181,31 @@ func ensureLocalTokenFile(dbPath string) (localTokenFile, string, error) {
 	path := tokenFilePath(dbPath)
 	if f, err := readLocalTokenFile(path); err == nil {
 		return f, path, nil
-	} else if errors.Is(err, errNoConnectorToken) {
-		// Migration for token files written by 82238e2, whose only ingress
-		// credential was the service Operator token. Keep the Operator tokens,
-		// add the connector token, and drop this branch once no such file remains.
+	} else if errors.Is(err, errNoConnectorToken) || errors.Is(err, errNoHostToken) {
+		// Migration for token files written before connector (82238e2) or host
+		// (Milestone 2) credentials existed. Keep the Operator tokens, add what is
+		// missing, and drop this branch once no such file remains.
 		old, rerr := readLocalTokenFileRaw(path)
 		if rerr != nil {
 			return localTokenFile{}, path, rerr
 		}
-		connector, rerr := randomLocalToken("connector")
-		if rerr != nil {
-			return localTokenFile{}, path, rerr
+		if old.Connector.ConnectionID == "" || old.Connector.Token == "" {
+			connector, rerr := randomLocalToken("connector")
+			if rerr != nil {
+				return localTokenFile{}, path, rerr
+			}
+			old.Connector = localConnectorToken{ConnectionID: localConnectionID, Token: connector}
 		}
-		old.Connector = localConnectorToken{ConnectionID: localConnectionID, Token: connector}
+		if old.Host.HostID == "" || old.Host.Token == "" {
+			host, rerr := randomLocalToken("host")
+			if rerr != nil {
+				return localTokenFile{}, path, rerr
+			}
+			old.Host = localHostToken{HostID: localHostID, Token: host}
+		}
+		if rerr := old.validate(); rerr != nil {
+			return localTokenFile{}, path, fmt.Errorf("migrate %s: %w", path, rerr)
+		}
 		if rerr := writeLocalTokenFile(path, old); rerr != nil {
 			return localTokenFile{}, path, rerr
 		}
@@ -187,11 +225,16 @@ func ensureLocalTokenFile(dbPath string) (localTokenFile, string, error) {
 	if err != nil {
 		return localTokenFile{}, path, err
 	}
+	host, err := randomLocalToken("host")
+	if err != nil {
+		return localTokenFile{}, path, err
+	}
 	f := localTokenFile{
 		Warning:   localTokenFileWarnings,
 		Human:     localTokenPrincipal{PrincipalID: localHumanPrincipal, Token: human},
 		Service:   localTokenPrincipal{PrincipalID: localServicePrincipal, Token: service},
 		Connector: localConnectorToken{ConnectionID: localConnectionID, Token: connector},
+		Host:      localHostToken{HostID: localHostID, Token: host},
 	}
 	raw, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
@@ -266,6 +309,8 @@ func seedLocalBootstrap(ctx context.Context, st *store.Store, engine *core.Engin
 type daemonParts struct {
 	handler   http.Handler
 	engine    *core.Engine
+	store     *store.Store
+	hosts     hostOptions
 	close     func() error
 	tokenPath string
 	bootstrap bool
@@ -278,6 +323,58 @@ type daemonOptions struct {
 	decisionTTL time.Duration
 	// listenAddr is the address the API will be reachable at; it seeds the portalUrl placed in deliveries.
 	listenAddr string
+	// hosts configures the multi-host fences (heartbeat timeout, partition TTL, archive grace).
+	hosts hostOptions
+}
+
+// hostOptions are the serve knobs of the host/lifecycle machinery.
+type hostOptions struct {
+	// heartbeatInterval is how often the daemon heartbeats host_local itself; 0
+	// leaves host_local's liveness to an external agent holding the host token.
+	heartbeatInterval time.Duration
+	// heartbeatTimeout is how long a host may stay silent before it is partitioned.
+	heartbeatTimeout time.Duration
+	// partitionTTL is the visible wait deadline of a task frozen by a partition.
+	partitionTTL time.Duration
+	// archiveGrace is the undo window between an archive request and teardown.
+	archiveGrace time.Duration
+	// hostSweepInterval and lifecycleSweepInterval pace SweepHosts / SweepLifecycle.
+	hostSweepInterval, lifecycleSweepInterval time.Duration
+	// workspaceRoot confines what the archive teardown may delete.
+	workspaceRoot string
+}
+
+// Defaults of the host/lifecycle flags (the Core defaults).
+const (
+	defaultHeartbeatInterval      = 5 * time.Second
+	defaultHeartbeatTimeout       = 30 * time.Second
+	defaultPartitionTTL           = 15 * time.Minute
+	defaultArchiveGrace           = 2 * time.Minute
+	defaultHostSweepInterval      = 5 * time.Second
+	defaultLifecycleSweepInterval = 30 * time.Second
+)
+
+func defaultHostOptions() hostOptions {
+	return hostOptions{
+		heartbeatInterval: defaultHeartbeatInterval, heartbeatTimeout: defaultHeartbeatTimeout, partitionTTL: defaultPartitionTTL,
+		archiveGrace: defaultArchiveGrace, hostSweepInterval: defaultHostSweepInterval, lifecycleSweepInterval: defaultLifecycleSweepInterval,
+	}
+}
+
+// validate rejects values the daemon cannot run with. A daemon heartbeat that
+// is not strictly faster than the timeout would partition its own host.
+func (o hostOptions) validate() error {
+	switch {
+	case o.heartbeatInterval < 0:
+		return errors.New("--heartbeat-interval must not be negative (0 leaves host_local's heartbeat to an external agent)")
+	case o.heartbeatTimeout <= 0 || o.partitionTTL <= 0 || o.archiveGrace <= 0:
+		return errors.New("--heartbeat-timeout, --partition-ttl and --archive-grace must be positive")
+	case o.hostSweepInterval <= 0 || o.lifecycleSweepInterval <= 0:
+		return errors.New("--host-sweep-interval and --lifecycle-sweep-interval must be positive")
+	case o.heartbeatInterval > 0 && o.heartbeatInterval >= o.heartbeatTimeout:
+		return fmt.Errorf("--heartbeat-interval (%s) must be shorter than --heartbeat-timeout (%s), or the daemon would partition its own host", o.heartbeatInterval, o.heartbeatTimeout)
+	}
+	return nil
 }
 
 func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*daemonParts, error) {
@@ -299,9 +396,12 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 		return fail(err)
 	}
 	portal := portalBaseURL(opts.listenAddr)
-	engine := core.New(st, core.Options{Harnesses: reg, DecisionTTL: opts.decisionTTL, PortalBaseURL: portal})
+	engine := core.New(st, core.Options{
+		Harnesses: reg, DecisionTTL: opts.decisionTTL, PortalBaseURL: portal,
+		HeartbeatTimeout: opts.hosts.heartbeatTimeout, PartitionTTL: opts.hosts.partitionTTL, ArchiveGrace: opts.hosts.archiveGrace,
+	})
 	var tokens map[string]string
-	var connectorTokens map[string][]string
+	var connectorTokens, hostTokens map[string][]string
 	tokenPath := tokenFilePath(dbPath)
 	if bootstrap {
 		f, path, err := ensureLocalTokenFile(dbPath)
@@ -312,25 +412,25 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 			return fail(err)
 		}
 		tokenPath = path
-		tokens, connectorTokens = f.tokenMap(), f.connectorTokenMap()
+		tokens, connectorTokens, hostTokens = f.tokenMap(), f.connectorTokenMap(), f.hostTokenMap()
 	} else if f, err := readLocalTokenFile(tokenPath); err == nil {
-		tokens, connectorTokens = f.tokenMap(), f.connectorTokenMap()
+		tokens, connectorTokens, hostTokens = f.tokenMap(), f.connectorTokenMap(), f.hostTokenMap()
 	} else if errors.Is(err, os.ErrNotExist) {
 		tokens = map[string]string{}
-	} else if errors.Is(err, errNoConnectorToken) {
-		return fail(fmt.Errorf("%s predates connector credentials; restart once with --bootstrap-local to add a connector token", tokenPath))
+	} else if errors.Is(err, errNoConnectorToken) || errors.Is(err, errNoHostToken) {
+		return fail(fmt.Errorf("%s predates connector or host credentials; restart once with --bootstrap-local to add them", tokenPath))
 	} else {
 		return fail(err)
 	}
-	if err := engine.RegisterHost(ctx, "host_local", "local isolated host", 4, 8); err != nil {
+	if err := engine.RegisterHost(ctx, localHostID, "local isolated host", 4, 8); err != nil {
 		return fail(err)
 	}
 
-	apiServer, err := api.NewServer(api.Config{Store: st, Engine: engine, Harnesses: reg, Tokens: tokens, ConnectorTokens: connectorTokens})
+	apiServer, err := api.NewServer(api.Config{Store: st, Engine: engine, Harnesses: reg, Tokens: tokens, ConnectorTokens: connectorTokens, HostTokens: hostTokens})
 	if err != nil {
 		return fail(err)
 	}
-	return &daemonParts{handler: apiServer, engine: engine, close: closeStore, tokenPath: tokenPath, bootstrap: bootstrap}, nil
+	return &daemonParts{handler: apiServer, engine: engine, store: st, close: closeStore, tokenPath: tokenPath, bootstrap: bootstrap, hosts: opts.hosts}, nil
 }
 
 // portalBaseURL turns a listen address into the URL operators reach the daemon
@@ -389,6 +489,32 @@ func runOutboundSweeps(ctx context.Context, engine *core.Engine, interval time.D
 	})
 }
 
+// runHostSweeps is the fail-closed partition detector on a timer: a host that
+// missed its heartbeats is partitioned and its write-authority tasks freeze.
+// It never transfers authority.
+func runHostSweeps(ctx context.Context, engine *core.Engine, interval time.Duration, stderr io.Writer) {
+	runSweeps(ctx, "host", interval, stderr, func(ctx context.Context) error {
+		_, err := engine.SweepHosts(ctx)
+		return err
+	})
+}
+
+// runLifecycleSweeps advances ACTIVE -> PARKED -> ARCHIVED -> PURGED with the
+// real internal/lifecycle teardown behind Core's checkpoint-then-teardown seam.
+func runLifecycleSweeps(ctx context.Context, engine *core.Engine, hooks contract.TeardownHooks, interval time.Duration, stderr io.Writer) {
+	runSweeps(ctx, "lifecycle", interval, stderr, func(ctx context.Context) error {
+		_, err := engine.SweepLifecycle(ctx, hooks)
+		return err
+	})
+}
+
+// runLocalHeartbeats keeps host_local alive from inside the daemon.
+func runLocalHeartbeats(ctx context.Context, parts *daemonParts, interval time.Duration, stderr io.Writer) {
+	runSweeps(ctx, "heartbeat", interval, stderr, func(ctx context.Context) error {
+		return localHeartbeat(ctx, parts.store, parts.engine)
+	})
+}
+
 func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("serve", stderr)
 	dbPath := fs.String("db", "", "path to the SQLite ledger database")
@@ -397,6 +523,14 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	expiryInterval := fs.Duration("expiry-interval", time.Minute, "how often open decisions are checked for expiry (raises decision_expired; never closes)")
 	decisionTTL := fs.Duration("decision-ttl", 0, "how long a decision stays open before it is flagged expired (default 24h)")
 	outboundInterval := fs.Duration("outbound-sweep-interval", 5*time.Second, "how often Core sweeps outbound deliveries (expired claims become delivery_uncertain; fallbacks are queued)")
+	hosts := defaultHostOptions()
+	fs.DurationVar(&hosts.heartbeatInterval, "heartbeat-interval", hosts.heartbeatInterval, "how often the daemon heartbeats host_local itself; 0 leaves host_local's liveness to an external agent using the host token")
+	fs.DurationVar(&hosts.heartbeatTimeout, "heartbeat-timeout", hosts.heartbeatTimeout, "how long a host may stay silent before it is partitioned and its tasks freeze")
+	fs.DurationVar(&hosts.partitionTTL, "partition-ttl", hosts.partitionTTL, "visible wait deadline of a task frozen by a partition (expiry raises partition_ttl_expired; it never transfers authority)")
+	fs.DurationVar(&hosts.archiveGrace, "archive-grace", hosts.archiveGrace, "undo window between an archive request and its checkpoint/teardown")
+	fs.DurationVar(&hosts.hostSweepInterval, "host-sweep-interval", hosts.hostSweepInterval, "how often hosts are checked for missed heartbeats")
+	fs.DurationVar(&hosts.lifecycleSweepInterval, "lifecycle-sweep-interval", hosts.lifecycleSweepInterval, "how often the 4-tier lifecycle sweep runs (archive teardown, purge)")
+	workspaceRoot := fs.String("workspace-root", "", "directory under which archive teardown may delete workspaces (default: <db dir>/workspaces)")
 	positional, err := parseInterspersed(fs, args, "bootstrap-local")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -416,12 +550,23 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: --expiry-interval and --outbound-sweep-interval must be positive and --decision-ttl must not be negative")
 		return 2
 	}
+	if err := hosts.validate(); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
+	}
+	hosts.workspaceRoot = *workspaceRoot
+	if hosts.workspaceRoot == "" {
+		hosts.workspaceRoot = filepath.Join(filepath.Dir(*dbPath), "workspaces")
+	}
+	if abs, err := filepath.Abs(hosts.workspaceRoot); err == nil {
+		hosts.workspaceRoot = abs
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		fmt.Fprintln(stderr, "error: listen:", err)
 		return 1
 	}
-	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String()})
+	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String(), hosts: hosts})
 	if err != nil {
 		ln.Close()
 		fmt.Fprintln(stderr, "error: prepare daemon:", err)
@@ -437,7 +582,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "database: %s\n", *dbPath)
 	if parts.bootstrap {
 		fmt.Fprintf(stdout, "bootstrap-local: seeded %s, %s, %s and %s\n", localProjectID, localConnectionID, localHumanPrincipal, localServicePrincipal)
-		fmt.Fprintf(stdout, "local token file: %s (mode 0600; isolated local-only credentials: human/service for the Operator API, connector for ingress)\n", parts.tokenPath)
+		fmt.Fprintf(stdout, "local token file: %s (mode 0600; isolated local-only credentials: human/service for the Operator API, connector for ingress, host for %s)\n", parts.tokenPath, localHostID)
 	} else if parts.tokenPath != "" {
 		if _, err := os.Stat(parts.tokenPath); err == nil {
 			fmt.Fprintf(stdout, "local token file: %s\n", parts.tokenPath)
@@ -449,9 +594,16 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	// The sweeper stops before the store closes (defers run last-in first-out).
 	sweepCtx, stopSweeps := context.WithCancel(context.Background())
 	var sweeps sync.WaitGroup
-	sweeps.Add(2)
-	go func() { defer sweeps.Done(); runExpirySweeps(sweepCtx, parts.engine, *expiryInterval, stderr) }()
-	go func() { defer sweeps.Done(); runOutboundSweeps(sweepCtx, parts.engine, *outboundInterval, stderr) }()
+	goSweep := func(fn func()) { sweeps.Add(1); go func() { defer sweeps.Done(); fn() }() }
+	goSweep(func() { runExpirySweeps(sweepCtx, parts.engine, *expiryInterval, stderr) })
+	goSweep(func() { runOutboundSweeps(sweepCtx, parts.engine, *outboundInterval, stderr) })
+	if hosts.heartbeatInterval > 0 {
+		goSweep(func() { runLocalHeartbeats(sweepCtx, parts, hosts.heartbeatInterval, stderr) })
+	}
+	goSweep(func() { runHostSweeps(sweepCtx, parts.engine, hosts.hostSweepInterval, stderr) })
+	goSweep(func() {
+		runLifecycleSweeps(sweepCtx, parts.engine, localTeardownHooks{root: hosts.workspaceRoot}, hosts.lifecycleSweepInterval, stderr)
+	})
 	defer func() { stopSweeps(); sweeps.Wait() }()
 	select {
 	case <-signals.Done():
