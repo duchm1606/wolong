@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
@@ -81,6 +82,9 @@ type Engine struct {
 	backoff        func(attempt int) time.Duration
 
 	heartbeatTimeout, partitionTTL, archiveGrace, purgeRetention, lifecycleClaimTTL time.Duration
+
+	subMu sync.Mutex
+	subs  map[chan struct{}]struct{}
 }
 
 // DefaultFallbackBefore is the default pre-expiry fallback threshold.
@@ -166,17 +170,57 @@ func (e *Engine) run(ctx context.Context, fn func(*tc) error) error {
 	t := &tc{e: e, ctx: ctx, tx: tx, now: e.now().UnixMilli()}
 	err = fn(t)
 	if err == nil {
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		e.notify()
+		return nil
 	}
 	var ee *Error
 	if errors.As(err, &ee) && ee.persist {
 		if cerr := tx.Commit(); cerr != nil {
 			return cerr
 		}
+		e.notify() // the recorded denial's audit rows are committed state
 		return ee
 	}
 	tx.Rollback()
 	return err
+}
+
+// Subscribe registers for change notifications and returns the channel and an
+// idempotent unsubscribe. A value is sent only AFTER a ledger transaction has
+// committed, so a subscriber that reacts by reading never observes uncommitted
+// state. The channel has capacity 1 and sends coalesce: a subscriber that is
+// slow sees at most one pending signal covering every commit since it last
+// looked, and a slow subscriber can never block a writer. The signal carries no
+// data; the subscriber re-reads. Unsubscribe does not close the channel.
+func (e *Engine) Subscribe() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	e.subMu.Lock()
+	if e.subs == nil {
+		e.subs = map[chan struct{}]struct{}{}
+	}
+	e.subs[ch] = struct{}{}
+	e.subMu.Unlock()
+	return ch, func() {
+		e.subMu.Lock()
+		delete(e.subs, ch)
+		e.subMu.Unlock()
+	}
+}
+
+// notify wakes every subscriber without ever blocking. It is called only after
+// tx.Commit() succeeded.
+func (e *Engine) notify() {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	for ch := range e.subs {
+		select {
+		case ch <- struct{}{}:
+		default: // a signal is already pending: coalesce
+		}
+	}
 }
 
 // recorded turns a failure into one whose audit rows survive.

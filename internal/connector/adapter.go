@@ -83,3 +83,20 @@ type Adapter interface {
 	// landed. An error means that could not be established.
 	Reconcile(ctx context.Context, deliveryKey string) (ReconcileResult, error)
 }
+
+// Poller is an optional Adapter capability: an adapter whose platform has no
+// push (webhook) path implements it, and the Worker polls it for inbound
+// signals on every RunOnce. Adapter itself is unchanged; an adapter that does
+// not implement Poller is never polled.
+//
+// Poll returns the signals that appeared after cursor and the cursor to pass
+// next time. The first call passes "". The cursor is opaque to the worker and
+// held in memory only: a restarted worker polls from "" again, so an adapter
+// must treat "" as "from the platform's current backlog" and rely on Core's
+// (connectionId, sourceEventId) dedup for redelivery. The worker advances to
+// the returned cursor only after every returned signal was accepted (or
+// definitively refused) by Core, so delivery is at-least-once. Poll must
+// honor ctx: it runs under the worker's attempt timeout.
+type Poller interface {
+	Poll(ctx context.Context, cursor string) ([]contract.NormalizedSignal, string, error)
+}

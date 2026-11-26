@@ -579,7 +579,17 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 	defer parts.close()
 
-	server := &http.Server{Handler: parts.handler, ReadHeaderTimeout: 5 * time.Second}
+	// Every request context derives from baseCtx, and Shutdown cancels it first:
+	// a long-lived stream (SSE, tail -f) watching r.Context() ends at once
+	// instead of holding server.Shutdown until its timeout.
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	server := &http.Server{
+		Handler:           parts.handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
+	}
+	server.RegisterOnShutdown(cancelBase)
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(ln) }()
 

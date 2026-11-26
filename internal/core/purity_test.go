@@ -11,7 +11,7 @@ import (
 
 // vendorWords are connector vendors and harness names that must never appear
 // in Core's non-test sources: connectorType and driver IDs are opaque there.
-var vendorWords = []string{"claude", "codex", "deepseek", "anthropic", "openai", "jira", "slack", "github", "gitlab", "telegram", "linear", "atlassian"}
+var vendorWords = []string{"claude", "codex", "deepseek", "anthropic", "openai", "jira", "slack", "github", "gitlab", "telegram", "linear", "atlassian", "beads"}
 
 // modulePath is this repository's own import path; it is not a vendor reference.
 const modulePath = "github.com/duchoang/wolong"
@@ -39,6 +39,9 @@ func TestPurityScannerDetectsViolations(t *testing.T) {
 	}
 	if len(scanForbidden(`import "github.com/someoneelse/x"`)) == 0 {
 		t.Fatal("other github imports must still be flagged")
+	}
+	if len(scanForbidden(`case "beads":`)) == 0 {
+		t.Fatal("scanner missed beads")
 	}
 	if len(scanForbidden(`conn.Type, conn.Tenant, driverID`)) != 0 {
 		t.Fatal("scanner false positive")
