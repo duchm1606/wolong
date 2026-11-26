@@ -167,11 +167,39 @@ type FencedWrite struct {
 
 // SeatDispatchRequest asks for a read-only seat on any capable host, pinned to
 // an explicit snapshot (a commit or tree) so the read is reproducible.
+//
+// The fields after SnapshotRef are optional dispatch metadata: what the host
+// that will run the seat needs to know and cannot derive. A caller that omits
+// them (the zero value of each) places exactly the seat it always did. None of
+// them is authority: the seat is read-only whatever they say.
 type SeatDispatchRequest struct {
 	TaskID      string `json:"taskId"`
 	SeatID      string `json:"seatId"`
 	DriverID    string `json:"driverId"`
 	SnapshotRef string `json:"snapshotRef"`
+
+	// Role is the part the seat plays (for example a scout, verifier or reviewer).
+	Role string `json:"role,omitempty"`
+	// Model and Thinking are the routing choices for the seat, opaque to Core.
+	Model    string `json:"model,omitempty"`
+	Thinking string `json:"thinking,omitempty"`
+	// ReviewIndex (1-based) and ReviewTotal place the seat in a review team of
+	// ReviewTotal members. Both zero means the seat is not a team member.
+	ReviewIndex int `json:"reviewIndex,omitempty"`
+	ReviewTotal int `json:"reviewTotal,omitempty"`
+	// LeaseEpoch, when positive, is the lease epoch the dispatcher is reviewing at:
+	// Core refuses the dispatch (fence_stale_epoch) when the task has moved on, so
+	// a reviewer is never placed for a commit of an ended lease. Zero skips the check.
+	LeaseEpoch int `json:"leaseEpoch,omitempty"`
+	// BaseCommit is the commit the snapshot's diff is measured from, when known.
+	BaseCommit string `json:"baseCommit,omitempty"`
+	// AvoidHostID is a soft placement preference: a capable host with room that
+	// is not AvoidHostID is chosen first (least-used among them), and AvoidHostID
+	// itself only when no other host can take the seat. A home host that wants its
+	// reviewers read the commit on another machine sets it to itself; without it
+	// the least-used host wins, ties by host ID, and a Lead that yielded its slot
+	// while its commit awaits review leaves the home host as idle as any other.
+	AvoidHostID string `json:"avoidHostId,omitempty"`
 }
 
 // SeatSlot is one unit of host compute held by a seat.

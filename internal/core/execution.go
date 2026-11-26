@@ -28,8 +28,8 @@ const (
 
 // Stable refusal codes of the execution loop.
 const (
-	CodeFactsRequired            = "facts_required"
-	CodeEvidenceFloorUnsatisfied = "evidence_floor_unsatisfied"
+	CodeFactsRequired            = contract.CodeFactsRequired
+	CodeEvidenceFloorUnsatisfied = contract.CodeEvidenceFloorUnsatisfied
 )
 
 const (
@@ -433,6 +433,24 @@ func shortSHA(s string) string {
 // so the builder must fix and produce a new commit, and counts as a failed
 // review cycle toward the stuck-loop breaker.
 func (e *Engine) RecordReviewVerdict(ctx context.Context, taskID string, leaseEpoch int, commitSHA, seatID, driverID, model string, verdict contract.ReviewVerdict, summary string) error {
+	return e.recordReview(ctx, "", taskID, leaseEpoch, commitSHA, seatID, driverID, model, verdict, summary)
+}
+
+// RecordHostReviewVerdict is RecordReviewVerdict on behalf of the reviewer host
+// hostID. The verdict is accepted only when hostID is registered, not dead, and
+// holds an ACTIVE read-only seat slot for exactly (taskId, seatId) at the given
+// lease epoch pinned to the given commit: a host token cannot forge a review for
+// a seat it never ran, nor for a commit it was not asked to read. Every other
+// rule of RecordReviewVerdict (latest verified commit, an independent seat,
+// the ratchet, the stuck-loop count) applies unchanged.
+func (e *Engine) RecordHostReviewVerdict(ctx context.Context, hostID string, in contract.ReviewVerdictRequest) error {
+	if hostID == "" {
+		return invalid("missing_fields", "hostId is required")
+	}
+	return e.recordReview(ctx, hostID, in.TaskID, in.LeaseEpoch, in.CommitSHA, in.SeatID, in.DriverID, in.Model, in.Verdict, in.Summary)
+}
+
+func (e *Engine) recordReview(ctx context.Context, hostID string, taskID string, leaseEpoch int, commitSHA, seatID, driverID, model string, verdict contract.ReviewVerdict, summary string) error {
 	switch {
 	case taskID == "" || strings.TrimSpace(seatID) == "" || strings.TrimSpace(commitSHA) == "":
 		return invalid("missing_fields", "taskId, commitSha and seatId are required")
@@ -445,12 +463,20 @@ func (e *Engine) RecordReviewVerdict(ctx context.Context, taskID string, leaseEp
 		}
 	}
 	w := who{surface: "core", channel: "seat_review"}
+	if hostID != "" {
+		w = who{surface: SurfaceHost, channel: hostID}
+	}
 	return e.run(ctx, func(t *tc) error {
 		task, err := t.loadTask(taskID)
 		if err != nil {
 			return err
 		}
 		const action = "seat.review"
+		if hostID != "" {
+			if err := t.requireReviewSeat(task, hostID, seatID, leaseEpoch, commitSHA, w, action); err != nil {
+				return err
+			}
+		}
 		switch {
 		case task.Status == "done":
 			return t.conflict(task.ID, task.Project, w, action, "task_done", "task is done")
@@ -728,6 +754,16 @@ func boundLine(s string) string {
 	return string([]rune(s)[:maxSeatLineRunes-1]) + "…"
 }
 
+func validateSeatActivity(taskID, seatID, kind string) error {
+	if taskID == "" || strings.TrimSpace(seatID) == "" || len(seatID) > 64 {
+		return invalid("missing_fields", "taskId and seatId (at most 64 bytes) are required")
+	}
+	if !validActivityKind(kind) {
+		return invalid("bad_activity_kind", "kind must be 1-32 characters of a-z, 0-9 or _")
+	}
+	return nil
+}
+
 func validActivityKind(k string) bool {
 	if k == "" || len(k) > 32 {
 		return false
@@ -747,11 +783,8 @@ func validActivityKind(k string) bool {
 // text is clipped to one short line and is never a raw transcript. kind is a
 // short lowercase token (a-z, 0-9, _). A purged task takes no lines.
 func (e *Engine) RecordSeatActivity(ctx context.Context, taskID, seatID, kind, summary string) error {
-	if taskID == "" || strings.TrimSpace(seatID) == "" || len(seatID) > 64 {
-		return invalid("missing_fields", "taskId and seatId (at most 64 bytes) are required")
-	}
-	if !validActivityKind(kind) {
-		return invalid("bad_activity_kind", "kind must be 1-32 characters of a-z, 0-9 or _")
+	if err := validateSeatActivity(taskID, seatID, kind); err != nil {
+		return err
 	}
 	line := boundLine(summary)
 	return e.run(ctx, func(t *tc) error {

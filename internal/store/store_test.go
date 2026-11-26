@@ -30,7 +30,7 @@ func TestOpenSetsWALPragmasAndSingleWriter(t *testing.T) {
 	if err := st.DB().QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
 		t.Fatalf("foreign_keys=%d %v", fk, err)
 	}
-	if v, _ := st.SchemaVersion(bg); v != 6 {
+	if v, _ := st.SchemaVersion(bg); v != 7 {
 		t.Fatalf("schema version %d", v)
 	}
 }

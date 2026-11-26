@@ -163,6 +163,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /v1/hosts/{hostId}/heartbeat", s.hostOnly(s.handleHostHeartbeat))
 	mux.HandleFunc("POST /v1/hosts/{hostId}/stop-confirmations", s.hostOnly(s.handleHostStopConfirmation))
 	mux.HandleFunc("POST /v1/hosts/{hostId}/checkpoints", s.hostOnly(s.handleHostCheckpoint))
+	mux.HandleFunc("POST /v1/hosts", s.operatorOnly(s.handleRegisterHost))
+	s.registerHostRoutes(mux)
 	s.mux = mux
 	return s, nil
 }

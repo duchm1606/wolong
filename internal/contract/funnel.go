@@ -26,10 +26,10 @@ type Assumption struct {
 // Builder. DedupKey is the caller's idempotency key, unique per (task, epoch):
 // replaying a call with the same key returns the first record.
 type AssumptionInput struct {
-	TaskID     string
-	LeaseEpoch int
-	DedupKey   string
-	Text       string
+	TaskID     string `json:"taskId"`
+	LeaseEpoch int    `json:"leaseEpoch"`
+	DedupKey   string `json:"dedupKey"`
+	Text       string `json:"text"`
 }
 
 // HostDecisionInput is a seat's request to open one structured needs_decision
@@ -37,12 +37,12 @@ type AssumptionInput struct {
 // forces them to routine and generic. LeaseEpoch and DedupKey mean what they
 // mean on AssumptionInput.
 type HostDecisionInput struct {
-	TaskID          string
-	LeaseEpoch      int
-	DedupKey        string
-	Summary         string
-	Evidence        []string
-	Choices         []Choice
-	DefaultChoiceID string
-	CostOfWaiting   string
+	TaskID          string   `json:"taskId"`
+	LeaseEpoch      int      `json:"leaseEpoch"`
+	DedupKey        string   `json:"dedupKey"`
+	Summary         string   `json:"summary"`
+	Evidence        []string `json:"evidence"`
+	Choices         []Choice `json:"choices"`
+	DefaultChoiceID string   `json:"defaultChoiceId"`
+	CostOfWaiting   string   `json:"costOfWaiting"`
 }

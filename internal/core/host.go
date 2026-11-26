@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/harness"
@@ -19,14 +20,14 @@ const SurfaceHost = "host"
 // Waiting reasons of a parked_waiting task. The first three are queue
 // reasons (the scheduler retries them); the rest are held until a human acts.
 const (
-	WaitHostQuotaExhausted = "host_quota_exhausted"
-	WaitNoHostAvailable    = "no_host_available"
-	WaitHomeHostUnavail    = "home_host_unavailable"
-	WaitHomeHostDraining   = "home_host_draining"
-	WaitPaused             = "paused"
-	WaitStopped            = "stopped"
-	WaitStopRequested      = "stop_requested"
-	WaitLeaseRevoked       = "lease_revoked"
+	WaitHostQuotaExhausted = contract.WaitHostQuotaExhausted
+	WaitNoHostAvailable    = contract.WaitNoHostAvailable
+	WaitHomeHostUnavail    = contract.WaitHomeHostUnavail
+	WaitHomeHostDraining   = contract.WaitHomeHostDraining
+	WaitPaused             = contract.WaitPaused
+	WaitStopped            = contract.WaitStopped
+	WaitStopRequested      = contract.WaitStopRequested
+	WaitLeaseRevoked       = contract.WaitLeaseRevoked
 )
 
 // ---- Row loaders ---------------------------------------------------------
@@ -459,7 +460,62 @@ func (e *Engine) ScheduleWaitingTasks(ctx context.Context) ([]string, error) {
 // enforce read-only for the driver. The seat is pinned to an explicit
 // snapshotRef. It needs neither write authority nor the task's home host:
 // read mobility, write locality.
+//
+// Hosts are tried least-used first, ties by host ID, so the choice is
+// deterministic: a host whose slots are busy with a task's Lead is passed over
+// for an idle one, unless the request names a host to avoid (AvoidHostID), which
+// is then tried only after every other candidate. A host that has not yet advertised a driver (a freshly
+// registered remote host before its first heartbeat) is never a candidate.
+// The dispatch metadata of the request is stored with the slot (seat_dispatches)
+// for the host that will run the seat to read back (ListPlacedSeats).
+//
+// This is the local, unfenced entry: the caller is the daemon itself.
+// DispatchReadOnlySeatFrom is the one a host credential reaches.
 func (e *Engine) DispatchReadOnlySeat(ctx context.Context, req contract.SeatDispatchRequest) (contract.SeatSlot, error) {
+	return e.dispatchReadOnlySeat(ctx, "", req)
+}
+
+// DispatchReadOnlySeatFrom is DispatchReadOnlySeat on behalf of the host
+// callerHostID, which must be registered, not dead, and either the task's home
+// host or (while the task still has no home) any host: the same hosts that
+// ListRunnableTasks offers the task to. A host that is neither cannot place
+// seats on a task it does not own.
+func (e *Engine) DispatchReadOnlySeatFrom(ctx context.Context, callerHostID string, req contract.SeatDispatchRequest) (contract.SeatSlot, error) {
+	if callerHostID == "" {
+		return contract.SeatSlot{}, invalid("missing_fields", "hostId is required")
+	}
+	return e.dispatchReadOnlySeat(ctx, callerHostID, req)
+}
+
+// Bounds on the dispatch metadata a dispatcher may attach to a seat.
+const (
+	maxDispatchLabel = 64  // role, model, thinking, avoidHostId
+	maxDispatchRef   = 256 // baseCommit
+)
+
+func validateDispatchMetadata(req contract.SeatDispatchRequest) error {
+	for field, v := range map[string]string{"role": req.Role, "model": req.Model, "thinking": req.Thinking, "avoidHostId": req.AvoidHostID, "baseCommit": req.BaseCommit} {
+		max := maxDispatchLabel
+		if field == "baseCommit" {
+			max = maxDispatchRef
+		}
+		if len(v) > max {
+			return invalid("text_too_large", "%s exceeds %d bytes", field, max)
+		}
+		if !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+			return invalid("bad_text", "%s must be valid text", field)
+		}
+	}
+	if req.ReviewIndex < 0 || req.ReviewTotal < 0 || req.ReviewIndex > req.ReviewTotal || req.ReviewTotal > 0 && req.ReviewIndex == 0 {
+		return invalid("bad_review_position", "reviewIndex (1-based) must be within reviewTotal; both are zero for a seat that is not a team member")
+	}
+	if req.LeaseEpoch < 0 {
+		return invalid("bad_lease_epoch", "leaseEpoch must not be negative")
+	}
+	return nil
+}
+
+func (e *Engine) dispatchReadOnlySeat(ctx context.Context, callerHostID string, req contract.SeatDispatchRequest) (contract.SeatSlot, error) {
 	var out contract.SeatSlot
 	if req.TaskID == "" || req.SeatID == "" || req.DriverID == "" {
 		return out, invalid("missing_fields", "taskId, seatId and driverId are required")
@@ -470,14 +526,29 @@ func (e *Engine) DispatchReadOnlySeat(ctx context.Context, req contract.SeatDisp
 	if req.SeatID == "lead" {
 		return out, invalid("reserved_seat_id", "seatId %q is reserved for the task's write-authority Lead slot", req.SeatID)
 	}
+	if err := validateDispatchMetadata(req); err != nil {
+		return out, err
+	}
 	err := e.run(ctx, func(t *tc) error {
 		task, err := t.loadTask(req.TaskID)
 		if err != nil {
 			return err
 		}
 		w := who{surface: "core", channel: "seat_dispatch"}
+		if callerHostID != "" {
+			w = who{surface: SurfaceHost, channel: callerHostID}
+			if err := t.requireLiveHost(callerHostID, task, w, "seat.dispatch"); err != nil {
+				return err
+			}
+			if task.Home != "" && task.Home != callerHostID {
+				return t.deny(task.ID, task.Project, w, "seat.dispatch", "fence_wrong_host", fmt.Sprintf("host %s is not the home host of task %s: only the home host places its seats", callerHostID, task.ID))
+			}
+		}
 		if task.Status == "done" || task.Tier == "ARCHIVED" || task.Tier == "PURGED" {
 			return t.conflict(task.ID, task.Project, w, "seat.dispatch", "task_not_live", fmt.Sprintf("task is %s/%s; no seat can be dispatched", task.Status, task.Tier))
+		}
+		if req.LeaseEpoch > 0 && req.LeaseEpoch != task.Epoch {
+			return t.conflict(task.ID, task.Project, w, "seat.dispatch", "fence_stale_epoch", fmt.Sprintf("dispatch is for lease epoch %d; the task's lease epoch is %d", req.LeaseEpoch, task.Epoch))
 		}
 		var dup int
 		if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND seat_id=? AND state='active'`, task.ID, req.SeatID).Scan(&dup); err != nil {
@@ -515,7 +586,12 @@ func (e *Engine) DispatchReadOnlySeat(ctx context.Context, req contract.SeatDisp
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		sort.SliceStable(cands, func(i, j int) bool { return cands[i].used < cands[j].used })
+		sort.SliceStable(cands, func(i, j int) bool {
+			if ai, aj := cands[i].h.ID == req.AvoidHostID, cands[j].h.ID == req.AvoidHostID; ai != aj {
+				return aj // a host the dispatcher asked to avoid is tried last
+			}
+			return cands[i].used < cands[j].used
+		})
 		capable, full := 0, 0
 		var chosen *hostRow
 		for i := range cands {
@@ -537,7 +613,7 @@ func (e *Engine) DispatchReadOnlySeat(ctx context.Context, req contract.SeatDisp
 		}
 		if chosen == nil {
 			if capable == 0 {
-				return &Error{Kind: KindConflict, Code: "no_capable_host", Message: fmt.Sprintf("no online, non-draining host can enforce a read-only seat for driver %q", req.DriverID)}
+				return &Error{Kind: KindConflict, Code: contract.CodeNoCapableHost, Message: fmt.Sprintf("no online, non-draining host can enforce a read-only seat for driver %q", req.DriverID)}
 			}
 			return &Error{Kind: KindConflict, Code: WaitHostQuotaExhausted, Message: fmt.Sprintf("all %d capable hosts are at quota", full)}
 		}
@@ -546,8 +622,12 @@ func (e *Engine) DispatchReadOnlySeat(ctx context.Context, req contract.SeatDisp
 			id, task.ID, chosen.ID, req.SeatID, req.DriverID, 1, task.Epoch, req.SnapshotRef, "active", t.now); err != nil {
 			return err
 		}
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_dispatches(slot_id, task_id, host_id, role, model, thinking, lease_epoch, review_index, review_total, base_commit, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			id, task.ID, chosen.ID, req.Role, req.Model, req.Thinking, task.Epoch, req.ReviewIndex, req.ReviewTotal, req.BaseCommit, t.now); err != nil {
+			return err
+		}
 		if _, err := t.event(task.ID, task.Project, "seat.dispatched", fmt.Sprintf("Read-only seat %s dispatched to host %s at snapshot %s", req.SeatID, chosen.ID, req.SnapshotRef), w, "ok",
-			map[string]any{"hostId": chosen.ID, "seatId": req.SeatID, "driverId": req.DriverID, "snapshotRef": req.SnapshotRef}); err != nil {
+			map[string]any{"hostId": chosen.ID, "seatId": req.SeatID, "driverId": req.DriverID, "snapshotRef": req.SnapshotRef, "role": req.Role, "leaseEpoch": task.Epoch}); err != nil {
 			return err
 		}
 		out = contract.SeatSlot{SlotID: id, TaskID: task.ID, HostID: chosen.ID, SeatID: req.SeatID, DriverID: req.DriverID, ReadOnly: true, LeaseEpoch: task.Epoch,
@@ -559,19 +639,37 @@ func (e *Engine) DispatchReadOnlySeat(ctx context.Context, req contract.SeatDisp
 
 // ReleaseSeat frees the slot of a finished seat (an ephemeral read-only role
 // that delivered its findings) and lets the queue use the capacity. Releasing
-// a slot that is already released is a no-op.
+// a slot that is already released is a no-op. This is the local, unfenced
+// entry; ReleaseHostSeat is the one a host credential reaches.
 func (e *Engine) ReleaseSeat(ctx context.Context, slotID string) error {
+	return e.releaseSeat(ctx, "", slotID)
+}
+
+func (e *Engine) releaseSeat(ctx context.Context, hostID, slotID string) error {
 	if slotID == "" {
 		return invalid("missing_fields", "slotId is required")
 	}
 	return e.run(ctx, func(t *tc) error {
-		var task, project, state, seat string
-		err := t.tx.QueryRowContext(t.ctx, `SELECT s.task_id, t.project_id, s.state, s.seat_id FROM seat_slots s JOIN tasks t ON t.task_id=s.task_id WHERE s.slot_id=?`, slotID).Scan(&task, &project, &state, &seat)
+		var task, project, state, seat, slotHost, home string
+		err := t.tx.QueryRowContext(t.ctx, `SELECT s.task_id, t.project_id, s.state, s.seat_id, s.host_id, t.home_host_id FROM seat_slots s JOIN tasks t ON t.task_id=s.task_id WHERE s.slot_id=?`, slotID).Scan(&task, &project, &state, &seat, &slotHost, &home)
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound("unknown_slot", "slot %q does not exist", slotID)
 		}
-		if err != nil || state != "active" {
+		if err != nil {
 			return err
+		}
+		w := who{surface: "core", channel: "seat_dispatch"}
+		if hostID != "" {
+			// A host releases the slots it holds, and the home host of a task
+			// releases the seats of its own task wherever they were placed. No host
+			// releases another host's slot of a task that is not its own.
+			w = who{surface: SurfaceHost, channel: hostID}
+			if slotHost != hostID && home != hostID {
+				return t.deny(task, project, w, "seat.release", "slot_not_owned", fmt.Sprintf("host %s neither holds slot %s nor is the home host of its task", hostID, slotID))
+			}
+		}
+		if state != "active" {
+			return nil
 		}
 		if seat == "lead" {
 			return invalid("lead_slot_not_releasable", "the Lead slot follows the task's state (park, stop, archive); it is not released directly")
@@ -579,12 +677,23 @@ func (e *Engine) ReleaseSeat(ctx context.Context, slotID string) error {
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE seat_slots SET state='released', released_at=? WHERE slot_id=?`, t.now, slotID); err != nil {
 			return err
 		}
-		if _, err := t.event(task, project, "seat.released", "Seat slot "+slotID+" released", who{surface: "core", channel: "seat_dispatch"}, "ok", map[string]any{"slotId": slotID}); err != nil {
+		if _, err := t.event(task, project, "seat.released", "Seat slot "+slotID+" released", w, "ok", map[string]any{"slotId": slotID}); err != nil {
 			return err
 		}
 		_, err = t.schedule()
 		return err
 	})
+}
+
+// ReleaseHostSeat is ReleaseSeat on behalf of the host hostID, which may release
+// only a slot it holds or a slot of a task it is the home host of (the host that
+// dispatched it). A slot of another host's unrelated task is refused with a
+// recorded denial (slot_not_owned). Releasing a released slot is a no-op.
+func (e *Engine) ReleaseHostSeat(ctx context.Context, hostID, slotID string) error {
+	if hostID == "" {
+		return invalid("missing_fields", "hostId is required")
+	}
+	return e.releaseSeat(ctx, hostID, slotID)
 }
 
 // AcquireLeadSlot gives a task's Lead its compute back after it yielded it while
