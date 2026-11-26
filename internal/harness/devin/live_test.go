@@ -611,6 +611,27 @@ func TestCeilingRejectsWhatACPCannotEnforceBeforeAnyProcessStarts(t *testing.T) 
 	}
 }
 
+// An unset Args must start the agent in-process: `devin acp` otherwise delegates
+// execution to a shared background daemon outside the seat's PID/KillTree boundary.
+func TestDefaultArgsKeepTheAgentInProcess(t *testing.T) {
+	for name, args := range map[string][]string{"nil": nil, "empty": {}} {
+		d, dir := fake(t, "", func(c *devin.LiveConfig) { c.Args = args })
+		seat, err := d.Launch(context.Background(), spec(t))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		waitOK(t, seat)
+		got, _, _ := launchInfo(t, dir)
+		if want := []any{"acp", "--process-model", "in-process"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: argv %v, want %v", name, got, want)
+		}
+	}
+	// the package default is not aliased into the launched argv
+	if !reflect.DeepEqual(devin.DefaultArgs, []string{"acp", "--process-model", "in-process"}) {
+		t.Fatalf("DefaultArgs %v", devin.DefaultArgs)
+	}
+}
+
 func TestLaunchValidation(t *testing.T) {
 	d, dir := fake(t, "", nil)
 	for name, mut := range map[string]func(*harness.SeatSpec){

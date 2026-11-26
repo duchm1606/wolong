@@ -29,6 +29,10 @@ type LiveConfig struct {
 	// a provider such as DeepSeek is defined without touching config.toml:
 	//   model_providers.deepseek.base_url = https://...
 	//   model_providers.deepseek.env_key  = DEEPSEEK_API_KEY
+	//   model_providers.deepseek.wire_api = "responses"
+	// Codex 0.146.1 accepts only wire_api = "responses" for a custom provider
+	// ("chat" is rejected), so a Chat-Completions-style provider must be fronted
+	// by a Responses-compatible endpoint.
 	// Values are TOML (a value that does not parse is taken as a plain string).
 	// Keys that set the sandbox are reserved to the driver: see reservedConfig.
 	ConfigOverrides map[string]string

@@ -23,13 +23,21 @@ const protocolVersion = 1
 // tree has been killed by the time it is reported.
 var ErrReadOnlyViolation = errors.New("read-only enforcement violated")
 
+// DefaultArgs starts an ACP server on stdio whose agent executes in the same
+// process (`--process-model in-process`) instead of in a shared background
+// daemon, keeping every seat inside its own PID and KillTree boundary.
+var DefaultArgs = []string{"acp", "--process-model", "in-process"}
+
 // LiveConfig configures the opt-in live Devin driver. The zero value runs
 // `devin acp` from PATH but claims no capability: read-only is only claimed
 // once ReadOnlyMode names the ACP session mode that makes a seat read-only.
 type LiveConfig struct {
 	// BinaryPath is the devin executable ("" means "devin" from PATH).
 	BinaryPath string
-	// Args are the arguments that start an ACP server on stdio (nil means ["acp"]).
+	// Args are the arguments that start an ACP server on stdio. Empty means
+	// DefaultArgs: ["acp", "--process-model", "in-process"], so the agent runs
+	// inside the process this driver starts and can never be delegated to a
+	// shared background daemon outside the seat's PID / process-tree kill boundary.
 	Args []string
 	// BaseEnv is added to the inherited environment of every seat; a seat's
 	// spec.Env is layered on top. Values are never logged.
@@ -143,8 +151,8 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 		bin = "devin"
 	}
 	args := l.cfg.Args
-	if args == nil {
-		args = []string{"acp"}
+	if len(args) == 0 {
+		args = append([]string(nil), DefaultArgs...)
 	}
 	timeout := spec.Timeout
 	if timeout == 0 {

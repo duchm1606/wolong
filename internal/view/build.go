@@ -230,7 +230,8 @@ func (b *builder) rows(inScope, canOperate func(string) bool, decideTasks map[st
 		}
 	}
 	rs, err := b.tx.QueryContext(b.ctx, `SELECT task_id, project_id, ref_kind, ref_id, ref_url, title, status, lifecycle_tier, write_authority, lease_epoch, updated_at,
-		home_host_id, COALESCE(stop_state,''), wait_deadline_at, waiting_reason, queued_at IS NOT NULL, archive_grace_until IS NOT NULL, archive_claimed_at IS NOT NULL
+		home_host_id, COALESCE(stop_state,''), wait_deadline_at, waiting_reason, queued_at IS NOT NULL, archive_grace_until IS NOT NULL, archive_claimed_at IS NOT NULL,
+		topology_shape, evidence_floor_status, required_reviewers
 		FROM tasks ORDER BY created_at, task_id`)
 	if err != nil {
 		return nil, 0, err
@@ -240,11 +241,11 @@ func (b *builder) rows(inScope, canOperate func(string) bool, decideTasks map[st
 	archived := 0
 	for rs.Next() {
 		var r Row
-		var wa, queued, grace, claimed int
-		var stop, reason string
+		var wa, queued, grace, claimed, required int
+		var stop, reason, floorStatus string
 		var deadline sql.NullInt64
 		if err := rs.Scan(&r.TaskID, &r.ProjectID, &r.ExternalRef.Kind, &r.ExternalRef.ID, &r.ExternalRef.URL, &r.Title, &r.Status, &r.LifecycleTier, &wa, &r.LeaseEpoch, &r.UpdatedAt,
-			&r.HomeHostID, &stop, &deadline, &reason, &queued, &grace, &claimed); err != nil {
+			&r.HomeHostID, &stop, &deadline, &reason, &queued, &grace, &claimed, &r.TopologyShape, &floorStatus, &required); err != nil {
 			return nil, 0, err
 		}
 		if !inScope(r.ProjectID) {
@@ -256,6 +257,11 @@ func (b *builder) rows(inScope, canOperate func(string) bool, decideTasks map[st
 		}
 		r.WriteAuthority = wa == 1
 		r.AllowedActions = []string{}
+		// The floor is only stated once facts were evaluated (a status exists).
+		if floorStatus != "" {
+			r.EvidenceFloorStatus = floorStatus
+			r.EvidenceFloor = string(contract.TopologyForReviewers(required))
+		}
 		if stop != "" {
 			s := stop
 			r.StopState = &s

@@ -72,8 +72,9 @@ type ExternalRef struct {
 	URL  string `json:"url,omitempty"`
 }
 
-// Row is one task. Topology, evidence floor and host placement are not
-// modeled by the bootstrap slice and stay empty.
+// Row is one task. TopologyShape is the shape the task's blast-radius
+// evaluation requires and EvidenceFloor the shape its floor demands; both, and
+// EvidenceFloorStatus, stay empty until completion facts were evaluated.
 type Row struct {
 	TaskID              string      `json:"taskId"`
 	ProjectID           string      `json:"projectId"`

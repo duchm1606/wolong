@@ -212,6 +212,32 @@ func TestModelProfileProviderAndConfigOverrides(t *testing.T) {
 	}
 }
 
+// Codex 0.146.1 requires wire_api="responses" for a custom provider; the
+// driver passes that override through untouched, with its TOML quotes, next to
+// base_url and env_key.
+func TestWireAPIResponsesOverrideIsAccepted(t *testing.T) {
+	w := workdir(t)
+	d, rec := fake(t, proctest.BehaviorOK, func(c *codex.LiveConfig) {
+		c.Provider = "deepseek"
+		c.ConfigOverrides = map[string]string{
+			"model_providers.deepseek.base_url": "https://api.deepseek.com/v1",
+			"model_providers.deepseek.env_key":  "DEEPSEEK_API_KEY",
+			"model_providers.deepseek.wire_api": `"responses"`,
+		}
+	})
+	launch(t, d, harness.SeatSpec{Workdir: w})
+	got := proctest.ReadRecord(t, rec).Args
+	for _, kv := range []string{
+		"model_providers.deepseek.base_url=https://api.deepseek.com/v1",
+		"model_providers.deepseek.env_key=DEEPSEEK_API_KEY",
+		`model_providers.deepseek.wire_api="responses"`,
+	} {
+		if !contains(got, "-c", kv) {
+			t.Fatalf("argv lacks -c %s: %q", kv, got)
+		}
+	}
+}
+
 func TestEnvOverridesReachTheProcessAndSeatWins(t *testing.T) {
 	d, rec := fake(t, proctest.BehaviorOK, func(c *codex.LiveConfig) {
 		c.BaseEnv["DEEPSEEK_API_KEY"] = "base-key"

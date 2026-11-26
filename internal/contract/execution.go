@@ -1,0 +1,138 @@
+package contract
+
+// Milestone 5 execution vocabulary: the topology a task's blast radius
+// demands, the evidence floor's state, and the facts and verdicts that satisfy
+// it. These are the values Core stores in tasks / task_facts / task_cycles /
+// task_reviews and the ViewDoc echoes.
+
+// TopologyShape is the execution shape of a task.
+type TopologyShape string
+
+const (
+	TopologyReadOnlyScout   TopologyShape = "read_only_scout"
+	TopologySingle          TopologyShape = "single"
+	TopologyBuilderVerifier TopologyShape = "builder_verifier"
+	TopologyTeamOfReviewers TopologyShape = "team_of_reviewers"
+)
+
+// Valid reports whether s is a known shape.
+func (s TopologyShape) Valid() bool {
+	switch s {
+	case TopologyReadOnlyScout, TopologySingle, TopologyBuilderVerifier, TopologyTeamOfReviewers:
+		return true
+	}
+	return false
+}
+
+// EvidenceFloorStatus is where a task stands against its evidence floor. The
+// empty string (not a constant) means no evaluation has happened yet.
+type EvidenceFloorStatus string
+
+const (
+	// FloorPendingBeforeAcceptance: independent review is still owed.
+	FloorPendingBeforeAcceptance EvidenceFloorStatus = "pending_before_acceptance"
+	// FloorSatisfied: the floor is met; the task may be completed.
+	FloorSatisfied EvidenceFloorStatus = "satisfied"
+)
+
+// Valid reports whether s is a stored status (the empty "not evaluated" value is not).
+func (s EvidenceFloorStatus) Valid() bool {
+	return s == FloorPendingBeforeAcceptance || s == FloorSatisfied
+}
+
+// TopologyForReviewers is the topology whose floor demands n independent
+// reviewers: 2 or more is a Team of Reviewers, 1 a Builder + Verifier, none a Single.
+func TopologyForReviewers(n int) TopologyShape {
+	switch {
+	case n >= 2:
+		return TopologyTeamOfReviewers
+	case n == 1:
+		return TopologyBuilderVerifier
+	}
+	return TopologySingle
+}
+
+// ReviewVerdict is the outcome of one independent read-only review.
+type ReviewVerdict string
+
+const (
+	VerdictClean        ReviewVerdict = "clean"
+	VerdictDefectsFound ReviewVerdict = "defects_found"
+)
+
+// Valid reports whether v is a known verdict.
+func (v ReviewVerdict) Valid() bool { return v == VerdictClean || v == VerdictDefectsFound }
+
+// Execution seat ids. The Lead is the write-authority builder; the scout is the
+// read-only first look at a task that holds no write lease yet.
+const (
+	LeadSeatID  = "lead"
+	ScoutSeatID = "scout"
+)
+
+// CompletionFacts are the externally verifiable facts a runner observed about a
+// lease holder's work: the commit it produced, what that commit touched and the
+// exit code of the verification command the runner itself ran. They are what
+// Core evaluates, never the seat's own claim of success.
+type CompletionFacts struct {
+	SeatID             string   `json:"seatId,omitempty"`
+	Branch             string   `json:"branch,omitempty"`
+	CommitSHA          string   `json:"commitSha"`
+	ChangedPaths       []string `json:"changedPaths"`
+	Markers            []string `json:"markers,omitempty"`
+	VerifyCmd          string   `json:"verifyCmd,omitempty"`
+	VerifyExitCode     int      `json:"verifyExitCode"`
+	VerifyOutputDigest string   `json:"verifyOutputDigest,omitempty"`
+}
+
+// CycleRecord is one execution cycle of a (task, lease epoch).
+type CycleRecord struct {
+	CycleID    string `json:"cycleId"`
+	TaskID     string `json:"taskId"`
+	LeaseEpoch int    `json:"leaseEpoch"`
+	Phase      string `json:"phase"`
+	FamilyKey  string `json:"familyKey"`
+	Outcome    string `json:"outcome"` // "ok" | "failed"
+	Summary    string `json:"summary"`
+	CreatedAt  int64  `json:"createdAt"`
+}
+
+// BlastRadiusEvaluation is the result of evaluating the policy's blast-radius
+// rules against what a change touched.
+type BlastRadiusEvaluation struct {
+	// Topology is the shape the highest-rigor matched rule requires; single when no rule matched.
+	Topology TopologyShape `json:"topology"`
+	// RequiredReviewers is how many distinct independent clean verdicts the floor needs.
+	RequiredReviewers int `json:"requiredReviewers"`
+	// RuleID is the rule that set the floor ("" when none matched).
+	RuleID string `json:"ruleId,omitempty"`
+	// EvidenceFloor is that rule's evidenceFloor string.
+	EvidenceFloor string `json:"evidenceFloor,omitempty"`
+	// MatchedRuleIDs lists every matching rule in policy order.
+	MatchedRuleIDs []string `json:"matchedRuleIds"`
+}
+
+// RunnableTask is a task a local runner may do work on right now.
+type RunnableTask struct {
+	TaskID    string `json:"taskId"`
+	ProjectID string `json:"projectId"`
+	Title     string `json:"title"`
+	RefKind   string `json:"refKind"`
+	RefID     string `json:"refId"`
+	// Kind is "scout" (a read-only task awaiting its start-gate ruling that has
+	// not been scouted) or "write" (an active task holding a write lease on the host).
+	Kind                string              `json:"kind"`
+	Status              string              `json:"status"`
+	LeaseEpoch          int                 `json:"leaseEpoch"`
+	TopologyShape       TopologyShape       `json:"topologyShape,omitempty"`
+	EvidenceFloorStatus EvidenceFloorStatus `json:"evidenceFloorStatus,omitempty"`
+	RequiredReviewers   int                 `json:"requiredReviewers"`
+	// CommitSHA is the latest passing commit recorded at the current lease epoch.
+	CommitSHA string `json:"commitSha,omitempty"`
+}
+
+// Runnable task kinds.
+const (
+	RunnableScout = "scout"
+	RunnableWrite = "write"
+)

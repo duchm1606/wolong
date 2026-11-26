@@ -157,7 +157,7 @@ func BuildTail(ctx context.Context, st *store.Store, principalID, taskID, seatID
 		AND kind NOT IN ('task.writeback_enqueued','decision.fallback_enqueued','decision.amendment_recorded')
 		AND (json_extract(detail,'$.seatId') IS NULL OR json_extract(detail,'$.seatId')=?)`
 	if tv.Availability == TailArchivedSummaryOnly {
-		q += ` AND kind NOT LIKE 'task.write.%' AND kind<>'evidence.attached'`
+		q += ` AND kind NOT LIKE 'task.write.%' AND kind<>'evidence.attached' AND kind NOT LIKE 'seat.activity.%' AND kind<>'task.facts_recorded'`
 	}
 	if afterSeq > 0 {
 		q += ` ORDER BY seq ASC LIMIT ?`
@@ -186,7 +186,7 @@ func tailKind(kind string) string {
 	switch {
 	case kind == "decision.opened":
 		return TailKindDecisionOpened
-	case kind == "evidence.attached", strings.HasPrefix(kind, "task.write."):
+	case kind == "evidence.attached", kind == "task.facts_recorded", kind == "seat.review_recorded", strings.HasPrefix(kind, "task.write."):
 		return TailKindFact
 	}
 	return TailKindLifecycle
