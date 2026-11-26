@@ -577,11 +577,69 @@ func sampleSignal() (contract.NormalizedSignal, error) {
 	}, nil
 }
 
+func directSignal(title, body, ref, project, kind, connection, actor, sourceEventID string) (contract.NormalizedSignal, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return contract.NormalizedSignal{}, errors.New("direct ingest requires --ref")
+	}
+	signalKind := contract.SignalKind(strings.TrimSpace(kind))
+	if !signalKind.Valid() {
+		return contract.NormalizedSignal{}, fmt.Errorf("invalid --kind %q (want work_requested, work_updated, check_failed, check_passed or work_closed)", kind)
+	}
+	connection = strings.TrimSpace(connection)
+	if connection == "" {
+		connection = localConnectionID
+	}
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = "cli-operator"
+	}
+	var err error
+	if sourceEventID == "" {
+		sourceEventID, err = randomID("cli-event")
+		if err != nil {
+			return contract.NormalizedSignal{}, err
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	metadata := map[string]string{"origin": "wolong ingest-signal direct flags"}
+	if project = strings.TrimSpace(project); project == "" && connection == localConnectionID {
+		project = localProjectID
+	}
+	if project != "" {
+		metadata["projectId"] = project
+	}
+	return contract.NormalizedSignal{
+		SchemaVersion: contract.SchemaVersion,
+		EnvelopeType:  contract.EnvelopeNormalizedSignal,
+		ConnectionID:  connection,
+		SourceEventID: sourceEventID,
+		OccurredAt:    now,
+		ReceivedAt:    now,
+		ExternalRef:   contract.ExternalRef{Kind: "issue", ID: ref},
+		SignalKind:    signalKind,
+		Actor:         contract.Actor{ExternalActorID: actor, DisplayName: "CLI Operator", VerifiedByPlatform: false},
+		UntrustedPayload: contract.UntrustedPayload{
+			Title:    title,
+			Body:     body,
+			Metadata: metadata,
+		},
+	}, nil
+}
+
 func runIngestSignal(args []string, globals globalOptions, stdout, stderr io.Writer) int {
 	fs := newFlagSet("ingest-signal", stderr)
 	apiFlag, tokenFlag := addConnectionFlags(fs, globals)
 	sample := fs.Bool("sample", false, "submit a generated canonical sample signal")
 	file := fs.String("file", "", "read a canonical NormalizedSignal JSON envelope from a file")
+	title := fs.String("title", "", "signal/task title for a direct canonical signal")
+	bodyText := fs.String("body", "", "body text for a direct canonical signal")
+	ref := fs.String("ref", "", "external work item id for a direct canonical signal")
+	project := fs.String("project", "", "project id recorded in untrusted signal metadata (the connection remains authoritative)")
+	kind := fs.String("kind", string(contract.WorkRequested), "signal kind: work_requested, work_updated, check_failed, check_passed or work_closed")
+	connection := fs.String("connection", localConnectionID, "connectionId for a direct canonical signal")
+	actor := fs.String("actor", "cli-operator", "external actor id for a direct canonical signal")
+	sourceEvent := fs.String("source-event-id", "", "sourceEventId for a direct canonical signal (generated when omitted)")
 	positional, err := parseInterspersed(fs, args, "sample")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -589,16 +647,30 @@ func runIngestSignal(args []string, globals globalOptions, stdout, stderr io.Wri
 		}
 		return 2
 	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	directUsed := false
+	for _, name := range []string{"title", "body", "ref", "project", "kind", "connection", "actor", "source-event-id"} {
+		if setFlags[name] {
+			directUsed = true
+			break
+		}
+	}
 	if len(positional) != 0 || (*sample && *file != "") {
 		fmt.Fprintln(stderr, "error: ingest-signal accepts --sample or --file, but not both")
 		return 2
 	}
-	if !*sample && *file == "" {
+	if directUsed && (*sample || *file != "") {
+		fmt.Fprintln(stderr, "error: ingest-signal direct flags cannot be combined with --sample or --file")
+		return 2
+	}
+	if !*sample && *file == "" && !directUsed {
 		*sample = true
 	}
 	var body any
 	sourceEventID := ""
-	if *sample {
+	switch {
+	case *sample:
 		sig, err := sampleSignal()
 		if err != nil {
 			fmt.Fprintln(stderr, "error: generate sample:", err)
@@ -606,7 +678,7 @@ func runIngestSignal(args []string, globals globalOptions, stdout, stderr io.Wri
 		}
 		sourceEventID = sig.SourceEventID
 		body = sig
-	} else {
+	case *file != "":
 		raw, err := os.ReadFile(*file)
 		if err != nil {
 			fmt.Fprintln(stderr, "error: read signal file:", err)
@@ -624,6 +696,14 @@ func runIngestSignal(args []string, globals globalOptions, stdout, stderr io.Wri
 		}
 		sourceEventID = sig.SourceEventID
 		body = raw
+	default:
+		sig, err := directSignal(*title, *bodyText, *ref, *project, *kind, *connection, *actor, *sourceEvent)
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 2
+		}
+		sourceEventID = sig.SourceEventID
+		body = sig
 	}
 	ctx, cancel := commandContext()
 	defer cancel()

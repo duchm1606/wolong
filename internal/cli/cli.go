@@ -45,6 +45,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runWorker(args, globals, stdout, stderr)
 	case "ps":
 		return runPS(args, globals, stdout, stderr)
+	case "top":
+		return runTop(args, globals, stdout, stderr)
+	case "tail":
+		return runTail(args, globals, stdout, stderr)
+	case "config":
+		return runConfig(args, globals, stdout, stderr)
 	case "why":
 		return runWhy(args, globals, stdout, stderr)
 	case "decide":
@@ -83,10 +89,17 @@ Commands:
         [--archive-grace D] [--host-sweep-interval D] [--lifecycle-sweep-interval D] [--workspace-root DIR]
   worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D] [--attempt-timeout D]
   ps [--json|--view]
+  top [--once]                           live ViewDoc dashboard driven by view_changed SSE
+  tail <taskId|taskId/seatId> [--seat ID] [-f|--follow] [--json]
+  config get <routing|policy|connections|identity-bindings> [--key ID]
+  config put <routing|policy|connections|identity-bindings> [--key ID]
+        --expected-rev N (--file PATH | --json JSON) [--reason TEXT]
   why <taskId|decisionId>
   decide <decisionId> --choice <choiceId> [--rev N]
   doctor
-  ingest-signal [--sample | --file PATH]
+  ingest-signal [--sample | --file PATH |
+        --ref ID [--title TEXT] [--body TEXT] [--project ID] [--kind KIND]
+        [--connection ID] [--actor ID] [--source-event-id ID]]
   stop <taskId>                          request a stop (stop_requested; the owning host must confirm)
   pause|resume|archive|unarchive|reopen <taskId>
   drain <hostId> | undrain <hostId>      stop / resume new placement on a host
