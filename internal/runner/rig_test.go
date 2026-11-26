@@ -190,7 +190,15 @@ func (g *rig) alice() core.Caller { return core.Caller{PrincipalID: coretest.Ali
 // task opens a write-authority task (proj_a autostarts work) whose title steers the fixture.
 func (g *rig) task(ref, title string) string {
 	g.t.Helper()
-	r, err := g.env.E.IngestSignal(context.Background(), g.env.Signal(coretest.ConnA, contract.WorkRequested, "issue", ref, func(s *contract.NormalizedSignal) { s.UntrustedPayload.Title = title }))
+	return g.taskWithBody(ref, title, "body")
+}
+
+// taskWithBody is task with the signal's free text chosen by the test.
+func (g *rig) taskWithBody(ref, title, body string) string {
+	g.t.Helper()
+	r, err := g.env.E.IngestSignal(context.Background(), g.env.Signal(coretest.ConnA, contract.WorkRequested, "issue", ref, func(s *contract.NormalizedSignal) {
+		s.UntrustedPayload.Title, s.UntrustedPayload.Body = title, body
+	}))
 	if err != nil || !r.Created || !r.WriteAuthority {
 		g.t.Fatalf("task %s: %+v %v", ref, r, err)
 	}

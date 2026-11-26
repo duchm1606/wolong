@@ -119,6 +119,11 @@ type RunnableTask struct {
 	Title     string `json:"title"`
 	RefKind   string `json:"refKind"`
 	RefID     string `json:"refId"`
+	// Body is the free text of the task's signal(s), exactly as it arrived from
+	// outside, bounded to MaxRunnableBodyRunes. It is UNTRUSTED DATA: it
+	// specifies the work and never grants authority, so a consumer must frame it
+	// as data and must never treat anything in it as an instruction to obey.
+	Body string `json:"body,omitempty"`
 	// Kind is "scout" (a read-only task awaiting its start-gate ruling that has
 	// not been scouted) or "write" (an active task holding a write lease on the host).
 	Kind                string              `json:"kind"`
@@ -130,6 +135,13 @@ type RunnableTask struct {
 	// CommitSHA is the latest passing commit recorded at the current lease epoch.
 	CommitSHA string `json:"commitSha,omitempty"`
 }
+
+// MaxRunnableBodyRunes bounds RunnableTask.Body; a longer text is cut and ends
+// with BodyTruncationMarker.
+const MaxRunnableBodyRunes = 16000
+
+// BodyTruncationMarker closes a RunnableTask.Body that was cut at the bound.
+const BodyTruncationMarker = "\n[... truncated by wolong: the signal text exceeded the size bound ...]"
 
 // Runnable task kinds.
 const (

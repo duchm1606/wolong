@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -70,6 +71,25 @@ func contains(args []string, seq ...string) bool {
 	return false
 }
 
+// lastMsg stands for the per-launch file `-o` names, which argvOf substitutes.
+const lastMsg = "<last-message-file>"
+
+// argvOf is the recorded argv with the `-o` file (a fresh temp path per launch)
+// replaced by lastMsg, after checking it lives outside the workdir.
+func argvOf(t *testing.T, rec, workdir string) []string {
+	t.Helper()
+	args := append([]string(nil), proctest.ReadRecord(t, rec).Args...)
+	for i, a := range args {
+		if a == "-o" && i+1 < len(args) {
+			if f := args[i+1]; !filepath.IsAbs(f) || strings.HasPrefix(f, workdir+string(filepath.Separator)) {
+				t.Fatalf("the last-message file %q must be absolute and outside the worktree %q", f, workdir)
+			}
+			args[i+1] = lastMsg
+		}
+	}
+	return args
+}
+
 func TestStubIsUnchangedAndLiveNeverClaimsMoreThanItEnforces(t *testing.T) {
 	stub := codex.New()
 	if !stub.Capabilities().Has(harness.CapSessionResume) || stub.Capabilities().Has(harness.CapEnforceToolAllowlist) {
@@ -102,23 +122,23 @@ func TestArgvPerAuthorityTier(t *testing.T) {
 		want []string
 	}{
 		{"unconstrained is workspace-write on the workdir", harness.Authority{},
-			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w, "-c", wr(w), "-"}},
+			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w, "-c", wr(w), "-o", lastMsg, "-"}},
 		{"read only", harness.Authority{ReadOnly: true},
-			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-"}},
+			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
 		{"read only wins over a write scope", harness.Authority{ReadOnly: true, WriteScope: []string{"src"}},
-			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-"}},
+			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
 		{"one-dir write scope", harness.Authority{WriteScope: []string{"src"}},
 			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "-c", wr(w + "/src"),
-				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-"}},
+				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-o", lastMsg, "-"}},
 		{"multi-dir write scope, duplicates folded", harness.Authority{WriteScope: []string{"src", "docs/api", w + "/src"}},
 			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "--add-dir", w + "/docs/api", "-c", wr(w+"/src", w+"/docs/api"),
-				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-"}},
+				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-o", lastMsg, "-"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d, rec := fake(t, proctest.BehaviorOK, nil)
 			launch(t, d, harness.SeatSpec{Workdir: w, Authority: tc.auth})
-			if got := proctest.ReadRecord(t, rec).Args; !reflect.DeepEqual(got, tc.want) {
+			if got := argvOf(t, rec, w); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("argv\n got %q\nwant %q", got, tc.want)
 			}
 		})
@@ -198,8 +218,8 @@ func TestModelProfileProviderAndConfigOverrides(t *testing.T) {
 		"-c", "model_providers.deepseek.base_url=https://api.deepseek.com/v1",
 		"-c", "model_providers.deepseek.env_key=DEEPSEEK_API_KEY",
 		"-c", "model_providers.deepseek.name=DeepSeek",
-		"--skip-git-repo-check", "-"}
-	if got := proctest.ReadRecord(t, rec).Args; !reflect.DeepEqual(got, want) {
+		"--skip-git-repo-check", "-o", lastMsg, "-"}
+	if got := argvOf(t, rec, w); !reflect.DeepEqual(got, want) {
 		t.Fatalf("argv\n got %q\nwant %q", got, want)
 	}
 
@@ -273,6 +293,8 @@ func TestReservedAndInvalidConfigAndExtraArgsAreRejected(t *testing.T) {
 		"cd attached":           func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-C/"} },
 		"sandbox equals form":   func(c *codex.LiveConfig) { c.ExtraArgs = []string{"--sandbox=danger-full-access"} },
 		"config flag":           func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-c", "sandbox_mode=x"} },
+		"output file flag":      func(c *codex.LiveConfig) { c.ExtraArgs = []string{"-o", "/tmp/x"} },
+		"output file long":      func(c *codex.LiveConfig) { c.ExtraArgs = []string{"--output-last-message=/tmp/x"} },
 		"flag-like profile":     func(c *codex.LiveConfig) { c.Profile = "--yolo" },
 		"flag-like provider":    func(c *codex.LiveConfig) { c.Provider = "-x" },
 		"flag-like default mdl": func(c *codex.LiveConfig) { c.Model = "-x" },
@@ -368,5 +390,160 @@ func TestStopKillsTheTreeIncludingGrandchildren(t *testing.T) {
 	}
 	if !proctest.Gone(leader) || !proctest.Gone(gc) {
 		t.Fatalf("leader %d or grandchild %d survived Stop", leader, gc)
+	}
+}
+
+// ---- --output-last-message ---------------------------------------------------------
+
+// scripted is a fake `codex` that behaves like the real one in the one way that
+// matters here: it prints a transcript that begins with an echo of the prompt
+// ("user", the prompt, "codex") and, only when asked, writes its last message to
+// the file named by -o. It records that file's path.
+func scripted(t *testing.T, lastMessage string, writeFile bool) (bin, pathRecord string) {
+	t.Helper()
+	dir := t.TempDir()
+	pathRecord = filepath.Join(dir, "outfile")
+	bin = filepath.Join(dir, "codex")
+	script := `#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o|--output-last-message) out="$2"; shift;; esac
+  shift
+done
+printf '%s' "$out" > '` + pathRecord + `'
+prompt=$(cat)
+printf 'OpenAI Codex v0.146.1\n--------\nuser\n%s\ncodex\nsome transcript noise\n' "$prompt"
+`
+	if writeFile {
+		script += `printf '%s' '` + lastMessage + `' > "$out"` + "\n"
+	}
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, pathRecord
+}
+
+func gitWorktree(t *testing.T) string {
+	t.Helper()
+	w, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range [][]string{{"init", "-q"}, {"-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--allow-empty", "-m", "init"}} {
+		cmd := exec.Command("git", a...)
+		cmd.Dir = w
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", a, err, out)
+		}
+	}
+	return w
+}
+
+func gitStatus(t *testing.T, w string) string {
+	t.Helper()
+	cmd := exec.Command("git", "status", "--porcelain", "--ignored")
+	cmd.Dir = w
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git status: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func waitGone(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s was never removed", path)
+}
+
+func TestOutputIsTheLastMessageWhenCodexWroteOne(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	w := gitWorktree(t)
+	bin, rec := scripted(t, "VERDICT: CLEAN", true)
+	d := codex.NewLive(codex.LiveConfig{BinaryPath: bin, Grace: 200 * time.Millisecond})
+	seat := launch(t, d, harness.SeatSpec{Workdir: w, Authority: harness.Authority{ReadOnly: true}, Prompt: "review this\nplease"})
+
+	if got := seat.Session.Output(); got != "VERDICT: CLEAN" {
+		t.Fatalf("output = %q: the prompt echo of the transcript must not be what callers read", got)
+	}
+	b, _ := os.ReadFile(rec)
+	file := string(b)
+	if file == "" || !filepath.IsAbs(file) || strings.HasPrefix(file, w+string(filepath.Separator)) {
+		t.Fatalf("-o file %q must be absolute and outside the worktree %q", file, w)
+	}
+	waitGone(t, filepath.Dir(file)) // its directory does not outlive the process
+	if got := seat.Session.Output(); got != "VERDICT: CLEAN" {
+		t.Fatalf("output after cleanup = %q", got)
+	}
+	if st := gitStatus(t, w); st != "" {
+		t.Fatalf("the last-message file dirtied the worktree:\n%s", st)
+	}
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
+	}
+}
+
+func TestOutputFallsBackToTheTranscriptWhenNoLastMessageWasWritten(t *testing.T) {
+	for name, write := range map[string]bool{"no file": false, "empty file": true} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			w := gitWorktree(t)
+			bin, rec := scripted(t, "", write)
+			d := codex.NewLive(codex.LiveConfig{BinaryPath: bin, Grace: 200 * time.Millisecond})
+			seat := launch(t, d, harness.SeatSpec{Workdir: w, Authority: harness.Authority{ReadOnly: true}, Prompt: "the prompt"})
+
+			if got := seat.Session.Output(); !strings.Contains(got, "some transcript noise") || !strings.Contains(got, "user\nthe prompt\ncodex") {
+				t.Fatalf("output = %q, want the captured transcript", got)
+			}
+			b, _ := os.ReadFile(rec)
+			waitGone(t, filepath.Dir(string(b)))
+			if st := gitStatus(t, w); st != "" {
+				t.Fatalf("worktree dirtied:\n%s", st)
+			}
+		})
+	}
+}
+
+// Nobody has to call Wait or Output for the directory to go, and a launch that
+// fails leaves nothing behind.
+func TestLastMessageDirIsRemovedEvenIfNobodyAsks(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	w := gitWorktree(t)
+	bin, rec := scripted(t, "done", true)
+	d := codex.NewLive(codex.LiveConfig{BinaryPath: bin, Grace: 200 * time.Millisecond})
+	if _, err := d.Launch(context.Background(), harness.SeatSpec{Workdir: w, Authority: harness.Authority{ReadOnly: true}, Prompt: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if left, _ := os.ReadDir(tmp); len(left) == 0 {
+			if _, err := os.Stat(rec); err == nil {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
+	}
+
+	d = codex.NewLive(codex.LiveConfig{BinaryPath: filepath.Join(t.TempDir(), "no-such-codex")})
+	if _, err := d.Launch(context.Background(), harness.SeatSpec{Workdir: w, Authority: harness.Authority{ReadOnly: true}, Prompt: "p"}); err == nil {
+		t.Fatal("want a start failure")
+	}
+	if _, err := d.Launch(context.Background(), harness.SeatSpec{Workdir: w, Authority: harness.Authority{ReadOnly: true}, Prompt: " "}); err == nil {
+		t.Fatal("want a validation failure")
+	}
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Fatalf("a failed launch left temp files behind: %v", left)
 	}
 }

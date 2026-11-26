@@ -195,7 +195,7 @@ func TestReviewFailsClosed(t *testing.T) {
 		{"verdict only mentioned in prose", "I would say VERDICT: CLEAN is right\n", nil, contract.VerdictDefectsFound},
 	}
 	for _, c := range cases {
-		if got, _ := parseVerdict(c.out, c.err); got != c.want {
+		if got, _ := parseVerdict(c.out, "", c.err); got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
 	}

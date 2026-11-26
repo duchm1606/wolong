@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/duchoang/wolong/internal/harness"
@@ -93,6 +96,7 @@ var deniedExtraFlags = []string{
 	"-s", "--sandbox", "-C", "--cd", "--add-dir",
 	"-m", "--model", "-p", "--profile", "-c", "--config", "--oss", "--local-provider",
 	"--ignore-user-config",
+	"-o", "--output-last-message", // the driver reads the agent's answer from its own file
 }
 
 // reservedConfig are the -c keys only the driver may set, because they decide
@@ -113,9 +117,10 @@ func validConfigKey(k string) bool {
 	return k != "" && !strings.HasPrefix(k, "-") && !strings.ContainsAny(k, "=\x00\r\n \t")
 }
 
-// args derives the `codex exec` argv from a spec and the resolved workdir. The
-// prompt is not in it: it goes over stdin (the trailing "-").
-func (l *Live) args(spec harness.SeatSpec, workdir string) ([]string, error) {
+// args derives the `codex exec` argv from a spec, the resolved workdir and the
+// file codex writes its last message to (-o). The prompt is not in it: it goes
+// over stdin (the trailing "-").
+func (l *Live) args(spec harness.SeatSpec, workdir, lastMessageFile string) ([]string, error) {
 	if f := proc.DeniedFlag(l.cfg.ExtraArgs, deniedExtraFlags...); f != "" {
 		return nil, fmt.Errorf("codex live: ExtraArgs may not set %s; it comes from the seat's authority or LiveConfig", f)
 	}
@@ -214,7 +219,70 @@ func (l *Live) args(spec harness.SeatSpec, workdir string) ([]string, error) {
 		a = append(a, "-c", k+"="+v)
 	}
 	a = append(a, l.cfg.ExtraArgs...)
-	return append(a, "-"), nil
+	return append(a, "-o", lastMessageFile, "-"), nil
+}
+
+// lastMessageSession is a codex process whose Output is the agent's last
+// message, not the interleaved terminal transcript.
+//
+// `codex exec` prints its whole session to the terminal, and that transcript
+// begins with an echo of the prompt it was sent ("user", the prompt, "codex"),
+// so a caller that parses the captured output for an answer would read the
+// prompt's own text as the agent's. `-o <file>` makes codex write only the
+// agent's final message to a file. The file lives in a directory of its own,
+// outside the worktree (it can never dirty git status), that is removed as soon
+// as the process has ended and the message has been read.
+type lastMessageSession struct {
+	*proc.Session
+	dir, file string
+
+	once sync.Once
+	last string // the last message, read once the process ended
+}
+
+var _ harness.Session = (*lastMessageSession)(nil)
+
+// collect reads the last message and removes its directory. It is called once
+// the process has ended, and is idempotent.
+func (s *lastMessageSession) collect() {
+	s.once.Do(func() {
+		if b, err := os.ReadFile(s.file); err == nil {
+			s.last = strings.TrimSpace(string(b))
+		}
+		_ = os.RemoveAll(s.dir)
+	})
+}
+
+// Wait implements harness.Session.
+func (s *lastMessageSession) Wait(ctx context.Context) error {
+	err := s.Session.Wait(ctx)
+	if s.Session.PID() == 0 { // ended (a ctx that ended first leaves the session running)
+		s.collect()
+	}
+	return err
+}
+
+// Stop implements harness.Session.
+func (s *lastMessageSession) Stop(ctx context.Context) error {
+	err := s.Session.Stop(ctx)
+	if s.Session.PID() == 0 {
+		s.collect()
+	}
+	return err
+}
+
+// Output implements harness.Session: the agent's last message once the process
+// has ended and wrote one. While it runs, or when codex wrote none (it failed
+// before answering), it is the captured output, which is then the best evidence
+// there is.
+func (s *lastMessageSession) Output() string {
+	if s.Session.PID() == 0 {
+		s.collect()
+		if s.last != "" {
+			return s.last
+		}
+	}
+	return s.Session.Output()
 }
 
 // tomlStringArray renders paths as a TOML array of basic strings, the form
@@ -262,8 +330,14 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 	if err != nil {
 		return harness.Seat{}, fmt.Errorf("codex live: %w", err)
 	}
-	argv, err := l.args(spec, dir)
+	msgDir, err := os.MkdirTemp("", "wolong-codex-")
 	if err != nil {
+		return harness.Seat{}, fmt.Errorf("codex live: %w", err)
+	}
+	msgFile := filepath.Join(msgDir, "last-message.txt")
+	argv, err := l.args(spec, dir, msgFile)
+	if err != nil {
+		_ = os.RemoveAll(msgDir)
 		return harness.Seat{}, err
 	}
 	bin := l.cfg.BinaryPath
@@ -281,7 +355,13 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 		Timeout: timeout, OutputLimit: l.cfg.OutputLimit, Grace: l.cfg.Grace, KillWait: l.cfg.KillWait,
 	})
 	if err != nil {
+		_ = os.RemoveAll(msgDir)
 		return harness.Seat{}, fmt.Errorf("codex live: %w", err)
 	}
-	return harness.Seat{SeatID: spec.SeatID, Driver: ID, Session: sess}, nil
+	ls := &lastMessageSession{Session: sess, dir: msgDir, file: msgFile}
+	go func() { // nobody may ever call Wait/Output: the directory still goes
+		_ = sess.Wait(context.Background())
+		ls.collect()
+	}()
+	return harness.Seat{SeatID: spec.SeatID, Driver: ID, Session: ls}, nil
 }

@@ -799,6 +799,16 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 			}
 			return rows.Err()
 		}
+		fill := func(from int) error {
+			for i := from; i < len(out); i++ {
+				body, err := t.signalBody(out[i].TaskID)
+				if err != nil {
+					return err
+				}
+				out[i].Body = body
+			}
+			return nil
+		}
 		const cols = `t.task_id, t.project_id, t.title, t.ref_kind, t.ref_id, t.status, t.lease_epoch, t.topology_shape, t.evidence_floor_status, t.required_reviewers,
 			COALESCE((SELECT f.commit_sha FROM task_facts f WHERE f.task_id=t.task_id AND f.lease_epoch=t.lease_epoch AND f.verify_exit_code=0 ORDER BY f.created_at DESC, f.rowid DESC LIMIT 1),'')`
 		if h.effectiveStatus() == contract.HostOnline {
@@ -809,8 +819,58 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 				return err
 			}
 		}
-		return scan(`SELECT `+cols+` FROM tasks t WHERE t.write_authority=1 AND t.home_host_id=? AND t.status='active' AND t.lifecycle_tier='ACTIVE' AND t.stop_state IS NULL
-			ORDER BY t.created_at, t.task_id`, contract.RunnableWrite, hostID)
+		if err := scan(`SELECT `+cols+` FROM tasks t WHERE t.write_authority=1 AND t.home_host_id=? AND t.status='active' AND t.lifecycle_tier='ACTIVE' AND t.stop_state IS NULL
+			ORDER BY t.created_at, t.task_id`, contract.RunnableWrite, hostID); err != nil {
+			return err
+		}
+		return fill(0)
 	})
 	return out, err
+}
+
+// signalBody is the free text of a task's signal evidence (kind 'signal'; an
+// echo or self-bot 'observation' is never work), oldest first, identical texts
+// folded, joined by a rule line and bounded to contract.MaxRunnableBodyRunes. It
+// is read from the payload already stored with the evidence, so it needs no
+// schema of its own. The text stays untrusted: it is data for the seat's prompt,
+// never an input of any authority decision.
+func (t *tc) signalBody(taskID string) (string, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT payload FROM task_evidence WHERE task_id=? AND kind='signal' ORDER BY evidence_id`, taskID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	const sep = "\n\n---\n\n"
+	var b strings.Builder
+	runes, seen := 0, map[string]bool{}
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			return "", err
+		}
+		var p struct {
+			Body string `json:"body"`
+		}
+		if json.Unmarshal([]byte(payload), &p) != nil {
+			continue
+		}
+		body := strings.TrimSpace(p.Body)
+		if body == "" || seen[body] {
+			continue
+		}
+		seen[body] = true
+		if runes > 0 {
+			body = sep + body
+		}
+		room := contract.MaxRunnableBodyRunes - runes
+		n := utf8.RuneCountInString(body)
+		if n > room {
+			b.WriteString(string([]rune(body)[:room]))
+			b.WriteString(contract.BodyTruncationMarker)
+			return b.String(), nil
+		}
+		runes += n
+		b.WriteString(body)
+	}
+	return b.String(), rows.Err()
 }

@@ -10,6 +10,7 @@
 //	FIXTURE_FILE    file the builder creates (default danger.txt when the prompt mentions danger, else plain.txt)
 //	FIXTURE_CONTENT contents of that file (default "built by the fixture builder")
 //	FIXTURE_REVIEW  clean (default) | defects | defects_once | defects_once_each (defects the first time EACH seat reviews, clean after) | none | fail
+//	FIXTURE_ECHO    1: a read-only seat first echoes its whole prompt the way a CLI prints its "user" turn (header, "user", the prompt, "codex") before it answers
 //	FIXTURE_SEAT    the seat id, set by the test driver (defects_once_each)
 //	FIXTURE_SLEEP   duration of slowcommit / hang
 //	FIXTURE_PIDFILE where hang records "<pid> <grandchild pid>"
@@ -126,6 +127,9 @@ func builder(args []string, prompt string) {
 }
 
 func readOnly(prompt string) {
+	if os.Getenv("FIXTURE_ECHO") == "1" {
+		fmt.Printf("OpenAI Codex v0.146.1 (research preview)\n--------\nworkdir: /tmp/x\n--------\nuser\n%s\ncodex\n", prompt)
+	}
 	switch {
 	case strings.Contains(prompt, "read-only scout"):
 		fmt.Println("scout: looked at the repository")

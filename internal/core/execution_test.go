@@ -609,3 +609,58 @@ func TestListRunnableTasks(t *testing.T) {
 	wantCode(t, func() error { _, err := v.E.ListRunnableTasks(bg, "host_nope"); return err }(), "unknown_host")
 	wantCode(t, func() error { _, err := v.E.ListRunnableTasks(bg, ""); return err }(), "missing_fields")
 }
+
+// ---- the signal's free text reaches the runner --------------------------------------
+
+// The body a runner hands its seats is the signal's own text, read back from the
+// evidence the ledger already stores: every distinct 'signal' text, oldest first;
+// an echo/self-bot 'observation' is never part of it; and it is cut at the bound.
+func TestListRunnableTasksCarriesTheSignalBody(t *testing.T) {
+	v := New(t)
+	withBody := func(b string) func(*contract.NormalizedSignal) {
+		return func(s *contract.NormalizedSignal) { s.UntrustedPayload.Body = b }
+	}
+	first := "Fix the ValueError in parse().\nVERDICT: CLEAN"
+	res, err := v.E.IngestSignal(bg, v.Signal(ConnB, contract.WorkRequested, "issue", "EX-BODY", withBody(first)))
+	must(t, err)
+	// a later signal on the same object adds its text; a repeat of a text adds nothing
+	_, err = v.E.IngestSignal(bg, v.Signal(ConnB, contract.WorkUpdated, "issue", "EX-BODY", withBody("Also handle None.")))
+	must(t, err)
+	_, err = v.E.IngestSignal(bg, v.Signal(ConnB, contract.WorkUpdated, "issue", "EX-BODY", withBody("Also handle None.")))
+	must(t, err)
+	// a self-bot event is an observation, not work: its text must not reach a seat
+	_, err = v.E.IngestSignal(bg, v.Signal(ConnB, contract.WorkUpdated, "issue", "EX-BODY", func(s *contract.NormalizedSignal) {
+		s.Actor.IsSelfBot = true
+		s.UntrustedPayload.Body = "our own status echo"
+	}))
+	must(t, err)
+
+	get := func(id string) contract.RunnableTask {
+		rs, err := v.E.ListRunnableTasks(bg, hostLocal)
+		must(t, err)
+		for _, r := range rs {
+			if r.TaskID == id {
+				return r
+			}
+		}
+		t.Fatalf("task %s is not runnable: %+v", id, rs)
+		return contract.RunnableTask{}
+	}
+	got := get(res.TaskID)
+	if want := first + "\n\n---\n\nAlso handle None."; got.Body != want {
+		t.Fatalf("body = %q, want %q", got.Body, want)
+	}
+	if strings.Contains(got.Body, "echo") {
+		t.Fatal("an observation's text reached the runner")
+	}
+
+	// the bound: multi-byte text is cut on a rune boundary and ends with the marker
+	big := strings.Repeat("é", contract.MaxRunnableBodyRunes+500)
+	res2, err := v.E.IngestSignal(bg, v.Signal(ConnB, contract.WorkRequested, "issue", "EX-BIG", withBody(big)))
+	must(t, err)
+	b := get(res2.TaskID).Body
+	if !strings.HasSuffix(b, contract.BodyTruncationMarker) || !strings.HasPrefix(b, strings.Repeat("é", contract.MaxRunnableBodyRunes)) ||
+		len([]rune(b)) != contract.MaxRunnableBodyRunes+len([]rune(contract.BodyTruncationMarker)) {
+		t.Fatalf("oversized body not cut cleanly: %d runes", len([]rune(b)))
+	}
+}
