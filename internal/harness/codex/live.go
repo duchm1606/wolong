@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -234,7 +235,8 @@ func (l *Live) args(spec harness.SeatSpec, workdir, lastMessageFile string) ([]s
 // as the process has ended and the message has been read.
 type lastMessageSession struct {
 	*proc.Session
-	dir, file string
+	dir, file   string
+	outputLimit int
 
 	once sync.Once
 	last string // the last message, read once the process ended
@@ -242,11 +244,32 @@ type lastMessageSession struct {
 
 var _ harness.Session = (*lastMessageSession)(nil)
 
+func readFileTail(path string, limit int) ([]byte, error) {
+	if limit <= 0 {
+		limit = proc.DefaultOutputLimit
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() > int64(limit) {
+		if _, err := f.Seek(-int64(limit), io.SeekEnd); err != nil {
+			return nil, err
+		}
+	}
+	return io.ReadAll(io.LimitReader(f, int64(limit)))
+}
+
 // collect reads the last message and removes its directory. It is called once
 // the process has ended, and is idempotent.
 func (s *lastMessageSession) collect() {
 	s.once.Do(func() {
-		if b, err := os.ReadFile(s.file); err == nil {
+		if b, err := readFileTail(s.file, s.outputLimit); err == nil {
 			s.last = strings.TrimSpace(string(b))
 		}
 		_ = os.RemoveAll(s.dir)
@@ -358,7 +381,7 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 		_ = os.RemoveAll(msgDir)
 		return harness.Seat{}, fmt.Errorf("codex live: %w", err)
 	}
-	ls := &lastMessageSession{Session: sess, dir: msgDir, file: msgFile}
+	ls := &lastMessageSession{Session: sess, dir: msgDir, file: msgFile, outputLimit: l.cfg.OutputLimit}
 	go func() { // nobody may ever call Wait/Output: the directory still goes
 		_ = sess.Wait(context.Background())
 		ls.collect()

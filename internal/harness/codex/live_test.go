@@ -490,6 +490,29 @@ func TestOutputIsTheLastMessageWhenCodexWroteOne(t *testing.T) {
 	}
 }
 
+func TestLastMessageFileReadIsBoundedKeepingTheTail(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	w := gitWorktree(t)
+	const limit = 256
+	verdict := "VERDICT: CLEAN bounded tail"
+	payload := "BEGIN-SENTINEL\n" + strings.Repeat("x", limit*4) + "\n" + verdict + "\n"
+	bin, _ := scripted(t, payload, true)
+	d := codex.NewLive(codex.LiveConfig{BinaryPath: bin, Grace: 200 * time.Millisecond, OutputLimit: limit})
+	seat := launch(t, d, harness.SeatSpec{Workdir: w, Authority: harness.Authority{ReadOnly: true}, Prompt: "review this"})
+
+	got := seat.Session.Output()
+	if len(got) > limit {
+		t.Fatalf("output length = %d, want at most the configured %d bytes", len(got), limit)
+	}
+	if !strings.HasSuffix(got, verdict) {
+		t.Fatalf("output tail = %q, want trailing verdict %q", got, verdict)
+	}
+	if strings.Contains(got, "BEGIN-SENTINEL") {
+		t.Fatalf("output kept discarded leading bytes: %q", got)
+	}
+}
+
 func TestOutputFallsBackToTheTranscriptWhenNoLastMessageWasWritten(t *testing.T) {
 	for name, write := range map[string]bool{"no file": false, "empty file": true} {
 		t.Run(name, func(t *testing.T) {
