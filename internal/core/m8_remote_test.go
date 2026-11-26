@@ -521,3 +521,36 @@ func TestDispatchHostSelection(t *testing.T) {
 		t.Fatalf("an avoided host with room is still used when nothing else has: %s", s5.HostID)
 	}
 }
+
+// The home host frees a remote seat by name when it no longer knows the slot id
+// (a restart, a dispatch refused with seat_already_placed).
+func TestReleaseHostTaskSeatByName(t *testing.T) {
+	v := New(t)
+	id := verifierSetup(t, v, "RL-3")
+	remoteHost(t, v, hostB, 4, readOnlyCaps)
+	remoteHost(t, v, hostC, 4, readOnlyCaps)
+	slot := dispatchVerifier(t, v, id)
+	if slot.HostID != hostB {
+		t.Fatalf("fixture: %s", slot.HostID)
+	}
+	active := func() int {
+		return v.Count(`SELECT COUNT(*) FROM seat_slots WHERE slot_id=? AND state='active'`, slot.SlotID)
+	}
+
+	wantCode(t, v.E.ReleaseHostTaskSeat(bg, hostC, id, "verifier"), "slot_not_owned")
+	if active() != 1 {
+		t.Fatal("another host released a seat of a task it neither owns nor runs")
+	}
+	wantCode(t, v.E.ReleaseHostTaskSeat(bg, hostLocal, id, "lead"), "lead_slot_not_releasable")
+	wantCode(t, v.E.ReleaseHostTaskSeat(bg, hostLocal, "", "verifier"), "missing_fields")
+	must(t, v.E.ReleaseHostTaskSeat(bg, hostLocal, id, "verifier"))
+	if active() != 0 {
+		t.Fatal("the home host could not release the seat by name")
+	}
+	must(t, v.E.ReleaseHostTaskSeat(bg, hostLocal, id, "verifier")) // already free: a no-op
+	must(t, v.E.ReleaseHostTaskSeat(bg, hostLocal, id, "no_such_seat"))
+	// the seat can be placed again
+	if again := dispatchVerifier(t, v, id); again.SlotID == slot.SlotID {
+		t.Fatal("the released slot was reused")
+	}
+}

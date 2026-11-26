@@ -629,7 +629,9 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 		return fail(err)
 	}
 	if len(opts.hostTokens) > 0 {
-		hostTokens = withRemoteHostTokens(hostTokens, opts.hostTokens)
+		if hostTokens, err = withRemoteHostTokens(hostTokens, opts.hostTokens); err != nil {
+			return fail(err)
+		}
 	}
 	if err := engine.RegisterHost(ctx, localHostID, "local isolated host", 4, 8); err != nil {
 		return fail(err)

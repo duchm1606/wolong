@@ -34,6 +34,9 @@ type CoreClient interface {
 	DispatchReadOnlySeat(ctx context.Context, req contract.SeatDispatchRequest) (contract.SeatSlot, error)
 	// ReleaseSeat frees a seat's slot (a no-op when it is already free).
 	ReleaseSeat(ctx context.Context, slotID string) error
+	// ReleaseTaskSeat frees the active read-only seat (task, seat) wherever it was
+	// placed, for a home host that does not know its slot id (a no-op when free).
+	ReleaseTaskSeat(ctx context.Context, taskID, seatID string) error
 	// ReleaseReadOnlySlots frees every read-only slot this host still holds and counts them.
 	ReleaseReadOnlySlots(ctx context.Context) (int, error)
 	// AdmitSeat applies the Harness Enforcement Ceiling and the write gate to a seat.

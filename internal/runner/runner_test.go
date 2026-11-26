@@ -549,7 +549,8 @@ func TestReadOnlyScoutRunsForATaskAwaitingItsStartGate(t *testing.T) {
 		t.Fatalf("scout read_only = %q", got)
 	}
 	ls := g.checker.launched()
-	if len(ls) != 1 || !ls[0].Authority.ReadOnly || ls[0].SeatID != "scout" || ls[0].Workdir != g.repo {
+	// pinned: it reads a detached checkout of that commit, not the source repository itself
+	if slot := g.str(`SELECT slot_id FROM seat_slots WHERE task_id=? AND seat_id='scout'`, task); len(ls) != 1 || !ls[0].Authority.ReadOnly || ls[0].SeatID != "scout" || ls[0].Workdir != filepath.Join(g.root, "_snapshots", slot) {
 		t.Fatalf("scout launch: %+v", ls)
 	}
 	var lines []string

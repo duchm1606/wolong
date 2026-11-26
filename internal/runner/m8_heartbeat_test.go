@@ -2,16 +2,19 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/core"
+	"github.com/duchoang/wolong/internal/harness"
 	"github.com/duchoang/wolong/internal/runner/inproc"
 )
 
@@ -185,5 +188,49 @@ func TestFunnelBoundsMatchCore(t *testing.T) {
 	sort.Strings(got)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("reserved choice ids: runner %v, Core %v", got, want)
+	}
+}
+
+// releaseFails is a client whose seat releases always fail, and counts them.
+type releaseFails struct {
+	CoreClient
+	seats []contract.PlacedSeat
+	calls int
+	mu    sync.Mutex
+}
+
+func (c *releaseFails) ListPlacedSeats(context.Context) ([]contract.PlacedSeat, error) {
+	return c.seats, nil
+}
+func (c *releaseFails) ReleaseReadOnlySlots(context.Context) (int, error) { return 0, nil }
+func (c *releaseFails) ReleaseSeat(context.Context, string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	return errors.New("core unreachable")
+}
+func (c *releaseFails) count() int { c.mu.Lock(); defer c.mu.Unlock(); return c.calls }
+
+// A release that keeps failing is retried after a cool-down, not on every poll.
+func TestFailedReleaseOfAFinishedSeatIsNotRetriedOnEveryPoll(t *testing.T) {
+	seat := contract.PlacedSeat{SlotID: "slot_done", TaskID: "task_x", SeatID: "verifier-1", SnapshotRef: strings.Repeat("a", 40)}
+	cl := &releaseFails{seats: []contract.PlacedSeat{seat}}
+	r, err := New(Config{Core: cl, Registry: harness.NewRegistry(), HostID: "h", Repo: "/r", WorkspaceRoot: "/w", VerifyCmd: "true", Interval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	r.markRan(seat.SlotID) // it ran and recorded its verdict; only the release is owed
+	ctx := context.Background()
+	for i := 0; i < 6; i++ {
+		if err := r.pickPlaced(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.WaitIdle(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := cl.count(); n != 1 {
+		t.Fatalf("%d release attempts over 6 polls: a failing release spins every tick", n)
 	}
 }

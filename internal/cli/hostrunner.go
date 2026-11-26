@@ -45,7 +45,7 @@ func runHostRunner(args []string, globals globalOptions, stdout, stderr io.Write
 	defaultAPI, _ := connectionDefaults(globalOptions{api: globals.api})
 	apiURL := fs.String("api", defaultAPI, "base URL of Core's API (default $WOLONG_API, else "+defaultAPIURL+")")
 	hostID := fs.String("host-id", "", "the host this runner provides compute for (registered by an operator with `wolong host register`)")
-	hostToken := fs.String("host-token", os.Getenv(hostTokenEnv), "the credential bound to --host-id (default $"+hostTokenEnv+"; never $WOLONG_TOKEN)")
+	hostToken := fs.String("host-token", "", "the credential bound to --host-id (default: the value of $"+hostTokenEnv+", read after parsing so it is never echoed; never $WOLONG_TOKEN)")
 	heartbeat := fs.Duration("heartbeat-interval", defaultHostHeartbeatInterval, "how often the host heartbeats to Core (it must be shorter than Core's --heartbeat-timeout)")
 	workspaceRoot := fs.String("workspace-root", "", "directory the task worktrees and the read-only seats' snapshots are created under (required)")
 	var ho harnessOptions
@@ -58,6 +58,9 @@ func runHostRunner(args []string, globals globalOptions, stdout, stderr io.Write
 			return 0
 		}
 		return 2
+	}
+	if *hostToken == "" {
+		*hostToken = os.Getenv(hostTokenEnv)
 	}
 	switch {
 	case len(positional) != 0:

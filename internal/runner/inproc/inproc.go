@@ -68,6 +68,10 @@ func (c *Client) ReleaseSeat(ctx context.Context, slotID string) error {
 	return wire(c.e.ReleaseHostSeat(ctx, c.host, slotID))
 }
 
+func (c *Client) ReleaseTaskSeat(ctx context.Context, taskID, seatID string) error {
+	return wire(c.e.ReleaseHostTaskSeat(ctx, c.host, taskID, seatID))
+}
+
 func (c *Client) ReleaseReadOnlySlots(ctx context.Context) (int, error) {
 	n, err := c.e.ReleaseHostReadOnlySlots(ctx, c.host)
 	return n, wire(err)

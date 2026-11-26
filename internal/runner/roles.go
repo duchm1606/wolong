@@ -75,30 +75,14 @@ func (r *Runner) scout(ctx context.Context, t contract.RunnableTask, key string)
 		r.logf("scout %s: placed on host %s (pinned at %s)", t.TaskID, slot.HostID, short(head))
 		return
 	}
-	defer func() {
-		r.markRan(slot.SlotID)
-		c, cancel := bg()
-		defer cancel()
-		if err := r.cfg.Core.ReleaseSeat(c, slot.SlotID); err != nil {
-			r.logf("scout %s: release slot: %v", t.TaskID, err)
-		}
-	}()
-	say("started", fmt.Sprintf("read-only scout on %s at %s", route.DriverID, short(head)))
-	prompt := scoutPrompt(t, head) + scoutBaseNote(proj.wt.BaseBranch)
-	out, err := r.runSeat(ctx, route, harness.SeatSpec{
-		SeatID: contract.ScoutSeatID, TaskID: t.TaskID, Role: RoleScout, Authority: auth, Workdir: proj.wt.Repo, Prompt: prompt,
-	}, t.LeaseEpoch)
-	switch {
-	case ctx.Err() != nil:
-		return
-	case err != nil:
-		// A scout that did not finish cleanly is not trusted to have said anything.
-		say("failed", "scout ended with an error: "+clip(err.Error(), 200))
-	default:
-		say("finished", "scout finished")
-		// The scout holds no lease: what it reported is a read-only result (epoch 0).
-		r.consumeFunnel(t, 0, contract.ScoutSeatID, out, prompt)
-	}
+	// A scout placed here is run like every placed seat: against a detached checkout
+	// of the commit it is pinned to, whichever host dispatched it. runPlaced records
+	// what it found and releases the slot.
+	r.runPlaced(ctx, contract.PlacedSeat{
+		SlotID: slot.SlotID, TaskID: t.TaskID, ProjectID: t.ProjectID, TaskTitle: t.Title, TaskBody: t.Body, RefKind: t.RefKind, RefID: t.RefID,
+		SeatID: contract.ScoutSeatID, Role: RoleScout, DriverID: route.DriverID, Model: route.Model, Thinking: route.Thinking,
+		LeaseEpoch: slot.LeaseEpoch, SnapshotRef: head,
+	})
 }
 
 // ---- builder -------------------------------------------------------------------
@@ -498,6 +482,16 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
+					// Whatever ends the wait (a verdict, the timeout, a new lease epoch) the
+					// seat is this task's own: free it by name, so a remote host that went
+					// away mid-review cannot keep the seat placed (and the review wedged).
+					defer func() {
+						c, cancel := bg()
+						defer cancel()
+						if err := eng.ReleaseTaskSeat(c, t.TaskID, seatID); err != nil {
+							r.logf("review %s: release %s: %v", t.TaskID, seatID, err)
+						}
+					}()
 					if res, ok := r.awaitRemoteReview(ctx, t, seatID); ok {
 						results <- res
 					}

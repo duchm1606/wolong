@@ -550,3 +550,103 @@ func TestLocalSeatIsNotRunTwiceWhilePollsKeepTicking(t *testing.T) {
 		t.Fatalf("%d verdicts recorded", n)
 	}
 }
+
+// Every scout runs against the commit it is pinned to, in a detached checkout
+// under _snapshots/<slot>, also when the host that dispatched it runs it itself:
+// not in the source repository, whatever its HEAD or working tree are.
+func TestSelfPlacedScoutRunsInAPinnedSnapshot(t *testing.T) {
+	g := newRig(t)
+	probe := filepath.Join(t.TempDir(), "probe")
+	g.checker.set("FIXTURE_PROBE", probe)
+	head := runGit(t, g.repo, "rev-parse", "HEAD")
+	task, _ := g.gatedTask("M8-10")
+
+	g.step(g.scouted(task))
+
+	slot := g.str(`SELECT slot_id FROM seat_slots WHERE task_id=? AND seat_id='scout'`, task)
+	ls := g.checker.launched()
+	if len(ls) != 1 || ls[0].Role != RoleScout || !ls[0].Authority.ReadOnly || ls[0].Workdir != filepath.Join(g.root, "_snapshots", slot) {
+		t.Fatalf("scout launches: %+v (want a seat in %s)", ls, filepath.Join(g.root, "_snapshots", slot))
+	}
+	if probes := probeLines(t, probe); len(probes) != 1 || !strings.Contains(probes[0], "head="+head) {
+		t.Fatalf("the scout did not read the pinned commit %s: %v", head, probes)
+	}
+	if got := g.str(`SELECT snapshot_ref FROM seat_slots WHERE slot_id=?`, slot); got != head {
+		t.Fatalf("slot pinned to %s, want %s", got, head)
+	}
+	if _, err := os.Stat(filepath.Join(g.root, "_snapshots", slot)); err == nil {
+		t.Fatal("the scout's snapshot outlived it")
+	}
+	if got := g.str(`SELECT state FROM seat_slots WHERE slot_id=?`, slot); got != "released" {
+		t.Fatalf("slot state %q", got)
+	}
+}
+
+// dropsReleases is a client whose seat releases never reach Core: the process of a
+// runner that died before it could give its seats back.
+type dropsReleases struct{ CoreClient }
+
+func (dropsReleases) ReleaseSeat(context.Context, string) error { return nil }
+
+// A home runner that restarts while a remote host went away mid-review finds the
+// seat still placed (seat_already_placed). It waits for the verdict, and when the
+// wait runs out it frees that seat by name, so the review is dispatched again and
+// completes instead of being wedged behind a slot nobody will ever answer.
+func TestRestartedHomeRunnerReleasesAStaleRemoteSeatAndTheReviewCompletes(t *testing.T) {
+	g := newRig(t, func(c *Config) { c.Core = dropsReleases{c.Core} })
+	g.rule("risky", "danger*", "builder_verifier")
+	b := g.addRemote("host_z", false, "") // online; its runner is not polling: the seat is never answered
+	task := g.task("M8-11", "danger zone change")
+	ctx := context.Background()
+	staleSlot := func() string {
+		return g.str(`SELECT COALESCE((SELECT slot_id FROM seat_slots WHERE task_id=? AND seat_id='verifier-1' AND host_id='host_z' AND state='active' LIMIT 1),'')`, task)
+	}
+	var stale string
+	deadline := time.Now().Add(60 * time.Second)
+	for stale = staleSlot(); stale == ""; stale = staleSlot() {
+		_ = g.r.Tick(ctx)
+		if time.Now().After(deadline) {
+			t.Fatalf("the verifier was never placed on host_z\n%s", g.log.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	g.r.Close() // the runner dies; its release never reached Core
+	if staleSlot() != stale {
+		t.Fatal("fixture: the slot was released by the dying runner")
+	}
+
+	fresh, err := New(Config{
+		Core: inproc.New(g.env.E, "host_local"), Registry: g.r.cfg.Registry, HostID: "host_local", Repo: g.repo, WorkspaceRoot: g.root,
+		VerifyCmd: "test -f plain.txt -o -f danger.txt -o -f fix-danger.txt", Interval: 10 * time.Millisecond, SeatTimeout: time.Minute,
+		RemoteSeatTimeout: 400 * time.Millisecond, Log: g.log,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	g.r = fresh
+	released := func() bool {
+		return g.str(`SELECT state FROM seat_slots WHERE slot_id=?`, stale) == "released"
+	}
+	deadline = time.Now().Add(60 * time.Second)
+	for !released() {
+		_ = fresh.Tick(ctx)
+		if time.Now().After(deadline) {
+			t.Fatalf("the stale remote seat was never released: the review is wedged\n%s", g.log.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(g.events(task, "seat.activity.review_timeout")) == 0 {
+		t.Fatalf("no review_timeout on the tail: %v", g.events(task, "seat.activity."))
+	}
+
+	// the other host comes up; the review is asked for again and the task completes
+	b.run(t)
+	g.step(func() bool { return g.status(task) == "done" })
+	if n := g.count(`SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND seat_id='verifier-1'`, task); n < 2 {
+		t.Fatalf("the review was not dispatched again (%d slots)", n)
+	}
+	if got := g.str(`SELECT verdict FROM task_reviews WHERE task_id=?`, task); got != "clean" {
+		t.Fatalf("verdict %q", got)
+	}
+}

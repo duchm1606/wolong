@@ -177,7 +177,8 @@ func TestScoutOfAProjectUsesItsRepoAndBaseBranch(t *testing.T) {
 		t.Fatalf("scout pinned to %q, want the release tip %s", got, releaseTip)
 	}
 	ls := g.checker.launched()
-	if len(ls) != 1 || ls[0].Workdir != repoB || !ls[0].Authority.ReadOnly {
+	// the scout reads a detached checkout of the pinned commit of ITS project's repository, not the repository itself
+	if slot := g.str(`SELECT slot_id FROM seat_slots WHERE task_id=? AND seat_id='scout'`, task); len(ls) != 1 || ls[0].Workdir != filepath.Join(g.root, "_snapshots", slot) || !ls[0].Authority.ReadOnly {
 		t.Fatalf("scout launch: %+v", ls)
 	}
 	if !strings.Contains(ls[0].Prompt, "built on branch release") {

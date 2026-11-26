@@ -287,3 +287,62 @@ func TestPlainHTTPBeyondLoopbackIsWarnedAbout(t *testing.T) {
 		}
 	}
 }
+
+// The credential in WOLONG_HOST_TOKEN is never printed: not by -h (flag defaults),
+// and not by an error about some other flag.
+func TestHostRunnerNeverEchoesTheCredentialFromTheEnvironment(t *testing.T) {
+	const secret = "s3cr3t-host-credential-0123456789"
+	t.Setenv("WOLONG_HOST_TOKEN", secret)
+	for name, args := range map[string][]string{
+		"-h":               {"host-runner", "-h"},
+		"--help":           {"runner", "--help"},
+		"an unknown flag":  {"host-runner", "--no-such-flag"},
+		"a bad value":      {"host-runner", "--heartbeat-interval", "soon"},
+		"a missing option": {"host-runner", "--host-id", "host_x"},
+	} {
+		var stdout, stderr bytes.Buffer
+		Run(args, &stdout, &stderr)
+		if strings.Contains(stdout.String(), secret) || strings.Contains(stderr.String(), secret) {
+			t.Errorf("%s printed the credential:\n%s\n%s", name, stdout.String(), stderr.String())
+		}
+	}
+	// and the environment is still honoured when no flag is given
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"host-runner", "--host-id", "host_x", "--workspace-root", t.TempDir()}, &stdout, &stderr)
+	if code != 2 || strings.Contains(stderr.String(), "requires a host credential") {
+		t.Errorf("the credential of the environment was not read: exit %d: %s", code, stderr.String())
+	}
+}
+
+// No credential may speak for two hosts: a remote token that is host_local's (from
+// the token file), or another remote host's, is refused.
+func TestNoCredentialSpeaksForTwoHosts(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "l.db")
+	first, err := prepareDaemon(context.Background(), db, daemonOptions{bootstrap: true, hosts: hostOptionsWithWorkspace(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := readLocalTokenFile(first.tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.close()
+	parts, err := prepareDaemon(context.Background(), db, daemonOptions{bootstrap: true, hosts: hostOptionsWithWorkspace(t), hostTokens: hostTokenFlag{"host_x": local.Host.Token}})
+	if err == nil || !strings.Contains(err.Error(), "host_local") {
+		if parts != nil {
+			parts.close()
+		}
+		t.Fatalf("host_local's own token accepted for host_x: %v", err)
+	}
+	if _, err := withRemoteHostTokens(map[string][]string{"tok": {"host_a"}}, map[string]string{"host_b": "tok"}); err == nil {
+		t.Error("a token bound to host_a was bound to host_b as well")
+	}
+	if got, err := withRemoteHostTokens(map[string][]string{"tok": {"host_a"}}, map[string]string{"host_b": "other"}); err != nil || len(got) != 2 || got["tok"][0] != "host_a" {
+		t.Errorf("distinct credentials: %v %v", got, err)
+	}
+	// on the command line, through the daemon's own flags
+	other := "token-of-another-host-0123456789a"
+	if code, stderr := serveExit(t, "--host-token", "host_x="+other, "--host-token", "host_y="+other); code != 2 || !strings.Contains(stderr, "the same credential") {
+		t.Errorf("one token for two hosts on the command line: exit %d %q", code, stderr)
+	}
+}

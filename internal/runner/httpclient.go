@@ -151,6 +151,10 @@ func (c *HTTPClient) ReleaseSeat(ctx context.Context, slotID string) error {
 	return c.do(ctx, http.MethodPost, "/seats/"+url.PathEscape(slotID)+"/release", nil, nil, nil)
 }
 
+func (c *HTTPClient) ReleaseTaskSeat(ctx context.Context, taskID, seatID string) error {
+	return c.do(ctx, http.MethodPost, "/tasks/"+url.PathEscape(taskID)+"/seats/"+url.PathEscape(seatID)+"/release", nil, nil, nil)
+}
+
 func (c *HTTPClient) ReleaseReadOnlySlots(ctx context.Context) (int, error) {
 	var out contract.ReleaseSeatsResponse
 	err := c.do(ctx, http.MethodPost, "/seats/release-read-only", nil, nil, &out)

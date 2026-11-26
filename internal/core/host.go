@@ -649,7 +649,23 @@ func (e *Engine) releaseSeat(ctx context.Context, hostID, slotID string) error {
 	if slotID == "" {
 		return invalid("missing_fields", "slotId is required")
 	}
+	return e.releaseSlot(ctx, hostID, "", "", slotID)
+}
+
+// releaseSlot releases one read-only slot, named either by slotID or by the
+// (taskID, seatID) it is active under (slotID ""). A seat that holds no active slot
+// is a no-op in the second form: it is already free.
+func (e *Engine) releaseSlot(ctx context.Context, hostID, taskID, seatID, slotID string) error {
 	return e.run(ctx, func(t *tc) error {
+		if slotID == "" {
+			err := t.tx.QueryRowContext(t.ctx, `SELECT slot_id FROM seat_slots WHERE task_id=? AND seat_id=? AND state='active'`, taskID, seatID).Scan(&slotID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
 		var task, project, state, seat, slotHost, home string
 		err := t.tx.QueryRowContext(t.ctx, `SELECT s.task_id, t.project_id, s.state, s.seat_id, s.host_id, t.home_host_id FROM seat_slots s JOIN tasks t ON t.task_id=s.task_id WHERE s.slot_id=?`, slotID).Scan(&task, &project, &state, &seat, &slotHost, &home)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -683,6 +699,23 @@ func (e *Engine) releaseSeat(ctx context.Context, hostID, slotID string) error {
 		_, err = t.schedule()
 		return err
 	})
+}
+
+// ReleaseHostTaskSeat releases the active read-only seat (taskID, seatID) on
+// behalf of hostID, under the same ownership rule as ReleaseHostSeat (the host
+// holding the slot, or the task's home host): it is how a home host
+// that lost track of the slot id (a restart, a dispatch refused with
+// seat_already_placed) frees a seat whose remote host went away. A seat that
+// holds no active slot is already free (a no-op); the Lead slot is never
+// releasable this way.
+func (e *Engine) ReleaseHostTaskSeat(ctx context.Context, hostID, taskID, seatID string) error {
+	if hostID == "" || taskID == "" || seatID == "" {
+		return invalid("missing_fields", "hostId, taskId and seatId are required")
+	}
+	if seatID == "lead" {
+		return invalid("lead_slot_not_releasable", "the Lead slot follows the task's state (park, stop, archive); it is not released directly")
+	}
+	return e.releaseSlot(ctx, hostID, taskID, seatID, "")
 }
 
 // ReleaseHostSeat is ReleaseSeat on behalf of the host hostID, which may release

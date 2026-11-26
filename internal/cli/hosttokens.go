@@ -153,13 +153,24 @@ func mergeHostTokens(flagged, fromFile hostTokenFlag) (hostTokenFlag, error) {
 
 // withRemoteHostTokens adds the remote hosts' credentials (hostId -> token) to
 // the credential set of the API (token -> hostIds).
-func withRemoteHostTokens(have map[string][]string, remote map[string]string) map[string][]string {
+// A remote credential that is already some host's (host_local's, from the token
+// file) is refused: one credential never speaks for two hosts.
+func withRemoteHostTokens(have map[string][]string, remote map[string]string) (map[string][]string, error) {
 	out := make(map[string][]string, len(have)+len(remote))
 	for tok, ids := range have {
 		out[tok] = ids
 	}
-	for id, tok := range remote {
-		out[tok] = append(out[tok], id)
+	ids := make([]string, 0, len(remote))
+	for id := range remote {
+		ids = append(ids, id)
 	}
-	return out
+	sort.Strings(ids)
+	for _, id := range ids {
+		tok := remote[id]
+		if owners, taken := out[tok]; taken {
+			return nil, fmt.Errorf("the credential of host %q is already the credential of host %s: no credential may speak for two hosts", id, strings.Join(owners, ","))
+		}
+		out[tok] = []string{id}
+	}
+	return out, nil
 }

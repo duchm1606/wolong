@@ -88,6 +88,11 @@ func (s *Server) registerHostRoutes(mux *http.ServeMux) {
 		err := s.engine.ReleaseHostSeat(r.Context(), host, r.PathValue("slotId"))
 		return contract.AckResponse{Recorded: err == nil}, err
 	})))
+	// The home host of a task frees one of its seats by name when it no longer knows the slot id.
+	mux.HandleFunc("POST /v1/hosts/{hostId}/tasks/{taskId}/seats/{seatId}/release", h(hostRead(s, func(r *http.Request, host string) (contract.AckResponse, error) {
+		err := s.engine.ReleaseHostTaskSeat(r.Context(), host, r.PathValue("taskId"), r.PathValue("seatId"))
+		return contract.AckResponse{Recorded: err == nil}, err
+	})))
 	mux.HandleFunc("POST /v1/hosts/{hostId}/seats/admit", h(hostCall(s, func(r *http.Request, host string, req contract.SeatAdmitRequest) (contract.SeatAdmitResponse, error) {
 		err := s.engine.AdmitHostSeat(r.Context(), host, req.TaskID, req.DriverID, harness.Authority{
 			ReadOnly: req.Authority.ReadOnly, WriteScope: req.Authority.WriteScope, ToolAllowlist: req.Authority.ToolAllowlist})

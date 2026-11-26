@@ -99,9 +99,17 @@ func (r *Runner) pickPlaced(ctx context.Context) error {
 		switch {
 		case r.claimed(s.TaskID, s.SeatID) || r.coolingDown(key):
 		case r.wasRan(s.SlotID):
-			// Done, but the slot is still listed: the release did not land. Only the release is owed.
+			// Done, but the slot is still listed: the release did not land. Only the
+			// release is owed, retried after a cool-down, not on every poll.
 			s := s
-			r.start("release:"+s.SlotID, s.TaskID, kindPlaced, s.LeaseEpoch, func(jctx context.Context) { r.releaseSlot(s) })
+			rk := "release:" + s.SlotID
+			if !r.coolingDown(rk) {
+				r.start(rk, s.TaskID, kindPlaced, s.LeaseEpoch, func(jctx context.Context) {
+					if r.releaseSlot(s) != nil {
+						r.cooldown(rk)
+					}
+				})
+			}
 		default:
 			s := s
 			r.start(key, s.TaskID, kindPlaced, s.LeaseEpoch, func(jctx context.Context) { r.runPlaced(jctx, s) })
@@ -110,12 +118,14 @@ func (r *Runner) pickPlaced(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runner) releaseSlot(s contract.PlacedSeat) {
+func (r *Runner) releaseSlot(s contract.PlacedSeat) error {
 	c, cancel := bg()
 	defer cancel()
-	if err := r.cfg.Core.ReleaseSeat(c, s.SlotID); err != nil {
+	err := r.cfg.Core.ReleaseSeat(c, s.SlotID)
+	if err != nil {
 		r.logf("seat %s of task %s: release slot %s: %v", s.SeatID, s.TaskID, s.SlotID, err)
 	}
+	return err
 }
 
 // placedRole is the part a placed seat plays: what the dispatcher said, else
@@ -153,7 +163,7 @@ func (r *Runner) runPlaced(ctx context.Context, s contract.PlacedSeat) {
 	retry := false // a result that could not reach Core is kept for the next attempt: the slot stays held
 	defer func() {
 		if !retry {
-			r.releaseSlot(s)
+			_ = r.releaseSlot(s)
 		}
 	}()
 

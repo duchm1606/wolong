@@ -211,6 +211,16 @@ func TestM8HostRunnerSurfaceEndToEnd(t *testing.T) {
 		t.Fatal("slot not released")
 	}
 
+	// release by name: the home host frees a seat of its task without its slot id; another host may not
+	var byName contract.SeatSlot
+	r.ok("POST", local+"/seats/dispatch", m8LocalToken, contract.SeatDispatchRequest{TaskID: task, SeatID: "verifier", DriverID: m8Driver, SnapshotRef: "sha1", AvoidHostID: "host_local"}, &byName)
+	named := "/tasks/" + task + "/seats/verifier/release"
+	r.refused("POST", c+named, m8CToken, nil, 403, "denied", "slot_not_owned")
+	r.ok("POST", local+named, m8LocalToken, nil, &ack)
+	if !ack.Recorded || r.env.Count(`SELECT COUNT(*) FROM seat_slots WHERE slot_id=? AND state='released'`, byName.SlotID) != 1 {
+		t.Fatal("seat not released by name")
+	}
+	r.ok("POST", local+named, m8LocalToken, nil, &ack) // already free: a no-op
 	// complete: driven by the ledger's verdicts
 	r.ok("POST", local+"/complete", m8LocalToken, contract.CompleteTaskRequest{TaskID: task, LeaseEpoch: 1}, nil)
 	if got := r.env.Str(`SELECT status FROM tasks WHERE task_id=?`, task); got != "done" {
@@ -289,6 +299,7 @@ func m8HostRoutes(h string) []m8Route {
 		{"POST", p + "/seats/dispatch", contract.SeatDispatchRequest{TaskID: "t", SeatID: "s", DriverID: "d", SnapshotRef: "x"}},
 		{"POST", p + "/seats/release-read-only", nil},
 		{"POST", p + "/seats/slot_x/release", nil},
+		{"POST", p + "/tasks/t/seats/s/release", nil},
 		{"POST", p + "/seats/admit", contract.SeatAdmitRequest{TaskID: "t", DriverID: "d"}},
 		{"POST", p + "/lead/acquire", contract.LeadAcquireRequest{TaskID: "t", LeaseEpoch: 1}},
 		{"POST", p + "/activity", contract.SeatActivityRequest{TaskID: "t", SeatID: "s", Kind: "note"}},
