@@ -126,6 +126,26 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		r.cooldown(key)
 		return
 	}
+	// A Lead whose commit awaited review yielded its slot; a fix cycle takes it back.
+	if err := eng.AcquireLeadSlot(ctx, host, epoch, t.TaskID); err != nil {
+		if noCapacity(err) {
+			r.mu.Lock()
+			st := r.stateOf(t.TaskID, epoch)
+			first := !st.buildWaiting
+			st.buildWaiting = true
+			r.mu.Unlock()
+			if first {
+				say("build_waiting", "no free seat slot for the builder yet: it starts as soon as one frees up")
+			}
+			r.cooldown(key)
+			return
+		}
+		r.abortOrCool(err, "build "+t.TaskID+": lead slot", key)
+		return
+	}
+	r.mu.Lock()
+	r.stateOf(t.TaskID, epoch).buildWaiting = false
+	r.mu.Unlock()
 	if err := eng.AdmitSeat(ctx, t.TaskID, route.DriverID, auth); err != nil {
 		say("admission_refused", clip(err.Error(), 200))
 		r.abortOrCool(err, "build "+t.TaskID+": admit", key)
@@ -158,6 +178,29 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		r.logf("build %s: %v", t.TaskID, err)
 		r.cooldown(key)
 		return
+	}
+	if head == before {
+		// The seat's sandbox may keep git read-only for a linked worktree, so it
+		// can edit files but not commit them. Whatever it left is committed here, by
+		// the runner, outside the sandbox; the commit is then verified like any other.
+		dirty, err := wt.Dirty(ctx)
+		if err != nil {
+			r.logf("build %s: %v", t.TaskID, err)
+			r.cooldown(key)
+			return
+		}
+		if dirty {
+			sha, err := wt.CommitPending(ctx, fmt.Sprintf("wolong: changes of task %s (committed by the runner)", t.TaskID))
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				r.failCycle(t, "build", FamilyCommitFailed, "the runner could not commit the builder's changes: "+clip(err.Error(), 240))
+				return
+			}
+			head = sha
+			say("committed", fmt.Sprintf("builder left its changes uncommitted; the runner committed them as %s", short(head)))
+		}
 	}
 	if head == before {
 		r.failCycle(t, "build", FamilyNoCommit, "builder ended without making a new commit")
@@ -200,8 +243,23 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		r.cooldown(key)
 		return
 	}
+	policy, err := eng.EffectivePolicy(ctx)
+	if err != nil {
+		r.abortOrCool(err, "build "+t.TaskID+": policy", key)
+		return
+	}
+	var markers []string
+	if configured := ConfiguredMarkers(policy.BlastRadiusRules); len(configured) > 0 {
+		diff, truncated, err := wt.DiffText(ctx, base)
+		if err != nil {
+			r.logf("build %s: %v", t.TaskID, err)
+			r.cooldown(key)
+			return
+		}
+		markers = MatchMarkers(configured, paths, diff, truncated)
+	}
 	eval, err := eng.RecordCompletionFacts(ctx, host, epoch, t.TaskID, contract.CompletionFacts{
-		SeatID: contract.LeadSeatID, Branch: wt.Branch, CommitSHA: head, ChangedPaths: paths,
+		SeatID: contract.LeadSeatID, Branch: wt.Branch, CommitSHA: head, ChangedPaths: paths, Markers: markers,
 		VerifyCmd: r.cfg.VerifyCmd, VerifyExitCode: vr.ExitCode, VerifyOutputDigest: vr.Digest,
 	})
 	if err != nil {
@@ -252,19 +310,29 @@ func (r *Runner) failCycle(t contract.RunnableTask, phase, family, summary strin
 	st.lastFail = family + ": " + summary
 	st.failures++
 	capped := st.failures >= maxBuildFailures && !escalated
-	if capped {
-		st.gaveUp = true
-	}
 	if escalated {
 		st.failures = 0
 	}
 	r.mu.Unlock()
-	switch {
-	case escalated:
+	if escalated {
 		say("escalated", fmt.Sprintf("stuck loop (%s): task parked, decision %s needs a ruling", family, decisionID))
-	case capped:
-		say("gave_up", fmt.Sprintf("%d failed builder cycles at this lease: the runner stops retrying until restarted", maxBuildFailures))
+		return
 	}
+	if !capped {
+		return
+	}
+	// Alternating failure families never trip the 2-cycle breaker, so the runner
+	// escalates durably itself: the task parks on a needs_decision and its Lead
+	// slot is released, instead of an idle task holding quota forever.
+	id, err := r.cfg.Engine.EscalateExhaustedRetries(c, r.cfg.HostID, t.LeaseEpoch, t.TaskID, maxBuildFailures, family+": "+summary)
+	if err != nil {
+		r.abortOrCool(err, "escalation of "+t.TaskID, "task:"+t.TaskID)
+		return
+	}
+	r.mu.Lock()
+	r.stateOf(t.TaskID, t.LeaseEpoch).failures = 0
+	r.mu.Unlock()
+	say("escalated", fmt.Sprintf("%d failed builder cycles without converging: task parked, decision %s needs a ruling", maxBuildFailures, id))
 }
 
 // complete asks Core to accept the task. Core itself refuses unless the ledger
@@ -339,7 +407,7 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 		if done {
 			continue
 		}
-		route, independent, err := resolveRoute(r.cfg.Registry, routing, role, auth, avoid)
+		route, independent, err := resolveSeatRoute(r.cfg.Registry, routing, role, auth, avoid, i)
 		if err != nil {
 			r.say(t.TaskID, seatID, "no_route", err.Error())
 			r.cooldown(key)
@@ -350,12 +418,21 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 			switch {
 			case noCapacity(err):
 				waiting = true
-				r.say(t.TaskID, seatID, "review_waiting", fmt.Sprintf("no free seat slot for %s: the evidence floor still needs %d independent review(s), it is not lowered", seatID, n))
+				r.mu.Lock()
+				first := st.reviewWaitCommit != commit
+				st.reviewWaitCommit = commit
+				r.mu.Unlock()
+				if first { // a state transition, not every retry
+					r.say(t.TaskID, seatID, "review_waiting", fmt.Sprintf("no free seat slot for %s: the evidence floor still needs %d independent review(s), it is not lowered", seatID, n))
+				}
 			default:
 				r.abortOrCool(err, "review "+t.TaskID+": dispatch", key)
 			}
 			break
 		}
+		r.mu.Lock()
+		st.reviewWaitCommit = "" // seated: the next wait is a new transition
+		r.mu.Unlock()
 		if slot.HostID != r.cfg.HostID {
 			r.say(t.TaskID, seatID, "placed_elsewhere", "reviewer was placed on host "+slot.HostID+"; this runner serves "+r.cfg.HostID)
 			c, cancel := bg()
@@ -373,7 +450,7 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 					r.logf("review %s: release %s: %v", t.TaskID, slot.SlotID, err)
 				}
 			}()
-			if res, ok := r.reviewSeat(ctx, t, wt, role, seatID, route, independent, avoid); ok {
+			if res, ok := r.reviewSeat(ctx, t, wt, role, seatID, i, n, route, independent, avoid); ok {
 				results <- res
 			}
 		}()
@@ -396,7 +473,7 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 	}
 }
 
-func (r *Runner) reviewSeat(ctx context.Context, t contract.RunnableTask, wt Worktree, role, seatID string, route Route, independent bool, avoid *Route) (reviewResult, bool) {
+func (r *Runner) reviewSeat(ctx context.Context, t contract.RunnableTask, wt Worktree, role, seatID string, index, total int, route Route, independent bool, avoid *Route) (reviewResult, bool) {
 	epoch, commit := t.LeaseEpoch, t.CommitSHA
 	say := r.emitter(t.TaskID, seatID)
 	how := "a different harness from the builder"
@@ -407,7 +484,7 @@ func (r *Runner) reviewSeat(ctx context.Context, t contract.RunnableTask, wt Wor
 	}
 	say("started", fmt.Sprintf("%s reviews commit %s on %s (%s)", seatID, short(commit), route.DriverID, how))
 	out, err := r.runSeat(ctx, route, harness.SeatSpec{
-		SeatID: seatID, TaskID: t.TaskID, Role: role, Authority: harness.Authority{ReadOnly: true}, Workdir: wt.Path, Prompt: reviewPrompt(t, wt, commit),
+		SeatID: seatID, TaskID: t.TaskID, Role: role, Authority: harness.Authority{ReadOnly: true}, Workdir: wt.Path, Prompt: reviewPrompt(t, wt, commit, index, total),
 	}, epoch)
 	if ctx.Err() != nil {
 		return reviewResult{}, false
@@ -477,10 +554,11 @@ func parseVerdict(out string, runErr error) (contract.ReviewVerdict, string) {
 func buildPrompt(t contract.RunnableTask, wt Worktree, fix *defect, lastFail string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are the builder seat for task %s: %s (%s %s).\n", t.TaskID, t.Title, t.RefKind, t.RefID)
-	fmt.Fprintf(&b, "Work ONLY inside this directory, a dedicated git worktree on branch %s. Implement the task, then commit ALL of your work with git. Leave no uncommitted changes.\n", wt.Branch)
+	fmt.Fprintf(&b, "Work ONLY inside this directory, a dedicated git worktree on branch %s. Implement the task by editing files here, and commit your work with git if you can.\n", wt.Branch)
+	b.WriteString("If git is read-only for you (a sandboxed worktree can refuse `git add` / `git commit`), do NOT fight it: leave your finished edits in the working tree and the runner will commit them for you, outside the sandbox.\n")
 	b.WriteString("An external verification command is run by the runner after you exit; a task is never accepted on your own claim of being done.\n")
 	if fix != nil {
-		fmt.Fprintf(&b, "\nAn independent review of commit %s found defects. Fix them in a NEW commit:\n%s\n", short(fix.commit), fix.summary)
+		fmt.Fprintf(&b, "\nAn independent review of commit %s found defects. Fix them (in a NEW commit, or as edits the runner will commit):\n%s\n", short(fix.commit), fix.summary)
 	} else if lastFail != "" {
 		fmt.Fprintf(&b, "\nThe previous attempt failed: %s\nFix that, and commit.\n", lastFail)
 	}
@@ -492,7 +570,30 @@ func scoutPrompt(t contract.RunnableTask, head string) string {
 		t.TaskID, t.Title, t.RefKind, t.RefID, head)
 }
 
-func reviewPrompt(t contract.RunnableTask, wt Worktree, commit string) string {
-	return fmt.Sprintf("You are an independent read-only reviewer for task %s: %s (%s %s).\nReview commit %s on branch %s in this directory (use git show). Do NOT modify any file. Look for correctness defects, regressions and missing tests.\nEnd your answer with exactly one final line, either\nVERDICT: CLEAN\nor\nVERDICT: DEFECTS: <one-line summary of the defects>\n",
-		t.TaskID, t.Title, t.RefKind, t.RefID, commit, wt.Branch)
+// reviewAxes are the distinct fault axes of a Team of Reviewers: each seat looks
+// for a different class of defect, so two reviewers are not one reviewer twice.
+var reviewAxes = []string{
+	"Your focus (seat 1): security, authority, fencing and untrusted-input boundaries: who may do this, what is trusted that should not be, what a hostile input or a stale caller could make it do.",
+	"Your focus (seat 2): state, concurrency, edge cases and contract compliance: races, partial failure, retries and idempotency, boundary values, and whether the change keeps every promise of the interfaces and invariants it touches.",
+	"Your focus (seat 3+): test proof-debt and regressions: behavior the change adds or alters that no test would catch if it broke, tests that mirror the code instead of proving the behavior, and existing behavior this silently changes.",
+}
+
+// reviewFocus is the fault axis of the index-th (1-based) of total reviewers. A
+// lone verifier covers every axis.
+func reviewFocus(index, total int) string {
+	if total <= 1 {
+		return "Your focus: every fault axis - correctness, security and authority boundaries, state and concurrency, contract compliance, and test proof-debt."
+	}
+	if index < 1 {
+		index = 1
+	}
+	if index > len(reviewAxes) {
+		index = len(reviewAxes)
+	}
+	return reviewAxes[index-1]
+}
+
+func reviewPrompt(t contract.RunnableTask, wt Worktree, commit string, index, total int) string {
+	return fmt.Sprintf("You are an independent read-only reviewer for task %s: %s (%s %s).\nReview commit %s on branch %s in this directory (use git show). Do NOT modify any file. Look for correctness defects, regressions and missing tests.\n%s\nEnd your answer with exactly one final line, either\nVERDICT: CLEAN\nor\nVERDICT: DEFECTS: <one-line summary of the defects>\n",
+		t.TaskID, t.Title, t.RefKind, t.RefID, commit, wt.Branch, reviewFocus(index, total))
 }

@@ -269,7 +269,11 @@ func (t *tc) unfreeze(k taskRow) error {
 		if err != nil {
 			return err
 		}
-		if !has {
+		idle, err := t.leadIdle(k.ID) // a Lead awaiting independent review holds no slot on purpose
+		if err != nil {
+			return err
+		}
+		if !has && !idle {
 			if _, err := t.settle(k.ID); err != nil {
 				return err
 			}

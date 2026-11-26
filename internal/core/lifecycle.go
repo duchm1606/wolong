@@ -257,6 +257,9 @@ func (t *tc) reactivateClosed(taskID string, w who) (bool, error) {
 	if task.Status != "parked_needs_decision" && task.Status != "parked_blocked" || task.Tier == "PURGED" {
 		return false, nil
 	}
+	if task.WaitReason == WaitAbortedByHuman {
+		return false, nil // an abort is final: no sweep revives it
+	}
 	var open int
 	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, taskID).Scan(&open); err != nil {
 		return false, err

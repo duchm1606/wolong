@@ -287,8 +287,15 @@ func TestCompleteTaskRefusesUntilFactsAndFloorThenCompletes(t *testing.T) {
 	if _, _, status, _ := floor(v, id); status != "satisfied" {
 		t.Fatalf("%q", status)
 	}
+	if taskSlots(v, id) != 0 {
+		t.Fatal("the idle Lead must have yielded its slot while the independent reviews were pending")
+	}
+	// a seat still holding compute when the task is accepted is released with it
+	if _, err := v.E.DispatchReadOnlySeat(bg, contract.SeatDispatchRequest{TaskID: id, SeatID: "late-seat", DriverID: "claude-code", SnapshotRef: "sha1"}); err != nil {
+		t.Fatal(err)
+	}
 	if taskSlots(v, id) == 0 {
-		t.Fatal("fixture: the Lead holds a slot before completion")
+		t.Fatal("fixture: a seat holds a slot before completion")
 	}
 	must(t, complete())
 

@@ -157,6 +157,43 @@ func (t *tc) hasLeadSlot(taskID string) (bool, error) {
 	return n > 0, err
 }
 
+// yieldLeadSlot gives back the Lead slot of a task whose Lead is idle (its
+// verified commit awaits independent review). The task stays active and keeps
+// its lease: only the compute is yielded, so a quota-bound host can seat the
+// reviewers the task is waiting for. The freed capacity goes to the queue.
+func (t *tc) yieldLeadSlot(task taskRow, why string) error {
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE seat_slots SET state='released', released_at=? WHERE task_id=? AND seat_id='lead' AND state='active'`, t.now, task.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	if _, err := t.event(task.ID, task.Project, "task.lead_yielded", "Lead slot yielded: "+why, who{surface: "core", channel: "scheduler"}, "ok",
+		map[string]any{"leaseEpoch": task.Epoch, "reason": why}); err != nil {
+		return err
+	}
+	_, err = t.schedule()
+	return err
+}
+
+// leadIdle reports whether the task's Lead has deliberately yielded its slot: a
+// verified commit awaits independent review.
+func (t *tc) leadIdle(taskID string) (bool, error) {
+	var status string
+	err := t.tx.QueryRowContext(t.ctx, `SELECT evidence_floor_status FROM tasks WHERE task_id=?`, taskID).Scan(&status)
+	return status == string(contract.FloorPendingBeforeAcceptance), err
+}
+
+// resetFloorForNewEpoch clears the evidence floor STATUS when the lease epoch
+// advances: facts are per epoch, so "satisfied" or "pending" from the previous
+// epoch must not be shown at a new epoch that has no commit yet. The ratchet
+// (required_reviewers, topology and rule) is deliberately kept.
+func (t *tc) resetFloorForNewEpoch(taskID string) error {
+	_, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET evidence_floor_status='' WHERE task_id=? AND evidence_floor_status<>''`, taskID)
+	return err
+}
+
 // pickHost returns the least-loaded online, non-draining host with a free
 // slot (ties broken by host ID). When there is none the reason says why.
 func (t *tc) pickHost() (hostID, reason string, err error) {
@@ -239,6 +276,9 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 		}
 		if _, err := t.event(task.ID, task.Project, "lease.advanced", fmt.Sprintf("Lease epoch %d -> %d on placement after the prior row had already ended (host %s)", task.Epoch, next, hostID), who{surface: "core", channel: "scheduler"}, "ok",
 			map[string]any{"hostId": hostID, "previousEpoch": task.Epoch, "leaseEpoch": next, "reason": "placement_after_ended_lease"}); err != nil {
+			return false, "", err
+		}
+		if err := t.resetFloorForNewEpoch(task.ID); err != nil {
 			return false, "", err
 		}
 		task.Epoch = next
@@ -514,4 +554,90 @@ func (e *Engine) ReleaseSeat(ctx context.Context, slotID string) error {
 		_, err = t.schedule()
 		return err
 	})
+}
+
+// AcquireLeadSlot gives a task's Lead its compute back after it yielded it while
+// its commit awaited independent review (a fix cycle is needed). Fenced like every
+// lease-holder write; idempotent when the Lead already holds a slot. When the
+// host is at quota it reports host_quota_exhausted and the caller retries.
+func (e *Engine) AcquireLeadSlot(ctx context.Context, hostID string, leaseEpoch int, taskID string) error {
+	return e.run(ctx, func(t *tc) error {
+		task, err := e.fencedTask(t, hostID, taskID, leaseEpoch, "task.lead_slot", false)
+		if err != nil {
+			return err
+		}
+		has, err := t.hasLeadSlot(task.ID)
+		if err != nil || has {
+			return err
+		}
+		h, err := t.loadHost(hostID)
+		if err != nil {
+			return err
+		}
+		used, err := t.hostUsed(hostID)
+		if err != nil {
+			return err
+		}
+		if used >= h.QuotaLimit {
+			return &Error{Kind: KindConflict, Code: WaitHostQuotaExhausted, Message: fmt.Sprintf("host %s is at quota (%d/%d)", hostID, used, h.QuotaLimit)}
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, driver_id, read_only, lease_epoch, state, started_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+			newID("slot_"), task.ID, hostID, "lead", "", 0, task.Epoch, "active", t.now); err != nil {
+			return err
+		}
+		_, err = t.event(task.ID, task.Project, "task.lead_resumed", fmt.Sprintf("Lead slot re-acquired on host %s (lease epoch %d)", hostID, task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
+			map[string]any{"hostId": hostID, "leaseEpoch": task.Epoch})
+		return err
+	})
+}
+
+// ReleaseHostReadOnlySlots releases every read-only seat slot a host still holds
+// and reports how many. A runner calls it once when it starts: a read-only seat
+// (scout, verifier, reviewer) is ephemeral and lives only inside the runner's
+// own process, so a slot still active at startup was leaked by a daemon that was
+// killed mid-seat and would otherwise hold host quota forever. Write (Lead)
+// slots are untouched: they follow their task's lease.
+func (e *Engine) ReleaseHostReadOnlySlots(ctx context.Context, hostID string) (int, error) {
+	if hostID == "" {
+		return 0, invalid("missing_fields", "hostId is required")
+	}
+	released := 0
+	err := e.run(ctx, func(t *tc) error {
+		released = 0
+		rows, err := t.tx.QueryContext(t.ctx, `SELECT s.slot_id, s.task_id, t.project_id, s.seat_id FROM seat_slots s JOIN tasks t ON t.task_id=s.task_id
+			WHERE s.host_id=? AND s.state='active' AND s.read_only=1 ORDER BY s.rowid`, hostID)
+		if err != nil {
+			return err
+		}
+		type orphan struct{ slot, task, project, seat string }
+		var list []orphan
+		for rows.Next() {
+			var o orphan
+			if err := rows.Scan(&o.slot, &o.task, &o.project, &o.seat); err != nil {
+				rows.Close()
+				return err
+			}
+			list = append(list, o)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, o := range list {
+			if _, err := t.tx.ExecContext(t.ctx, `UPDATE seat_slots SET state='released', released_at=? WHERE slot_id=?`, t.now, o.slot); err != nil {
+				return err
+			}
+			if _, err := t.event(o.task, o.project, "seat.released", fmt.Sprintf("Read-only seat %s slot %s reclaimed: its runner process is gone", o.seat, o.slot), who{surface: "core", channel: "seat_dispatch"}, "ok",
+				map[string]any{"slotId": o.slot, "seatId": o.seat, "reason": "orphaned_read_only_slot"}); err != nil {
+				return err
+			}
+			released++
+		}
+		if released == 0 {
+			return nil
+		}
+		_, err = t.schedule()
+		return err
+	})
+	return released, err
 }

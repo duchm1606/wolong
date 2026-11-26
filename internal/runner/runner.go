@@ -38,6 +38,7 @@ const (
 	FamilyNoCommit     = "no_commit"
 	FamilyDirty        = "uncommitted_changes"
 	FamilyVerifyFailed = "verify_failed"
+	FamilyCommitFailed = "commit_failed"
 )
 
 // Defaults.
@@ -46,7 +47,8 @@ const (
 	defaultSeatTimeout = 30 * time.Minute
 	// maxBuildFailures bounds how often one lease epoch's builder is retried
 	// when its failures alternate between families (which the breaker, by
-	// design, does not catch). The runner then stops and says so in the tail.
+	// design, does not catch). The runner then escalates durably through Core:
+	// the task is parked on a needs_decision and holds no compute.
 	maxBuildFailures = 6
 	stopWait         = 20 * time.Second
 	ioTimeout        = 10 * time.Second
@@ -125,7 +127,11 @@ type taskState struct {
 	lastFail string
 	failures int
 	ckpt     bool
-	gaveUp   bool
+	// reviewWaitCommit is the commit a "waiting for a reviewer slot" line was
+	// already written for, so the tail records the transition, not every retry.
+	reviewWaitCommit string
+	// buildWaiting is set while the builder waits for its Lead slot back.
+	buildWaiting bool
 }
 
 // Runner is the execution loop of one host.
@@ -142,6 +148,9 @@ type Runner struct {
 	seats map[*seatRun]struct{}
 	state map[string]*taskState
 	cool  map[string]time.Time
+	// reclaimed is set once the read-only slots a previous process leaked on this
+	// host have been given back.
+	reclaimed bool
 
 	logMu sync.Mutex
 }
@@ -263,10 +272,21 @@ func coreErr(err error) *core.Error {
 }
 
 // fenced reports whether Core refused a write because this runner no longer
-// holds the task (stale epoch, stop, freeze, pause, archive, completion).
+// holds the task: the lease fence (stale epoch, wrong host, stop, freeze, pause,
+// archive: every fence_* code), no write authority, or a finished task. Other
+// conflicts (a seat that is already placed, an unmet floor, no capacity, a
+// superseded commit) are retryable and go through the cool-down instead, so they
+// can never be written to the ledger on every tick.
 func fenced(err error) bool {
 	ce := coreErr(err)
-	return ce != nil && (ce.Kind == core.KindConflict || ce.Kind == core.KindDenied)
+	if ce == nil || ce.Kind != core.KindConflict && ce.Kind != core.KindDenied {
+		return false
+	}
+	switch ce.Code {
+	case "task_done", "no_write_authority", "task_not_live", "task_purged":
+		return true
+	}
+	return strings.HasPrefix(ce.Code, "fence_")
 }
 
 func noCapacity(err error) bool {
@@ -280,6 +300,9 @@ func noCapacity(err error) bool {
 // is runnable, then start whatever the next step of each task needs. It never
 // blocks on a seat.
 func (r *Runner) Tick(ctx context.Context) error {
+	if err := r.reclaimOrphans(ctx); err != nil {
+		return err
+	}
 	tasks, err := r.cfg.Engine.ListRunnableTasks(ctx, r.cfg.HostID)
 	if err != nil {
 		return err
@@ -316,6 +339,30 @@ func (r *Runner) Tick(ctx context.Context) error {
 		case contract.RunnableWrite:
 			r.drive(ctx, t)
 		}
+	}
+	return nil
+}
+
+// reclaimOrphans runs once, before the first poll acts: a read-only seat lives
+// only inside a runner process, so a read-only slot this host still holds when a
+// runner starts was leaked by a daemon that died mid-seat. Left alone it would
+// hold host quota for good and could wedge every review.
+func (r *Runner) reclaimOrphans(ctx context.Context) error {
+	r.mu.Lock()
+	done := r.reclaimed
+	r.mu.Unlock()
+	if done {
+		return nil
+	}
+	n, err := r.cfg.Engine.ReleaseHostReadOnlySlots(ctx, r.cfg.HostID)
+	if err != nil {
+		return fmt.Errorf("reclaiming orphaned read-only slots: %w", err)
+	}
+	r.mu.Lock()
+	r.reclaimed = true
+	r.mu.Unlock()
+	if n > 0 {
+		r.logf("reclaimed %d read-only seat slot(s) left by a previous process", n)
 	}
 	return nil
 }
@@ -390,7 +437,6 @@ func (r *Runner) drive(ctx context.Context, t contract.RunnableTask) {
 	if pendingDefect != nil && pendingDefect.commit != t.CommitSHA {
 		pendingDefect = nil // a newer commit superseded what was reviewed
 	}
-	gaveUp := st.gaveUp
 	r.mu.Unlock()
 	epoch := t.LeaseEpoch
 	switch {
@@ -398,8 +444,6 @@ func (r *Runner) drive(ctx context.Context, t contract.RunnableTask) {
 		r.start("complete:"+t.TaskID, t.TaskID, kindComplete, epoch, func(jctx context.Context) { r.complete(jctx, t) })
 	case t.CommitSHA != "" && pendingDefect == nil:
 		r.start("review:"+t.TaskID, t.TaskID, kindReview, epoch, func(jctx context.Context) { r.review(jctx, t) })
-	case gaveUp:
-		return
 	default:
 		r.start("build:"+t.TaskID, t.TaskID, kindBuild, epoch, func(jctx context.Context) { r.build(jctx, t, pendingDefect) })
 	}

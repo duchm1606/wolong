@@ -144,7 +144,7 @@ func TestServeRunnerFlagsFailFast(t *testing.T) {
 // visible through the CLI: ps lists the open needs_decision with retry_fresh as
 // the (never auto-applied) default, and the runner stops launching builders.
 func TestCompiledStuckLoopBreakerSurfacesADecision(t *testing.T) {
-	t.Setenv("FIXTURE_BUILD", "nocommit")
+	t.Setenv("FIXTURE_BUILD", "nochange")
 	s := startM5Stack(t)
 	s.configure()
 	taskID, gate := s.ingest("E2E-LOOP", "plain change")

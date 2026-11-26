@@ -490,6 +490,17 @@ func (t *tc) applyClosure(d decisionRow, choiceID string, w who) error {
 			return err
 		}
 	}
+	if choiceID == ChoiceAbortTask {
+		// An abort is final: it must never be settled back into the queue like
+		// every other ruling.
+		if err := t.abortTask(d, w); err != nil {
+			return err
+		}
+		if err := t.enqueueMirrorClosed(d, choiceID, w); err != nil {
+			return err
+		}
+		return t.enqueueStatusCard(d.TaskID)
+	}
 	var open int
 	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, d.TaskID).Scan(&open); err != nil {
 		return err
@@ -524,6 +535,46 @@ func (t *tc) applyClosure(d decisionRow, choiceID string, w who) error {
 		return err
 	}
 	return t.enqueueStatusCard(d.TaskID)
+}
+
+// WaitAbortedByHuman is the waiting reason of a task a human aborted.
+const WaitAbortedByHuman = "aborted_by_human"
+
+// abortTask applies an abort_task ruling: the task's lease ends, its slots are
+// released and it is parked as parked_blocked / aborted_by_human, which is not
+// runnable and is never settled back into the queue by a closure or an archive
+// sweep. A human can still archive it and later unarchive/reopen it.
+func (t *tc) abortTask(d decisionRow, w who) error {
+	task, err := t.loadTask(d.TaskID)
+	if err != nil {
+		return err
+	}
+	if task.Status == "done" || task.Tier == "PURGED" {
+		return nil
+	}
+	if task.Status == "frozen_partition" {
+		// The freeze stays (the host may still be running the old Lead); the abort is
+		// what the task is restored to when the host reconnects or is declared dead.
+		if _, err := t.releaseSlots(task.ID); err != nil {
+			return err
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET frozen_from_status='parked_blocked', waiting_reason=?, queued_at=NULL, updated_at=? WHERE task_id=?`, WaitAbortedByHuman, t.now, task.ID); err != nil {
+			return err
+		}
+	} else {
+		if err := t.endLease(task, "aborted"); err != nil {
+			return err
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='parked_blocked', lifecycle_tier='PARKED', waiting_reason=?, queued_at=NULL, wait_deadline_at=NULL, updated_at=? WHERE task_id=?`, WaitAbortedByHuman, t.now, task.ID); err != nil {
+			return err
+		}
+	}
+	if _, err := t.event(task.ID, task.Project, "task.aborted", fmt.Sprintf("Task aborted by ruling of %s on %s; lease ended, slots released", w.principalID, d.ID), w, "ok",
+		map[string]any{"decisionId": d.ID, "leaseEpoch": task.Epoch}); err != nil {
+		return err
+	}
+	_, err = t.schedule()
+	return err
 }
 
 // ---- Connector reply ------------------------------------------------------

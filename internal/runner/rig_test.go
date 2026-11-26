@@ -84,7 +84,7 @@ func (d *fixtureDriver) launched() []harness.SeatSpec {
 func (d *fixtureDriver) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat, error) {
 	d.mu.Lock()
 	d.launches = append(d.launches, spec)
-	extra := map[string]string{}
+	extra := map[string]string{"FIXTURE_SEAT": spec.SeatID}
 	for k, v := range d.env {
 		extra[k] = v
 	}

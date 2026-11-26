@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/harness"
 	"github.com/duchoang/wolong/internal/harness/proc"
 )
@@ -78,9 +80,14 @@ func gitEnv(extra ...string) []string {
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
+	return gitEnvIn(ctx, dir, nil, args...)
+}
+
+// gitEnvIn is git with extra environment entries (KEY=value) after gitEnv's.
+func gitEnvIn(ctx context.Context, dir string, extra []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = gitEnv()
+	cmd.Env = gitEnv(extra...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -178,6 +185,124 @@ func (w Worktree) ChangedPaths(ctx context.Context, base string) ([]string, erro
 		}
 	}
 	return paths, nil
+}
+
+// Fallback identity of a commit the runner itself makes, used only for the
+// GIT_AUTHOR_* / GIT_COMMITTER_* variables the environment leaves unset.
+const (
+	runnerIdentityName  = "wolong runner"
+	runnerIdentityEmail = "wolong@localhost"
+)
+
+// CommitPending commits every change in the worktree (modified and untracked) as
+// the RUNNER, outside any seat sandbox, and returns the new HEAD. A seat's
+// sandbox may keep git read-only for a linked worktree (its index lives under the
+// source repository's git dir), so the runner makes the commit the seat could
+// not. Hooks and signing are off: the commit is a mechanical snapshot of what the
+// seat left, and what it left is verified and reviewed afterwards like any other.
+func (w Worktree) CommitPending(ctx context.Context, message string) (string, error) {
+	w.m.mu.Lock()
+	defer w.m.mu.Unlock()
+	var extra []string
+	for k, v := range map[string]string{
+		"GIT_AUTHOR_NAME": runnerIdentityName, "GIT_AUTHOR_EMAIL": runnerIdentityEmail,
+		"GIT_COMMITTER_NAME": runnerIdentityName, "GIT_COMMITTER_EMAIL": runnerIdentityEmail,
+	} {
+		if os.Getenv(k) == "" {
+			extra = append(extra, k+"="+v)
+		}
+	}
+	sort.Strings(extra)
+	if _, err := gitEnvIn(ctx, w.Path, extra, "add", "-A"); err != nil {
+		return "", err
+	}
+	if _, err := gitEnvIn(ctx, w.Path, extra, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "--no-verify", "-q", "-m", message); err != nil {
+		return "", err
+	}
+	return w.Head(ctx)
+}
+
+// maxDiffBytes bounds the diff text scanned for blast-radius markers.
+const maxDiffBytes = 8 << 20
+
+// limitedBuffer keeps the first max bytes and counts that more was written.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if room := l.max - l.buf.Len(); room > 0 {
+		if len(p) > room {
+			l.buf.Write(p[:room])
+			l.truncated = true
+		} else {
+			l.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		l.truncated = true
+	}
+	return len(p), nil
+}
+
+// DiffText is the unified diff (no context) between base and the worktree's
+// HEAD, bounded to maxDiffBytes; truncated says more existed.
+func (w Worktree) DiffText(ctx context.Context, base string) (text string, truncated bool, err error) {
+	cmd := exec.CommandContext(ctx, "git", "diff", "--no-color", "--no-ext-diff", "--unified=0", base+"..HEAD")
+	cmd.Dir = w.Path
+	cmd.Env = gitEnv()
+	out := &limitedBuffer{max: maxDiffBytes}
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = out, &stderr
+	if err := cmd.Run(); err != nil {
+		return "", false, fmt.Errorf("git diff: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return out.buf.String(), out.truncated, nil
+}
+
+// ConfiguredMarkers are the distinct, normalised (trimmed, lower-case) markers
+// the blast-radius rules ask for.
+func ConfiguredMarkers(rules []contract.BlastRadiusRule) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, r := range rules {
+		for _, m := range r.Markers {
+			if m = strings.ToLower(strings.TrimSpace(m)); m != "" && !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// MatchMarkers derives, deterministically, which of the configured markers a
+// change carries: a marker matches when it occurs, case-insensitively, in a
+// changed path or anywhere in the diff text. When the diff was truncated the
+// rest is unknowable, so every configured marker not already found is assumed
+// present: a marker rule can only add rigor, never lose it to a large change.
+func MatchMarkers(configured, paths []string, diff string, truncated bool) []string {
+	lowPaths := make([]string, len(paths))
+	for i, p := range paths {
+		lowPaths[i] = strings.ToLower(p)
+	}
+	lowDiff := strings.ToLower(diff)
+	out := []string{}
+	for _, m := range configured {
+		hit := truncated || strings.Contains(lowDiff, m)
+		for _, p := range lowPaths {
+			if hit {
+				break
+			}
+			hit = strings.Contains(p, m)
+		}
+		if hit {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // Dirty reports whether the worktree holds uncommitted changes.

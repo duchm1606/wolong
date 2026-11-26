@@ -372,6 +372,12 @@ type harnessOptions struct {
 
 	// timeout is the default session timeout of every live driver (0: none).
 	timeout time.Duration
+
+	// liveOnly registers ONLY the drivers whose binary flag is set: no no-op stub
+	// stands in for an unset one. It is set when the execution loop (--repo) is on,
+	// because a stub starts no process, so a runner that fell back to one would
+	// "run" a seat that does nothing.
+	liveOnly bool
 }
 
 // kvFlag is a repeatable `key=value` flag.
@@ -440,7 +446,8 @@ func (o harnessOptions) validate() error {
 }
 
 // buildHarnessRegistry registers claude-code and codex (live when their binary
-// flag is set, the isolated stub otherwise) and devin (live only, when set). It returns the IDs of
+// flag is set, the isolated stub otherwise - unless o.liveOnly, which registers
+// only the live ones) and devin (live only, when set). It returns the IDs of
 // the live drivers. RegisterHost snapshots the capabilities of whatever is
 // registered here, so a live driver's (narrower, truthful) ceiling is what
 // Core sees.
@@ -462,7 +469,7 @@ func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error)
 	var err error
 	if o.claudeBin != "" {
 		err = add(claude.NewLive(claude.LiveConfig{BinaryPath: o.claudeBin, DefaultTimeout: o.timeout}), true)
-	} else {
+	} else if !o.liveOnly {
 		err = add(claude.New(), false)
 	}
 	if err != nil {
@@ -473,7 +480,7 @@ func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error)
 			BinaryPath: o.codexBin, Model: o.codexModel, Profile: o.codexProfile, Provider: o.codexProvider,
 			ConfigOverrides: o.codexConfig, DefaultTimeout: o.timeout,
 		}), true)
-	} else {
+	} else if !o.liveOnly {
 		err = add(codex.New(), false)
 	}
 	if err != nil {
@@ -555,9 +562,14 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 		st.Close()
 		return nil, err
 	}
-	reg, liveDrivers, err := buildHarnessRegistry(opts.harnesses)
+	harnesses := opts.harnesses
+	harnesses.liveOnly = opts.runner.enabled() // a live runner never sees (or falls back to) a no-op stub
+	reg, liveDrivers, err := buildHarnessRegistry(harnesses)
 	if err != nil {
 		return fail(err)
+	}
+	if opts.runner.enabled() && len(liveDrivers) == 0 {
+		return fail(errors.New("--repo needs at least one live harness driver (--claude-bin, --codex-bin or --devin-bin): a stub driver runs no process"))
 	}
 	portal := portalBaseURL(opts.listenAddr)
 	engine := core.New(st, core.Options{
@@ -592,9 +604,6 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 
 	var run *runner.Runner
 	if opts.runner.enabled() {
-		if len(liveDrivers) == 0 {
-			return fail(errors.New("--repo needs at least one live harness driver (--claude-bin, --codex-bin or --devin-bin): a stub driver runs no process"))
-		}
 		run, err = runner.New(runner.Config{
 			Engine: engine, Registry: reg, HostID: localHostID, Repo: opts.runner.repo, WorkspaceRoot: opts.hosts.workspaceRoot,
 			VerifyCmd: opts.runner.verifyCmd, Interval: opts.runner.interval, Log: opts.log,
@@ -723,7 +732,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&ho.codexProvider, "codex-provider", "", "codex model provider (-c model_provider=...); needs --codex-bin")
 	fs.Var(&ho.codexConfig, "codex-config", "codex config override passed as -c key=value (repeatable), e.g. model_providers.deepseek.base_url=https://...; needs --codex-bin")
 	fs.StringVar(&ho.devinBin, "devin-bin", "", "opt in to the live devin driver (ACP over stdio) using this devin executable (devin is not registered by default)")
-	devinArgs := fs.String("devin-args", "", "arguments that start the ACP server, space separated (default \"acp\"); needs --devin-bin")
+	devinArgs := fs.String("devin-args", "", "arguments that start the ACP server, space separated (default \"acp --process-model in-process\"); needs --devin-bin")
 	fs.StringVar(&ho.devinReadOnlyMode, "devin-read-only-mode", "", "ACP session mode id that makes a devin seat read-only; without it devin cannot enforce read-only; needs --devin-bin")
 	fs.StringVar(&ho.devinWriteMode, "devin-write-mode", "", "ACP session mode id applied to devin seats that are not read-only; needs --devin-bin")
 	fs.BoolVar(&ho.devinAutoApprove, "devin-auto-approve", false, "grant the devin agent's permission requests for seats that are not read-only (default: deny); needs --devin-bin")

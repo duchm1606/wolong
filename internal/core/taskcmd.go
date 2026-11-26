@@ -206,6 +206,9 @@ func (t *tc) reassign(task taskRow, w who) error {
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lease_epoch=?, home_host_id='', stop_state=NULL, stop_epoch=NULL, updated_at=? WHERE task_id=?`, next, t.now, task.ID); err != nil {
 		return err
 	}
+	if err := t.resetFloorForNewEpoch(task.ID); err != nil {
+		return err
+	}
 	_, err := t.event(task.ID, task.Project, "lease.reassigned", fmt.Sprintf("Lead reassignment: epoch %d -> %d (previous host %s, %s) by %s", task.Epoch, next, task.Home, task.Stop, w.principalID), w, "ok",
 		map[string]any{"previousHostId": task.Home, "previousEpoch": task.Epoch, "leaseEpoch": next, "previousStopState": task.Stop})
 	return err
@@ -222,6 +225,9 @@ func (t *tc) advanceEpoch(task taskRow, why string) error {
 	}
 	next := task.Epoch + 1
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lease_epoch=?, updated_at=? WHERE task_id=?`, next, t.now, task.ID); err != nil {
+		return err
+	}
+	if err := t.resetFloorForNewEpoch(task.ID); err != nil {
 		return err
 	}
 	_, err := t.event(task.ID, task.Project, "lease.advanced", fmt.Sprintf("Lease epoch %d -> %d on %s (host %s)", task.Epoch, next, why, task.Home), who{surface: "core", channel: "lifecycle"}, "ok",

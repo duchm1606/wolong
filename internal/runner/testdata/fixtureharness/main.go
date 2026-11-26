@@ -6,9 +6,11 @@
 // (a writable builder) and "-p ..." (a read-only seat). The prompt arrives on
 // stdin. What it does is steered by FIXTURE_* variables of its environment.
 //
-//	FIXTURE_BUILD   commit (default) | nocommit | dirty | hang | slowcommit | fail
+//	FIXTURE_BUILD   commit (default) | nocommit (edits, never runs git: the runner commits) | nochange (edits nothing) | dirty | hang | slowcommit | fail
 //	FIXTURE_FILE    file the builder creates (default danger.txt when the prompt mentions danger, else plain.txt)
-//	FIXTURE_REVIEW  clean (default) | defects | defects_once | none | fail
+//	FIXTURE_CONTENT contents of that file (default "built by the fixture builder")
+//	FIXTURE_REVIEW  clean (default) | defects | defects_once | defects_once_each (defects the first time EACH seat reviews, clean after) | none | fail
+//	FIXTURE_SEAT    the seat id, set by the test driver (defects_once_each)
 //	FIXTURE_SLEEP   duration of slowcommit / hang
 //	FIXTURE_PIDFILE where hang records "<pid> <grandchild pid>"
 //	FIXTURE_STATE   directory for per-run markers (defects_once)
@@ -76,13 +78,15 @@ func builder(args []string, prompt string) {
 		name = "fix-" + name // the fix cycle: a second, distinct change
 	}
 	write := func() {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("built by the fixture builder\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(env("FIXTURE_CONTENT", "built by the fixture builder")+"\n"), 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(4)
 		}
 		fmt.Println("builder: wrote " + name)
 	}
 	switch mode {
+	case "nochange":
+		fmt.Println("builder: looked around and changed nothing")
 	case "fail":
 		fmt.Fprintln(os.Stderr, "builder: giving up")
 		os.Exit(3)
@@ -137,6 +141,14 @@ func readOnly(prompt string) {
 			fmt.Println("reviewer: looks fine to me")
 		case "defects":
 			fmt.Println("VERDICT: DEFECTS: the change misses an error path")
+		case "defects_once_each":
+			marker := filepath.Join(env("FIXTURE_STATE", os.TempDir()), "defects-once-"+env("FIXTURE_SEAT", "seat"))
+			if _, err := os.Stat(marker); err != nil {
+				_ = os.WriteFile(marker, []byte("x"), 0o600)
+				fmt.Println("VERDICT: DEFECTS: the change misses an error path")
+			} else {
+				fmt.Println("VERDICT: CLEAN")
+			}
 		case "defects_once":
 			marker := filepath.Join(env("FIXTURE_STATE", os.TempDir()), "defects-once")
 			if _, err := os.Stat(marker); err != nil {

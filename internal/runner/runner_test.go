@@ -220,16 +220,17 @@ func TestACrashedReviewerIsDefectsFound(t *testing.T) {
 
 // Adversarial: per-host quota ceiling. A Team of Reviewers needs two
 // independent clean verdicts; with room for only one reviewer at a time the
-// second waits for a slot - the floor is never thinned to fit.
+// second waits for a slot - the floor is never thinned to fit. (The idle Lead
+// yields its slot while its commit awaits review, so quota 1 seats one reviewer.)
 func TestQuotaCeilingQueuesReviewersWithoutThinningTheFloor(t *testing.T) {
 	g := newRig(t)
-	if err := g.env.E.UpdateHostQuota(context.Background(), g.alice(), "host_local", 2, 8); err != nil {
+	if err := g.env.E.UpdateHostQuota(context.Background(), g.alice(), "host_local", 1, 8); err != nil {
 		t.Fatal(err)
 	}
 	g.rule("risky", "*danger*", "team_of_reviewers")
 	task := g.task("PAY-6", "danger zone change")
 
-	// lead (1) + reviewer-1 (1) = quota 2: reviewer-2 cannot be placed yet.
+	// the Lead yielded its slot: reviewer-1 takes the only slot, reviewer-2 cannot be placed yet.
 	g.step(func() bool { return g.count(`SELECT COUNT(*) FROM task_reviews WHERE task_id=?`, task) >= 1 })
 	if g.status(task) == "done" {
 		t.Fatal("task accepted with one of two required reviews")
@@ -292,7 +293,7 @@ func TestQuotaCeilingQueuesExtraTasks(t *testing.T) {
 // launching builders for it.
 func TestTwoSameFamilyFailuresTripTheStuckLoopBreaker(t *testing.T) {
 	g := newRig(t)
-	g.builder.set("FIXTURE_BUILD", "nocommit")
+	g.builder.set("FIXTURE_BUILD", "nochange")
 	task := g.task("PAY-7", "plain change")
 
 	g.step(func() bool { return g.status(task) == "parked_needs_decision" })
@@ -328,7 +329,7 @@ func TestTwoSameFamilyFailuresTripTheStuckLoopBreaker(t *testing.T) {
 // Failures of different families do not trip the breaker.
 func TestDifferentFamiliesDoNotTripTheBreaker(t *testing.T) {
 	g := newRig(t, func(c *Config) { c.VerifyCmd = "test -f never-exists" })
-	g.builder.set("FIXTURE_BUILD", "nocommit")
+	g.builder.set("FIXTURE_BUILD", "nochange")
 	task := g.task("PAY-8", "plain change")
 	g.step(func() bool { return len(g.builder.launched()) >= 1 })
 	g.builder.set("FIXTURE_BUILD", "commit") // now it commits, and verification (which can never pass) fails

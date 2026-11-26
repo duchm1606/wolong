@@ -394,6 +394,14 @@ func (e *Engine) RecordCompletionFacts(ctx context.Context, hostID string, lease
 		if err != nil {
 			return err
 		}
+		if status == contract.FloorPendingBeforeAcceptance {
+			// The Lead is idle until the independent reviews are in: it yields its
+			// compute so a quota-bound host can seat the very reviewers the task is
+			// waiting for (AcquireLeadSlot takes it back if a fix cycle is needed).
+			if err := t.yieldLeadSlot(task, "awaiting_independent_review"); err != nil {
+				return err
+			}
+		}
 		_, err = t.event(task.ID, task.Project, "task.facts_recorded",
 			fmt.Sprintf("Verified commit %s: %d file(s) changed, floor %s needs %d independent review(s) (%s)", shortSHA(f.CommitSHA), len(paths), out.Topology, out.RequiredReviewers, status),
 			who{surface: SurfaceHost, channel: hostID}, "ok", map[string]any{
@@ -463,6 +471,18 @@ func (e *Engine) RecordReviewVerdict(ctx context.Context, taskID string, leaseEp
 		case seatID == contract.LeadSeatID || seatID == builder:
 			return t.deny(task.ID, task.Project, w, action, "reviewer_not_independent", fmt.Sprintf("seat %q produced this commit; an independent reviewer is required", seatID))
 		}
+		// A failed review ROUND is one cycle however many reviewers reject the same
+		// commit: only the first defects_found verdict of (task, epoch, commit)
+		// counts toward the stuck-loop breaker.
+		firstDefects := false
+		if verdict == contract.VerdictDefectsFound {
+			var prior int
+			if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM task_reviews WHERE task_id=? AND lease_epoch=? AND commit_sha=? AND verdict=?`,
+				task.ID, leaseEpoch, commitSHA, string(contract.VerdictDefectsFound)).Scan(&prior); err != nil {
+				return err
+			}
+			firstDefects = prior == 0
+		}
 		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_reviews(review_id, task_id, lease_epoch, commit_sha, seat_id, driver_id, model, verdict, summary, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 			newID("rev_"), task.ID, leaseEpoch, commitSHA, seatID, driverID, model, string(verdict), summary, t.now); err != nil {
 			return err
@@ -477,7 +497,7 @@ func (e *Engine) RecordReviewVerdict(ctx context.Context, taskID string, leaseEp
 			}); err != nil {
 			return err
 		}
-		if verdict == contract.VerdictDefectsFound {
+		if firstDefects {
 			_, _, err = t.recordCycle(task, "review", reviewDefectsFamily, boundLine(summary), w)
 		}
 		return err
@@ -528,21 +548,8 @@ func (t *tc) recordCycle(task taskRow, phase, familyKey, summary string, w who) 
 		map[string]any{"cycleId": cycleID, "phase": phase, "familyKey": familyKey, "leaseEpoch": task.Epoch}); err != nil {
 		return false, "", err
 	}
-	rows, err := t.tx.QueryContext(t.ctx, `SELECT cycle_id, phase, family_key, outcome, summary FROM task_cycles WHERE task_id=? AND lease_epoch=? ORDER BY rowid DESC LIMIT ?`, task.ID, task.Epoch, cycleFamilyBreaker)
+	last, err := t.recentCycles(task, cycleFamilyBreaker)
 	if err != nil {
-		return false, "", err
-	}
-	var last []contract.CycleRecord
-	for rows.Next() {
-		var c contract.CycleRecord
-		if err := rows.Scan(&c.CycleID, &c.Phase, &c.FamilyKey, &c.Outcome, &c.Summary); err != nil {
-			rows.Close()
-			return false, "", err
-		}
-		last = append(last, c)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return false, "", err
 	}
 	if len(last) < cycleFamilyBreaker {
@@ -553,11 +560,41 @@ func (t *tc) recordCycle(task taskRow, phase, familyKey, summary string, w who) 
 			return false, "", nil
 		}
 	}
-	// Tripped. The boundary row keeps these two failures from being counted again
-	// when a ruling resumes the task at the same lease epoch.
+	id, err := t.escalateStuck(task, familyKey,
+		fmt.Sprintf("Task %s failed %d consecutive cycles with the same failure (%s). Retry from a fresh start, or abort the task?", task.ID, cycleFamilyBreaker, familyKey), last, w)
+	if err != nil {
+		return false, "", err
+	}
+	return true, id, nil
+}
+
+// recentCycles is the newest n cycles of the task's current lease epoch, newest first.
+func (t *tc) recentCycles(task taskRow, n int) ([]contract.CycleRecord, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT cycle_id, phase, family_key, outcome, summary FROM task_cycles WHERE task_id=? AND lease_epoch=? ORDER BY rowid DESC LIMIT ?`, task.ID, task.Epoch, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contract.CycleRecord
+	for rows.Next() {
+		var c contract.CycleRecord
+		if err := rows.Scan(&c.CycleID, &c.Phase, &c.FamilyKey, &c.Outcome, &c.Summary); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// escalateStuck parks a stuck task and opens the routine needs_decision that
+// offers retry_fresh (the default, never auto-applied) or abort_task. The
+// boundary row keeps the failures that tripped it from being counted again
+// when a ruling resumes the task at the same lease epoch. Parking releases
+// every slot the task holds.
+func (t *tc) escalateStuck(task taskRow, familyKey, summary string, last []contract.CycleRecord, w who) (string, error) {
 	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_cycles(cycle_id, task_id, lease_epoch, phase, family_key, outcome, summary, created_at) VALUES (?,?,?,?,?,'ok','',?)`,
 		newID("cyc_"), task.ID, task.Epoch, boundaryPhase, "", t.now); err != nil {
-		return false, "", err
+		return "", err
 	}
 	evidence := make([]string, 0, len(last))
 	for i := len(last) - 1; i >= 0; i-- {
@@ -565,7 +602,7 @@ func (t *tc) recordCycle(task taskRow, phase, familyKey, summary string, w who) 
 	}
 	id, err := t.openDecision(decisionSpec{
 		TaskID: task.ID, ProjectID: task.Project, Escalation: contract.EscalationNeedsDecision, Tier: contract.TierRoutine, Purpose: "generic",
-		Summary:  fmt.Sprintf("Task %s failed %d consecutive cycles with the same failure (%s). Retry from a fresh start, or abort the task?", task.ID, cycleFamilyBreaker, familyKey),
+		Summary:  summary,
 		Evidence: evidence,
 		Choices: []contract.Choice{
 			{ChoiceID: ChoiceRetryFresh, Label: "1. Retry from a fresh start"},
@@ -575,13 +612,44 @@ func (t *tc) recordCycle(task taskRow, phase, familyKey, summary string, w who) 
 		CostOfWaiting:   "The task is parked and holds no compute: no progress until a ruling.",
 	}, w)
 	if err != nil {
-		return false, "", err
+		return "", err
 	}
-	if _, err := t.event(task.ID, task.Project, "task.cycle_escalated", fmt.Sprintf("Stuck loop (%s): parked, decision %s opened", familyKey, id), w, "ok",
-		map[string]any{"decisionId": id, "familyKey": familyKey, "leaseEpoch": task.Epoch}); err != nil {
-		return false, "", err
+	_, err = t.event(task.ID, task.Project, "task.cycle_escalated", fmt.Sprintf("Stuck loop (%s): parked, decision %s opened", familyKey, id), w, "ok",
+		map[string]any{"decisionId": id, "familyKey": familyKey, "leaseEpoch": task.Epoch})
+	return id, err
+}
+
+// EscalateExhaustedRetries is the durable end of a builder that keeps failing in
+// alternating families, which the 2-cycle breaker by design does not catch: the
+// runner has retried `attempts` times and must not keep a Lead slot for a task
+// nobody is working on. The task is parked in parked_needs_decision with its
+// slots released and a needs_decision offering retry_fresh or abort_task.
+// Fenced like every lease-holder write.
+func (e *Engine) EscalateExhaustedRetries(ctx context.Context, hostID string, leaseEpoch int, taskID string, attempts int, summary string) (decisionID string, err error) {
+	if attempts <= 0 {
+		return "", invalid("bad_attempts", "attempts must be positive")
 	}
-	return true, id, nil
+	if err := checkText("summary", summary); err != nil {
+		return "", err
+	}
+	err = e.run(ctx, func(t *tc) error {
+		task, err := e.fencedTask(t, hostID, taskID, leaseEpoch, "task.cycle", false)
+		if err != nil {
+			return err
+		}
+		last, err := t.recentCycles(task, attempts)
+		if err != nil {
+			return err
+		}
+		decisionID, err = t.escalateStuck(task, "exhausted_retries",
+			fmt.Sprintf("Task %s failed %d builder cycles at this lease without converging (the failures alternate between families). Last failure: %s. Retry from a fresh start, or abort the task?", task.ID, attempts, boundLine(summary)),
+			last, who{surface: SurfaceHost, channel: hostID})
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return decisionID, nil
 }
 
 // ---- completion -----------------------------------------------------------
