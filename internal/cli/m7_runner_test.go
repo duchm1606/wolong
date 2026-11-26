@@ -47,10 +47,16 @@ func TestLoadProjectsFile(t *testing.T) {
 		"unknown key":     `{"p":{"repoPath":"/r","verify":"true"}}`,
 		"flag as a base":  `{"p":{"repoPath":"/r","baseBranch":"--all"}}`,
 		"second document": `{"p":{"repoPath":"/r"}} {"q":{"repoPath":"/r"}}`,
+		"duplicate id":    `{"p":{"repoPath":"/a","verifyCmd":"true"},"q":{"repoPath":"/c"},"p":{"repoPath":"/b","verifyCmd":"true"}}`,
+		"trailing text":   `{"p":{"repoPath":"/r"}} x`,
+		"a scalar value":  `{"p":"/r"}`,
 	} {
 		if _, err := loadProjectsFile(writeProjectsFile(t, body)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	if _, err := loadProjectsFile(writeProjectsFile(t, `{"p":{"repoPath":"/a"},"p":{"repoPath":"/b"}}`)); err == nil || !strings.Contains(err.Error(), `project "p" is listed twice`) {
+		t.Errorf("a duplicate project id: err = %v", err)
 	}
 	if _, err := loadProjectsFile(filepath.Join(t.TempDir(), "missing.json")); err == nil {
 		t.Error("a missing file was accepted")
@@ -341,4 +347,47 @@ func TestCompiledScoutAmbiguityFunnel(t *testing.T) {
 	}
 	s.run(s.human("decide", ask, "--choice", "keep")...)
 	s.waitFor("the task to be done", 90*time.Second, func() bool { status, _ := s.row(taskID); return status == "done" })
+}
+
+// wolong --help documents the M7 serve flags.
+func TestUsageDocumentsTheRunnerFlags(t *testing.T) {
+	var out strings.Builder
+	usage(&out)
+	for _, want := range []string{"--projects-file", "--base-branch", "--full-access-builders", "repoPath", "NO sandbox"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("usage lacks %q", want)
+		}
+	}
+}
+
+// A builder that asks a question parks the task; the human's ruling reaches the
+// resumed builder (the fixture keeps asking until its prompt carries the ruling),
+// and the task completes. Through the compiled binary.
+func TestCompiledBuilderQuestionRulingReachesTheResumedBuilder(t *testing.T) {
+	t.Setenv("FIXTURE_BUILD", "ask_until_ruled")
+	t.Setenv("FIXTURE_BUILD_SAY", "ASSUMPTION: keep the retry helper\n"+
+		`NEEDS_DECISION: {"question":"Should the field be renamed?","choices":[{"id":"rename","label":"Rename it"},{"id":"keep","label":"Keep the name"}],"default":"keep","costOfWaiting":"the task stays parked","evidence":["api/dto.go:12"]}`)
+	s := startM5Stack(t)
+	s.configure()
+	taskID, gate := s.ingest("E2E-BASK", "plain change")
+	s.run(s.human("decide", gate, "--choice", "grant_write")...)
+
+	var ask string
+	s.waitFor("the builder's question in the decision inbox", 60*time.Second, func() bool {
+		for _, it := range decodePSJSON(t, s.run(s.human("ps", "--json")...)).DecisionInbox {
+			if it.TaskID == taskID && strings.Contains(it.Summary, "renamed") {
+				ask = it.DecisionID
+			}
+		}
+		return ask != ""
+	})
+	if status, _ := s.row(taskID); status != "parked_needs_decision" {
+		t.Fatalf("status = %q", status)
+	}
+	s.run(s.human("decide", ask, "--choice", "keep")...)
+	s.waitFor("the resumed builder to finish the task", 90*time.Second, func() bool { status, _ := s.row(taskID); return status == "done" })
+	why := s.run(s.human("why", taskID)...)
+	if !strings.Contains(why, "keep the retry helper") {
+		t.Errorf("why lacks the builder's recorded assumption:\n%s", why)
+	}
 }

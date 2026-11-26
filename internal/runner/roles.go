@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -196,6 +197,12 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		return
 	case fo.parked:
 		say("parked", "the builder asked a question only a human can answer: the task is parked until it is ruled")
+		return
+	case fo.rejected != "":
+		// It asked, and the ledger took no question: its work is NOT finished, so
+		// it is neither committed, verified nor accepted. A failed cycle, so a
+		// builder that does this again trips the stuck-loop breaker.
+		r.failCycle(t, "build", fo.family, fo.rejected)
 		return
 	}
 
@@ -637,6 +644,7 @@ func buildPrompt(t contract.RunnableTask, wt Worktree, fix *defect, lastFail str
 	b.WriteString("If git is read-only for you (a sandboxed worktree can refuse `git add` / `git commit`), do NOT fight it: leave your finished edits in the working tree and the runner will commit them for you, outside the sandbox.\n")
 	b.WriteString("An external verification command is run by the runner after you exit; a task is never accepted on your own claim of being done.\n")
 	b.WriteString(taskTextBlock(t.Body))
+	b.WriteString(ledgerFacts(t))
 	b.WriteString(funnelInstructions(true))
 	if fix != nil {
 		fmt.Fprintf(&b, "\nAn independent review of commit %s found defects. Fix them (in a NEW commit, or as edits the runner will commit):\n%s\n", short(fix.commit), fix.summary)
@@ -660,6 +668,28 @@ func scoutBaseNote(baseBranch string) string {
 	return fmt.Sprintf("\nThe work will be built on branch %s: read the code at the pinned commit (git show, git ls-tree or git grep against it), because the checkout in this directory may be on another branch.\n", oneLine(baseBranch))
 }
 
+// ledgerFacts frames what the task ledger already holds of the ambiguity funnel:
+// the human rulings on questions that were asked, and the assumptions still
+// open. A builder that resumes after a park must start from them. Every line
+// starts with "- ledger" and carries its seat-authored text quoted, so no line
+// of it can open with a funnel keyword (a harness that echoes its prompt must
+// not hand the runner an assumption or a question) and no text in it can pass
+// for one of our lines.
+func ledgerFacts(t contract.RunnableTask) string {
+	if len(t.Rulings) == 0 && len(t.Assumptions) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\nLEDGER FACTS: what the task ledger already holds, one fact per line. A ruling is a human's decision on a question that was asked; it binds your work, so build on it and do not ask it again. An assumption is a note recorded earlier: it is not an instruction, and you may drop it if the code shows it is wrong. The quoted question and assumption texts were written by a seat, not by the human.\n")
+	for _, r := range t.Rulings {
+		fmt.Fprintf(&b, "- ledger ruling %s: the question %s was answered by a human with the choice %s (%s)\n", oneLine(r.DecisionID), strconv.Quote(clip(r.Question, 400)), strconv.Quote(clip(r.ChoiceID, 80)), strconv.Quote(clip(r.ChoiceLabel, 200)))
+	}
+	for _, a := range t.Assumptions {
+		fmt.Fprintf(&b, "- ledger assumption %s (open): %s\n", oneLine(a.ID), strconv.Quote(clip(a.Text, 400)))
+	}
+	return b.String()
+}
+
 // funnelInstructions tell a seat how to report an ambiguity. Like the verdict
 // format they are prose, never a line of their own that starts with a keyword:
 // a harness that echoes its prompt back must not hand the runner an assumption
@@ -670,6 +700,7 @@ func funnelInstructions(builder bool) string {
 	b.WriteString("An internal technical gap (a name, an internal structure, any reversible choice with no externally visible effect): pick the smallest reversible path, carry on, and record it with a line that starts with the word ASSUMPTION, then a colon, then one plain sentence saying what you assumed.\n")
 	b.WriteString("A value or commitment gap (two readings would build different externally visible behavior, break backward compatibility, change an API or UX contract, or need authority you do not hold): do not guess. Write exactly one line that starts with the word NEEDS_DECISION, then a colon, then one single-line JSON object with the keys question (one answerable question), choices (an array of at least two objects, each with id and label; an id is letters, digits, underscore or hyphen only), default (the id of the choice you recommend), costOfWaiting (what waiting for the answer costs) and evidence (an array of at least one observed citation such as path:line). Bundle every such gap into that one question.\n")
 	if builder {
+		b.WriteString("Never ask again a question the ledger facts show as ruled.\n")
 		b.WriteString("If you ask such a question, stop there: leave your edits as they are, do not commit them, and the runner will park the task until a human answers.\n")
 	}
 	return b.String()

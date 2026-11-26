@@ -993,6 +993,42 @@ type projectsFileEntry struct {
 	VerifyCmd  string `json:"verifyCmd"`
 }
 
+// decodeProjectsFile reads the one JSON object of --projects-file token by
+// token, so a project id that appears twice is an error (a plain map decode
+// would silently keep the last one and drop the other's repository), as are an
+// unknown key and a second document.
+func decodeProjectsFile(raw []byte) (map[string]projectsFileEntry, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("expected one JSON object mapping a project id to its settings")
+	}
+	entries := map[string]projectsFileEntry{}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		id, _ := keyTok.(string)
+		if _, dup := entries[id]; dup {
+			return nil, fmt.Errorf("project %q is listed twice", id)
+		}
+		var e projectsFileEntry
+		if err := dec.Decode(&e); err != nil {
+			return nil, fmt.Errorf("project %q: %w", id, err)
+		}
+		entries[id] = e
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, err
+	}
+	var more json.RawMessage
+	if err := dec.Decode(&more); err != io.EOF {
+		return nil, errors.New("expected exactly one JSON object")
+	}
+	return entries, nil
+}
+
 // loadProjectsFile reads --projects-file: one JSON object mapping a project id
 // to {repoPath, baseBranch, verifyCmd}. It is strict (an unknown key or a
 // second document is an error, so a typo never silently drops a setting) and
@@ -1002,15 +1038,9 @@ func loadProjectsFile(path string) (map[string]runner.ProjectConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("--projects-file: %w", err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var entries map[string]projectsFileEntry
-	if err := dec.Decode(&entries); err != nil {
+	entries, err := decodeProjectsFile(raw)
+	if err != nil {
 		return nil, fmt.Errorf("--projects-file %s: %w", path, err)
-	}
-	var more json.RawMessage
-	if err := dec.Decode(&more); err != io.EOF {
-		return nil, fmt.Errorf("--projects-file %s: expected exactly one JSON object", path)
 	}
 	if len(entries) == 0 {
 		return nil, fmt.Errorf("--projects-file %s lists no project", path)

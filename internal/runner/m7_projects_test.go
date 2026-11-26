@@ -256,20 +256,42 @@ func TestPreflightProjectsNamesTheBadProject(t *testing.T) {
 	}
 }
 
-// Two projects pointing at the SAME repository share one lock: their git
-// metadata operations never interleave.
+// Two projects pointing at the SAME repository share one lock, however each
+// spells the path: its root, a trailing slash, a symlink to it, a directory
+// inside it, or a linked worktree of it. A different repository never shares it.
 func TestManagersOfOneRepositoryShareALock(t *testing.T) {
 	repo := newRepo(t)
+	sub := filepath.Join(repo, "pkg", "inner")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(t.TempDir(), "linked-worktree")
+	runGit(t, repo, "worktree", "add", "-q", "-b", "side", linked)
+	want := repoLockKey(repo)
+	for name, spelled := range map[string]string{"trailing slash": repo + "/", "subdirectory": sub, "symlink": link, "linked worktree": linked} {
+		if got := repoLockKey(spelled); got != want {
+			t.Errorf("%s: key %q, want %q", name, got, want)
+		}
+	}
+	otherRepo := newRepo(t)
+	if repoLockKey(otherRepo) == want {
+		t.Fatal("a different repository shares the key")
+	}
+	// the manager's own lock: held through the root, blocks a manager rooted in a subdirectory
 	a := &WorktreeManager{Repo: repo, Root: t.TempDir()}
-	b := &WorktreeManager{Repo: repo + "/", Root: t.TempDir(), BaseBranch: "main"}
-	other := &WorktreeManager{Repo: newRepo(t), Root: t.TempDir()}
+	b := &WorktreeManager{Repo: sub, Root: t.TempDir(), BaseBranch: "main"}
+	other := &WorktreeManager{Repo: otherRepo, Root: t.TempDir()}
 	done := make(chan struct{})
 	release := a.lock()
 	go func() { defer close(done); defer b.lock()() }()
 	select {
 	case <-done:
-		t.Fatal("a second manager of the same repository took the lock while it was held")
-	case <-time.After(150 * time.Millisecond):
+		t.Fatal("a manager rooted in a subdirectory took the lock while the root's was held")
+	case <-time.After(300 * time.Millisecond):
 	}
 	other.lock()() // a different repository is never blocked
 	release()
@@ -277,5 +299,10 @@ func TestManagersOfOneRepositoryShareALock(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the lock was never released")
+	}
+	// a path that is not a repository yet falls back to its own real path
+	notRepo := t.TempDir()
+	if got := repoLockKey(notRepo); got == want || got == "" {
+		t.Fatalf("fallback key %q", got)
 	}
 }

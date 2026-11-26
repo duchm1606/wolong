@@ -31,10 +31,25 @@ const (
 	maxFunnelChoices = 10
 
 	// maxOpenAssumptions and maxOpenHostDecisions stop a runaway seat from
-	// flooding one task with distinct dedup keys. The caps count what is open
-	// now, so closing or ruling frees room.
+	// flooding one task with distinct dedup keys. maxOpenHostDecisions counts the
+	// decisions open now, so ruling one frees room. maxOpenAssumptions counts
+	// assumptions with status open; nothing closes an assumption yet (there is
+	// no close API), so today it is a lifetime cap of one task.
 	maxOpenAssumptions   = 100
 	maxOpenHostDecisions = 5
+)
+
+// The bounds Core enforces on what a seat reports, exported so the runner that
+// parses a seat's answer applies the same numbers instead of a copy that drifts.
+const (
+	MaxAssumptionBytes    = maxAssumption
+	MaxSummaryBytes       = maxFunnelSummary
+	MaxEvidenceBytes      = maxFunnelItem
+	MaxCostOfWaitingBytes = maxFunnelCost
+	MaxChoiceLabelBytes   = maxFunnelLabel
+	MaxChoiceIDBytes      = maxChoiceID
+	MaxEvidenceItems      = maxFunnelItems
+	MaxChoices            = maxFunnelChoices
 )
 
 // funnelBounded checks one required, bounded, valid-UTF-8 text field. code is
@@ -75,9 +90,11 @@ func validateFunnelKey(taskID string, epoch int, key string) error {
 //     PARKED task is admitted here so a replay of an already-recorded result can
 //     be recognised; callers refuse a NEW record on one with requireActive.
 //   - leaseEpoch == 0 is a read-only Scout result. It is accepted only while the
-//     task is still read-only at epoch 0 and live. Once grant_write advanced the
-//     lease the result is stale: it conflicts, and can neither park the Builder
-//     that now owns the task nor release its Lead slot.
+//     task is still read-only at epoch 0 and live, and only from a host that holds
+//     (or held) the task's scout seat: a registered host that never scouted the
+//     task cannot park it. Once grant_write advanced the lease the result is
+//     stale: it conflicts, and can neither park the Builder that now owns the
+//     task nor release its Lead slot.
 func (e *Engine) seatTask(t *tc, hostID, taskID string, epoch int, action string) (taskRow, error) {
 	if epoch >= 1 {
 		return e.fencedTask(t, hostID, taskID, epoch, action, true)
@@ -110,6 +127,13 @@ func (e *Engine) seatTask(t *tc, hostID, taskID string, epoch int, action string
 	case task.WriteAuth || task.Epoch != 0:
 		return task, t.conflict(task.ID, task.Project, w, action, "fence_stale_epoch",
 			fmt.Sprintf("read-only result is stale: the task advanced to lease epoch %d", task.Epoch))
+	}
+	var scouts int
+	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND host_id=? AND seat_id=?`, task.ID, hostID, contract.ScoutSeatID).Scan(&scouts); err != nil {
+		return task, err
+	}
+	if scouts == 0 {
+		return task, t.deny(task.ID, task.Project, w, action, "no_scout_seat", fmt.Sprintf("host %s holds no scout seat of this task: a read-only result is accepted only from the host that scouted it", hostID))
 	}
 	return task, nil
 }
@@ -241,7 +265,7 @@ func (e *Engine) OpenHostDecision(ctx context.Context, hostID string, in contrac
 			task.ID, in.LeaseEpoch, in.DedupKey).Scan(&id)
 		if err == nil { // replay
 			d, err := t.loadDecision(id)
-			ref = DecisionRef{DecisionID: id, Revision: d.Revision}
+			ref = DecisionRef{DecisionID: id, Revision: d.Revision, Status: d.Status}
 			return err
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -269,11 +293,70 @@ func (e *Engine) OpenHostDecision(ctx context.Context, hostID string, in contrac
 			task.ID, in.LeaseEpoch, in.DedupKey, id, t.now); err != nil {
 			return err
 		}
-		ref = DecisionRef{DecisionID: id, Revision: 1}
+		ref = DecisionRef{DecisionID: id, Revision: 1, Status: "open"}
 		return nil
 	})
 	if err != nil {
 		return DecisionRef{}, err
 	}
 	return ref, nil
+}
+
+// hostRulings are the seat-opened decisions of a task that a human has closed,
+// oldest first, bounded to the newest contract.MaxRunnableRulings. A decision
+// that was closed without a choice (it has none to carry) is left out.
+func (t *tc) hostRulings(taskID string) ([]contract.Ruling, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT d.decision_id, d.closed_choice_id FROM task_host_decisions h
+		JOIN decisions d ON d.decision_id=h.decision_id
+		WHERE h.task_id=? AND d.status='closed' AND d.closed_choice_id IS NOT NULL AND d.closed_choice_id<>''
+		ORDER BY d.closed_at DESC, h.rowid DESC LIMIT ?`, taskID, contract.MaxRunnableRulings)
+	if err != nil {
+		return nil, err
+	}
+	type closed struct{ id, choice string }
+	var cs []closed
+	for rows.Next() {
+		var c closed
+		if err := rows.Scan(&c.id, &c.choice); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		cs = append(cs, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out []contract.Ruling
+	for i := len(cs) - 1; i >= 0; i-- { // oldest first
+		d, err := t.loadDecision(cs[i].id)
+		if err != nil {
+			return nil, err
+		}
+		rev, err := t.loadRevision(d.ID, d.Revision)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, contract.Ruling{DecisionID: d.ID, Question: rev.Summary, ChoiceID: cs[i].choice, ChoiceLabel: t.choiceLabel(d, cs[i].choice)})
+	}
+	return out, nil
+}
+
+// openAssumptions are a task's assumptions still open, oldest first, bounded to
+// the first contract.MaxRunnableAssumptions.
+func (t *tc) openAssumptions(taskID string) ([]contract.Assumption, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT assumption_id, text, status FROM task_assumptions WHERE task_id=? AND status='open' ORDER BY rowid LIMIT ?`, taskID, contract.MaxRunnableAssumptions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contract.Assumption
+	for rows.Next() {
+		var a contract.Assumption
+		if err := rows.Scan(&a.ID, &a.Text, &a.Status); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }

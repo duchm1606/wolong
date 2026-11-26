@@ -806,6 +806,14 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 					return err
 				}
 				out[i].Body = body
+				if out[i].Kind == contract.RunnableWrite {
+					if out[i].Rulings, err = t.hostRulings(out[i].TaskID); err != nil {
+						return err
+					}
+					if out[i].Assumptions, err = t.openAssumptions(out[i].TaskID); err != nil {
+						return err
+					}
+				}
 			}
 			return nil
 		}

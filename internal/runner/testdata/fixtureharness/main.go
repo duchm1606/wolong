@@ -7,6 +7,7 @@
 // stdin. What it does is steered by FIXTURE_* variables of its environment.
 //
 //	FIXTURE_BUILD   commit (default) | nocommit (edits, never runs git: the runner commits) | nochange (edits nothing) | dirty | hang | slowcommit | fail | ask (edits, commits nothing, and ends with FIXTURE_BUILD_SAY: a builder asking a human)
+//	FIXTURE_BUILD=ask_until_ruled  like ask, but once its prompt carries a ledger ruling it builds and commits instead and asks nothing more
 //	FIXTURE_BUILD_SAY  verbatim text a builder prints after its work (funnel lines: assumptions, a question)
 //	FIXTURE_SCOUT_SAY  verbatim text a scout prints after its look (funnel lines)
 //	FIXTURE_SCOUT_FAIL 1: the scout prints its text, then exits non-zero
@@ -88,12 +89,22 @@ func builder(args []string, prompt string) {
 		}
 		fmt.Println("builder: wrote " + name)
 	}
+	ruled := mode == "ask_until_ruled" && strings.Contains(prompt, "- ledger ruling")
 	defer func() {
-		if say := os.Getenv("FIXTURE_BUILD_SAY"); say != "" {
+		if say := os.Getenv("FIXTURE_BUILD_SAY"); say != "" && !ruled {
 			fmt.Println(say)
 		}
 	}()
 	switch mode {
+	case "ask_until_ruled":
+		write()
+		if ruled {
+			git(dir, "add", "-A")
+			git(dir, "commit", "-q", "-m", "fixture commit: "+name)
+			fmt.Println("builder: the ledger carries a ruling; committed " + name)
+		} else {
+			fmt.Println("builder: stopping to ask a question")
+		}
 	case "ask":
 		write()
 		fmt.Println("builder: stopping to ask a question")

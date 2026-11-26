@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/core"
@@ -32,10 +33,18 @@ const (
 	keyAssumption    = "ASSUMPTION:"
 	keyNeedsDecision = "NEEDS_DECISION:"
 
-	// Per-run caps on what one seat may put in the ledger.
+	// Per-run cap on how many assumptions one seat may put in the ledger.
 	maxRunAssumptions = 20
-	maxPacketChoices  = 10
-	maxPacketEvidence = 20
+	// The packet bounds are Core's own: a packet that passes here is not refused
+	// for its size there.
+	maxPacketChoices  = core.MaxChoices
+	maxPacketEvidence = core.MaxEvidenceItems
+
+	// Failure families of a builder cycle that asked a question the ledger did
+	// not take. They are failed cycles, so a builder that keeps doing it trips the
+	// stuck-loop breaker instead of being relaunched forever.
+	FamilyDecisionRejected = "funnel_decision_rejected"
+	FamilyDecisionReasked  = "funnel_decision_reasked"
 )
 
 var choiceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -52,6 +61,10 @@ type funnelReport struct {
 	decision *packet
 	// dropped says, for each reported item that was not accepted, why.
 	dropped []string
+	// badDecisions says why each NEEDS_DECISION line that was not a valid packet
+	// was dropped (the other half of dropped for questions: a builder that asked
+	// one and had none accepted must not be taken as having asked nothing).
+	badDecisions []string
 }
 
 // packet is a parsed needs_decision.
@@ -90,14 +103,15 @@ func parseFunnel(out, prompt string) funnelReport {
 		if own[l] {
 			continue
 		}
-		candidate := trimVerdictDecoration(l)
-		upper := strings.ToUpper(candidate)
+		candidate := trimVerdictDecoration(strings.TrimLeft(l, "-> \t"))
 		switch {
-		case strings.HasPrefix(upper, keyAssumption):
+		case hasKeyword(candidate, keyAssumption):
 			text := funnelText(candidate[len(keyAssumption):])
 			switch {
 			case text == "":
 				rep.dropped = append(rep.dropped, "an ASSUMPTION line with no text")
+			case !validFunnelText(text, core.MaxAssumptionBytes):
+				rep.dropped = append(rep.dropped, fmt.Sprintf("an ASSUMPTION longer than %d bytes (or not valid text)", core.MaxAssumptionBytes))
 			case seen[text]:
 			case len(rep.assumptions) >= maxRunAssumptions:
 				rep.dropped = append(rep.dropped, fmt.Sprintf("more than %d assumptions in one run", maxRunAssumptions))
@@ -105,11 +119,13 @@ func parseFunnel(out, prompt string) funnelReport {
 				seen[text] = true
 				rep.assumptions = append(rep.assumptions, text)
 			}
-		case strings.HasPrefix(upper, keyNeedsDecision):
+		case hasKeyword(candidate, keyNeedsDecision):
 			p, err := parsePacket(candidate[len(keyNeedsDecision):])
 			switch {
 			case err != nil:
-				rep.dropped = append(rep.dropped, "a NEEDS_DECISION line that is not a valid packet: "+err.Error())
+				why := "a NEEDS_DECISION line that is not a valid packet: " + err.Error()
+				rep.dropped = append(rep.dropped, why)
+				rep.badDecisions = append(rep.badDecisions, why)
 			case rep.decision != nil:
 				rep.dropped = append(rep.dropped, "a second NEEDS_DECISION (a run asks one bundled question)")
 			default:
@@ -118,6 +134,32 @@ func parseFunnel(out, prompt string) funnelReport {
 		}
 	}
 	return rep
+}
+
+// hasKeyword reports whether line starts with key, ASCII letter case ignored.
+// (Unicode case folding is deliberately not used: it would let a character that
+// merely uppercases to an ASCII letter pass for the keyword, at a byte offset
+// that is not the keyword's length.)
+func hasKeyword(line, key string) bool {
+	if len(line) < len(key) {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := line[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != key[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// validFunnelText is Core's rule for one reported text field: not blank, within
+// max bytes, valid UTF-8, no NUL.
+func validFunnelText(s string, max int) bool {
+	return strings.TrimSpace(s) != "" && len(s) <= max && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
 // funnelText folds a reported sentence to one line with the markdown decoration
@@ -152,10 +194,14 @@ func parsePacket(raw string) (*packet, error) {
 	switch {
 	case p.summary == "":
 		return nil, fmt.Errorf("no question")
+	case !validFunnelText(p.summary, core.MaxSummaryBytes):
+		return nil, fmt.Errorf("the question is longer than %d bytes or not valid text", core.MaxSummaryBytes)
 	case len(w.Choices) < 2 || len(w.Choices) > maxPacketChoices:
 		return nil, fmt.Errorf("needs between 2 and %d choices", maxPacketChoices)
 	case p.cost == "":
 		return nil, fmt.Errorf("no costOfWaiting")
+	case !validFunnelText(p.cost, core.MaxCostOfWaitingBytes):
+		return nil, fmt.Errorf("costOfWaiting is longer than %d bytes or not valid text", core.MaxCostOfWaitingBytes)
 	case len(w.Evidence) == 0 || len(w.Evidence) > maxPacketEvidence:
 		return nil, fmt.Errorf("needs between 1 and %d evidence citations", maxPacketEvidence)
 	}
@@ -169,6 +215,8 @@ func parsePacket(raw string) (*packet, error) {
 			return nil, fmt.Errorf("duplicate choice id %q", id)
 		case label == "":
 			return nil, fmt.Errorf("choice %q has no label", id)
+		case !validFunnelText(label, core.MaxChoiceLabelBytes):
+			return nil, fmt.Errorf("the label of choice %q is longer than %d bytes or not valid text", id, core.MaxChoiceLabelBytes)
 		}
 		for _, reserved := range reservedChoiceIDs {
 			if strings.EqualFold(id, reserved) {
@@ -184,6 +232,9 @@ func parsePacket(raw string) (*packet, error) {
 	for _, e := range w.Evidence {
 		if e = strings.TrimSpace(e); e == "" {
 			return nil, fmt.Errorf("an evidence citation is blank")
+		}
+		if !validFunnelText(e, core.MaxEvidenceBytes) {
+			return nil, fmt.Errorf("an evidence citation is longer than %d bytes or not valid text", core.MaxEvidenceBytes)
 		}
 		p.evidence = append(p.evidence, e)
 	}
@@ -215,12 +266,21 @@ type funnelOutcome struct {
 	parked bool
 	// fenced: Core refused because this runner no longer holds the task.
 	fenced bool
+	// rejected, when set, says why the seat asked a question the ledger did not
+	// take (a NEEDS_DECISION line that was dropped as malformed or oversized, one
+	// Core refused, or one that was already ruled), and family is the failure
+	// family a builder cycle is failed under. The caller must not treat the
+	// seat's work as finished: a builder that asked and got no question opened
+	// has no right to have its work committed, verified and accepted.
+	rejected string
+	family   string
 }
 
 // consumeFunnel records the assumptions a seat reported and opens the one
 // decision it asked, at the lease epoch the seat ran under (0: a read-only
-// scout). A refusal from Core never fails the seat's cycle: it is logged and
-// written to the tail, and the cycle goes on as if the line had not been there.
+// scout). Nothing here fails the seat's cycle by itself: a refusal from Core is
+// logged and written to the tail, and the outcome tells the caller what it was
+// (a builder fails its cycle on a rejected question; a scout just moves on).
 func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, prompt string) funnelOutcome {
 	say := r.emitter(t.TaskID, seatID)
 	rep := parseFunnel(out, prompt)
@@ -247,6 +307,10 @@ func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, 
 		say("assumption", fmt.Sprintf("%s: %s", a.ID, clip(a.Text, 200)))
 	}
 	if rep.decision == nil {
+		if len(rep.badDecisions) > 0 {
+			res.rejected = "your NEEDS_DECISION was not accepted, so no question was asked: " + rep.badDecisions[0] + ". Write it as ONE line: the keyword, a colon and a single-line JSON object within the size limits"
+			res.family = FamilyDecisionRejected
+		}
 		return res
 	}
 	p := rep.decision
@@ -264,6 +328,16 @@ func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, 
 		}
 		r.logf("funnel %s: decision refused: %v", t.TaskID, err)
 		say("funnel_dropped", "a decision Core refused: "+clip(err.Error(), 160))
+		res.rejected = "your NEEDS_DECISION was refused by the ledger, so no question was asked: " + clip(err.Error(), 160)
+		res.family = FamilyDecisionRejected
+		return res
+	}
+	if ref.Status != "open" {
+		// The same question, already ruled: nothing is parked, and the ruling is
+		// in the ledger facts the builder was given. Say so, and do not park.
+		say("funnel_dropped", fmt.Sprintf("decision %s was already ruled: not asked again", ref.DecisionID))
+		res.rejected = fmt.Sprintf("the question you asked is already ruled (decision %s): the ruling is in the ledger facts, act on it and do not ask it again", ref.DecisionID)
+		res.family = FamilyDecisionReasked
 		return res
 	}
 	say("needs_decision", fmt.Sprintf("decision %s opened: %s", ref.DecisionID, clip(p.summary, 200)))

@@ -51,20 +51,39 @@ type WorktreeManager struct {
 }
 
 // repoLocks serializes the git operations that mutate one repository's shared
-// metadata (worktree add, prune, commit). It is keyed by repository, not by
-// manager: two projects that point at the same repository share the lock.
-var repoLocks sync.Map // resolved repository path -> *sync.Mutex
+// metadata (worktree add, prune, commit). It is keyed by repository (see
+// repoLockKey), not by manager: two projects that point at the same repository
+// share the lock, however each one spells the path to it.
+var repoLocks sync.Map // repoLockKey -> *sync.Mutex
+
+// repoLockKey names the repository a path belongs to: the real path of its git
+// common directory, which is the same for the repository's root, any directory
+// inside it, and every linked worktree of it. When git cannot say (the path is
+// not a repository yet) the real path of the path itself is used.
+func repoLockKey(repo string) string {
+	canon := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			p = real
+		}
+		return p
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
+	defer cancel()
+	if common, err := git(ctx, repo, "rev-parse", "--git-common-dir"); err == nil && common != "" {
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(repo, common)
+		}
+		return canon(common)
+	}
+	return canon(repo)
+}
 
 // lock takes the metadata lock of the manager's repository and returns its release.
 func (m *WorktreeManager) lock() func() {
-	key := m.Repo
-	if abs, err := filepath.Abs(key); err == nil {
-		key = abs
-	}
-	if real, err := filepath.EvalSymlinks(key); err == nil {
-		key = real
-	}
-	v, _ := repoLocks.LoadOrStore(key, &sync.Mutex{})
+	v, _ := repoLocks.LoadOrStore(repoLockKey(m.Repo), &sync.Mutex{})
 	mu := v.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock

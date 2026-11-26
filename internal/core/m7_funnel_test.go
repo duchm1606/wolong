@@ -13,9 +13,10 @@ import (
 // Milestone 7: the Scout Ambiguity Funnel's ledger half: RecordAssumption and
 // OpenHostDecision, fenced, bounded, idempotent, and never above routine.
 
-// gatedTask opens a read-only task in proj_b (no start policy): parked with its
-// start_gate decision open, exactly where a Scout works.
-func gatedTask(t *testing.T, v *Env, ref string) (taskID, gateID string) {
+// ungatedScout opens a read-only task in proj_b (no start policy): parked with
+// its start_gate decision open, exactly where a Scout works. No scout seat has
+// been dispatched for it.
+func ungatedScout(t *testing.T, v *Env, ref string) (taskID, gateID string) {
 	t.Helper()
 	r, err := v.E.IngestSignal(bg, v.Signal(ConnB, contract.WorkRequested, "issue", ref))
 	must(t, err)
@@ -23,6 +24,21 @@ func gatedTask(t *testing.T, v *Env, ref string) (taskID, gateID string) {
 		t.Fatalf("fixture: %+v", r)
 	}
 	return r.TaskID, r.DecisionID
+}
+
+// gatedTask is ungatedScout plus the scout's seat: dispatched on host_local and
+// released again, the way a Scout that already finished looks. Only the host
+// that holds (or held) the scout seat may report a read-only result.
+func gatedTask(t *testing.T, v *Env, ref string) (taskID, gateID string) {
+	t.Helper()
+	taskID, gateID = ungatedScout(t, v, ref)
+	slot, err := v.E.DispatchReadOnlySeat(bg, contract.SeatDispatchRequest{TaskID: taskID, SeatID: contract.ScoutSeatID, DriverID: "claude-code", SnapshotRef: "abc123"})
+	must(t, err)
+	if slot.HostID != hostLocal {
+		t.Fatalf("fixture: the scout was placed on %s", slot.HostID)
+	}
+	must(t, v.E.ReleaseSeat(bg, slot.SlotID))
+	return taskID, gateID
 }
 
 func hostDec(key string, mut ...func(*contract.HostDecisionInput)) func(taskID string, epoch int) contract.HostDecisionInput {
@@ -139,8 +155,8 @@ func TestOpenHostDecisionParksAndDedups(t *testing.T) {
 	events := v.Count(`SELECT COUNT(*) FROM events WHERE task_id=?`, b)
 	again, err := v.E.OpenHostDecision(bg, hostLocal, hostDec("q1")(b, 1))
 	must(t, err)
-	if again != ref {
-		t.Fatalf("replay returned %+v, want %+v", again, ref)
+	if again != ref || again.Status != "open" {
+		t.Fatalf("replay returned %+v, want %+v (open)", again, ref)
 	}
 	if v.Count(`SELECT COUNT(*) FROM decisions WHERE task_id=?`, b) != 1 || v.Count(`SELECT COUNT(*) FROM outbox`) != outbox || v.Count(`SELECT COUNT(*) FROM events WHERE task_id=?`, b) != events {
 		t.Fatal("a replay wrote to the ledger")
@@ -160,6 +176,9 @@ func TestOpenHostDecisionParksAndDedups(t *testing.T) {
 	must(t, err)
 	if again.DecisionID != ref.DecisionID || v.Count(`SELECT COUNT(*) FROM decisions WHERE task_id=?`, b) != 1 || task(t, v, b).Status != "active" {
 		t.Fatalf("replay after ruling: %+v", again)
+	}
+	if again.Status != "closed" {
+		t.Fatalf("a replay that lands on a ruled decision must say so, not look parked: %+v", again)
 	}
 }
 
@@ -478,5 +497,85 @@ func TestFunnelCaps(t *testing.T) {
 	}
 	if _, err := v.E.RecordAssumption(bg, hostLocal, asm(ro, 0, "a-over", "assume")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A read-only result is accepted only from the host that holds (or held) the
+// task's scout seat: a registered host that never scouted it cannot park a task
+// or write to its ledger, and neither can anyone before a scout was dispatched.
+func TestScoutResultNeedsTheScoutSeatOfThatHost(t *testing.T) {
+	v := New(t)
+	must(t, v.E.RegisterHost(bg, "host_other", "other", 4, 8))
+	ro, _ := ungatedScout(t, v, "P-1")
+	// no scout seat yet: nobody may report
+	asErr(t, errOf(v.E.OpenHostDecision(bg, hostLocal, hostDec("q")(ro, 0))), core.KindDenied, "no_scout_seat")
+	asErr(t, errOf(v.E.RecordAssumption(bg, hostLocal, asm(ro, 0, "k", "x"))), core.KindDenied, "no_scout_seat")
+
+	// host_local scouts (the seat is ACTIVE here); host_other still may not report
+	slot, err := v.E.DispatchReadOnlySeat(bg, contract.SeatDispatchRequest{TaskID: ro, SeatID: contract.ScoutSeatID, DriverID: "claude-code", SnapshotRef: "abc123"})
+	must(t, err)
+	if slot.HostID != hostLocal {
+		t.Fatalf("scout placed on %s", slot.HostID)
+	}
+	before := task(t, v, ro)
+	asErr(t, errOf(v.E.OpenHostDecision(bg, "host_other", hostDec("q")(ro, 0))), core.KindDenied, "no_scout_seat")
+	asErr(t, errOf(v.E.RecordAssumption(bg, "host_other", asm(ro, 0, "k", "x"))), core.KindDenied, "no_scout_seat")
+	if v.Count(`SELECT COUNT(*) FROM task_host_decisions WHERE task_id=?`, ro)+v.Count(`SELECT COUNT(*) FROM task_assumptions WHERE task_id=?`, ro) != 0 || task(t, v, ro) != before {
+		t.Fatal("an unrelated host wrote to, or parked, a task it never scouted")
+	}
+	// the scouting host reports while its seat is active, and after it was released
+	if _, err := v.E.RecordAssumption(bg, hostLocal, asm(ro, 0, "k", "x")); err != nil {
+		t.Fatal(err)
+	}
+	must(t, v.E.ReleaseSeat(bg, slot.SlotID))
+	if _, err := v.E.OpenHostDecision(bg, hostLocal, hostDec("q")(ro, 0)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What a human ruled and what a seat assumed travel with the runnable task, so a
+// Builder that resumes after a park starts from the ledger, not from nothing.
+func TestRunnableTaskCarriesRulingsAndOpenAssumptions(t *testing.T) {
+	v := New(t)
+	b := v.Task("R-1")
+	other := v.Task("R-2")
+	_, err := v.E.RecordAssumption(bg, hostLocal, asm(b, 1, "a1", "reuse the retry helper"))
+	must(t, err)
+	ref, err := v.E.OpenHostDecision(bg, hostLocal, hostDec("q1")(b, 1))
+	must(t, err)
+	find := func(id string) contract.RunnableTask {
+		t.Helper()
+		ts, err := v.E.ListRunnableTasks(bg, hostLocal)
+		must(t, err)
+		for _, rt := range ts {
+			if rt.TaskID == id {
+				return rt
+			}
+		}
+		t.Fatalf("task %s is not runnable: %+v", id, ts)
+		return contract.RunnableTask{}
+	}
+	// parked on its question: not runnable at all, so nothing can run on a stale view
+	if ts, _ := v.E.ListRunnableTasks(bg, hostLocal); len(ts) != 1 || ts[0].TaskID != other {
+		t.Fatalf("a parked task is runnable: %+v", ts)
+	}
+	_, err = v.E.ResolveDecision(bg, alice, core.ResolveRequest{DecisionID: ref.DecisionID, ExpectedDecisionRevision: 1, ChoiceID: "camel"})
+	must(t, err)
+	rt := find(b)
+	want := contract.Ruling{DecisionID: ref.DecisionID, Question: "Should the DTO use snake_case or camelCase?", ChoiceID: "camel", ChoiceLabel: "2. camelCase"}
+	if len(rt.Rulings) != 1 || rt.Rulings[0] != want {
+		t.Fatalf("rulings = %+v, want [%+v]", rt.Rulings, want)
+	}
+	if len(rt.Assumptions) != 1 || rt.Assumptions[0].Text != "reuse the retry helper" || rt.Assumptions[0].Status != contract.AssumptionOpen {
+		t.Fatalf("assumptions = %+v", rt.Assumptions)
+	}
+	if o := find(other); len(o.Rulings) != 0 || len(o.Assumptions) != 0 {
+		t.Fatalf("another task's task carries them: %+v", o)
+	}
+	// a task whose question is still open carries no ruling for it, and a start_gate is never a ruling
+	ro, gate := gatedTask(t, v, "R-3")
+	ruleGrant(t, v, gate)
+	if g := find(ro); len(g.Rulings) != 0 {
+		t.Fatalf("the start gate is not a seat's question: %+v", g.Rulings)
 	}
 }

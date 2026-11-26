@@ -134,6 +134,30 @@ type RunnableTask struct {
 	RequiredReviewers   int                 `json:"requiredReviewers"`
 	// CommitSHA is the latest passing commit recorded at the current lease epoch.
 	CommitSHA string `json:"commitSha,omitempty"`
+	// Rulings are the questions a seat asked that a human has since ruled (oldest
+	// first, at most MaxRunnableRulings of the newest) and Assumptions the
+	// assumptions still open on the task (at most MaxRunnableAssumptions). Only
+	// write tasks carry them: a builder that resumes after a park must start from
+	// what was decided and assumed, not from nothing. The question and assumption
+	// texts were authored by a seat: untrusted data. The chosen choice is the
+	// human's.
+	Rulings     []Ruling     `json:"rulings,omitempty"`
+	Assumptions []Assumption `json:"assumptions,omitempty"`
+}
+
+// Bounds of what RunnableTask carries of the funnel ledger.
+const (
+	MaxRunnableRulings     = 20
+	MaxRunnableAssumptions = 50
+)
+
+// Ruling is one closed seat-opened decision: the question, and the choice a
+// human closed it with.
+type Ruling struct {
+	DecisionID  string `json:"decisionId"`
+	Question    string `json:"question"`
+	ChoiceID    string `json:"choiceId"`
+	ChoiceLabel string `json:"choiceLabel"`
 }
 
 // MaxRunnableBodyRunes bounds RunnableTask.Body; a longer text is cut and ends

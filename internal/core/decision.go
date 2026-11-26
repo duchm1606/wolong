@@ -327,6 +327,10 @@ type OpenDecisionRequest struct {
 type DecisionRef struct {
 	DecisionID string
 	Revision   int
+	// Status is "open" or "closed". Only OpenHostDecision sets it: a replay of a
+	// seat's request can land on a decision a human has already ruled, and the
+	// caller must be able to tell that from a decision still waiting.
+	Status string
 }
 
 // OpenDecision opens a needs_decision/blocked packet and parks the task.

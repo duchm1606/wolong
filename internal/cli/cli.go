@@ -88,10 +88,20 @@ Commands:
         [--outbound-sweep-interval D] [--heartbeat-interval D] [--heartbeat-timeout D] [--partition-ttl D]
         [--archive-grace D] [--host-sweep-interval D] [--lifecycle-sweep-interval D] [--workspace-root DIR]
         [--claude-bin PATH] [--codex-bin PATH] [--devin-bin PATH]
-        [--repo DIR --verify-cmd CMD [--runner-interval D]]
+        [--repo DIR --verify-cmd CMD [--base-branch REF] [--runner-interval D]]
+        [--projects-file PATH] [--full-access-builders]
                                          --repo turns on the seat launcher: read-only scouts, builders in per-task git
                                          worktrees under --workspace-root, independent verifiers/reviewers per the
                                          blast-radius rules, and acceptance only on a runner-verified commit
+                                         --base-branch is the ref of --repo that worktrees fork from (default: its HEAD)
+                                         --projects-file serves several projects from one runner: a JSON object
+                                         {"<projectId>": {"repoPath": DIR, "baseBranch": REF, "verifyCmd": CMD}};
+                                         --repo/--verify-cmd stay the default of every project not listed, and it may
+                                         be used without --repo (each project then needs a verifyCmd or --verify-cmd)
+                                         --full-access-builders runs builder seats with NO sandbox, with the full
+                                         permissions of the host user, in the task's worktree (claude-code
+                                         bypassPermissions, codex danger-full-access, devin auto-approve); scouts,
+                                         verifiers and reviewers stay read-only
   worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D] [--attempt-timeout D]
   ps [--json|--view]
   top [--once]                           live ViewDoc dashboard driven by view_changed SSE
