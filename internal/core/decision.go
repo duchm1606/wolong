@@ -505,7 +505,10 @@ func (t *tc) applyClosure(d decisionRow, choiceID string, w who) error {
 	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, d.TaskID).Scan(&open); err != nil {
 		return err
 	}
-	if open == 0 {
+	// An abort is final across every still-open decision: when the last of those
+	// decisions later closes, it must neither settle the aborted task back into
+	// the queue nor rewrite the frozen status it will be restored to.
+	if open == 0 && task.WaitReason != WaitAbortedByHuman {
 		switch task.Status {
 		case "parked_needs_decision", "parked_blocked":
 			if task.ArchiveClaimed.Valid {

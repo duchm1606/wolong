@@ -324,3 +324,123 @@ func TestEvidenceFloorStatusResetsAtANewLeaseEpoch(t *testing.T) {
 		}
 	}
 }
+
+// An idle Lead stays slot-less across an operator decision round-trip. The
+// ruling reactivates the task, but its verified commit is still waiting for
+// independent review: taking the only host slot back would deadlock quota 1.
+func TestIdleLeadStaysSlotlessAfterDecisionRoundTripAtQuotaOne(t *testing.T) {
+	v := New(t)
+	must(t, v.E.UpdateHostQuota(bg, alice, hostLocal, 1, 8))
+	setPolicy(t, v, rule("auth", "builder_verifier", globs("auth/**")))
+	id := v.Task("RM-9")
+	record(t, v, id, 1, passing("sha1", "auth/x.go"))
+	if v.Count(`SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND seat_id='lead' AND state='active'`, id) != 0 {
+		t.Fatal("fixture: the idle Lead must already have yielded its slot")
+	}
+
+	ref, err := v.E.OpenDecision(bg, alice, core.OpenDecisionRequest{TaskID: id, Escalation: contract.EscalationNeedsDecision, Tier: contract.TierRoutine,
+		Summary: "Proceed with the reviewed change?", Evidence: []string{"operator review requested"}, Choices: Choices(), DefaultChoiceID: "opt_keep", CostOfWaiting: "review is blocked"})
+	must(t, err)
+	if st := task(t, v, id); st.Status != "parked_needs_decision" {
+		t.Fatalf("fixture: the decision must park the task: %+v", st)
+	}
+	_, err = v.E.ResolveDecision(bg, alice, core.ResolveRequest{DecisionID: ref.DecisionID, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
+	must(t, err)
+
+	st := task(t, v, id)
+	if st.Status != "active" || st.Tier != "ACTIVE" || st.Reason != "" || st.Queued {
+		t.Fatalf("the ruling must reactivate the task without queueing it: %+v", st)
+	}
+	if v.Count(`SELECT COUNT(*) FROM tasks WHERE task_id=? AND archive_grace_until IS NULL AND archive_claimed_at IS NULL`, id) != 1 {
+		t.Fatal("reactivation must clear any archive claim and grace deadline")
+	}
+	if n := v.Count(`SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND seat_id='lead' AND state='active'`, id); n != 0 {
+		t.Fatalf("an idle Lead awaiting review re-acquired %d active slot(s)", n)
+	}
+	if n := slots(v, hostLocal); n != 0 {
+		t.Fatalf("the host's only slot must still be free for the reviewer, used=%d", n)
+	}
+	if _, _, status, _ := floor(v, id); status != string(contract.FloorPendingBeforeAcceptance) {
+		t.Fatalf("the evidence floor must still await acceptance: %q", status)
+	}
+	slot, err := dispatchReviewer(v, id, "verifier-1", "sha1")
+	if err != nil {
+		t.Fatalf("the reviewer must fit in the slot the Lead did not retake: %v", err)
+	}
+	must(t, v.E.ReleaseSeat(bg, slot.SlotID))
+}
+
+func openDecisionWithChoices(t *testing.T, v *Env, taskID string, choices []contract.Choice, def string) string {
+	t.Helper()
+	ref, err := v.E.OpenDecision(bg, alice, core.OpenDecisionRequest{TaskID: taskID, Escalation: contract.EscalationNeedsDecision, Tier: contract.TierRoutine,
+		Summary: "What should happen to this task?", Evidence: []string{"operator escalation"}, Choices: choices, DefaultChoiceID: def, CostOfWaiting: "work remains blocked"})
+	must(t, err)
+	return ref.DecisionID
+}
+
+func abortChoices() []contract.Choice {
+	return []contract.Choice{{ChoiceID: core.ChoiceAbortTask, Label: "1. Abort"}, {ChoiceID: "opt_continue", Label: "2. Continue"}}
+}
+
+// Closing an unrelated open decision must not resurrect a task another ruling
+// already aborted: the abort is final until a human explicitly reopens the work.
+func TestSecondDecisionClosureDoesNotReviveAbortedTask(t *testing.T) {
+	v := New(t)
+	id := v.Task("RM-10")
+	d1 := openDecisionWithChoices(t, v, id, abortChoices(), core.ChoiceAbortTask)
+	d2 := openDecisionWithChoices(t, v, id, Choices(), "opt_keep")
+	if v.Count(`SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, id) != 2 {
+		t.Fatal("fixture: exactly two decisions must be open")
+	}
+
+	_, err := v.E.ResolveDecision(bg, alice, core.ResolveRequest{DecisionID: d1, ExpectedDecisionRevision: 1, ChoiceID: core.ChoiceAbortTask})
+	must(t, err)
+	if st := task(t, v, id); st.Status != "parked_blocked" || st.Reason != core.WaitAbortedByHuman {
+		t.Fatalf("fixture: abort did not stick: %+v", st)
+	}
+	_, err = v.E.ResolveDecision(bg, alice, core.ResolveRequest{DecisionID: d2, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
+	must(t, err)
+
+	st := task(t, v, id)
+	if st.Status != "parked_blocked" || st.Tier != "PARKED" || st.Reason != core.WaitAbortedByHuman || st.Queued {
+		t.Fatalf("closing the second decision revived the aborted task: %+v", st)
+	}
+	if n := taskSlots(v, id); n != 0 {
+		t.Fatalf("the revived task holds %d active slot(s)", n)
+	}
+	if state, reason := leaseState(v, id, 1); state != "ended" || reason != "aborted" {
+		t.Fatalf("the aborted lease must remain ended: %s %s", state, reason)
+	}
+}
+
+// The frozen form of the same race must keep the abort as the status restored
+// when the partitioned host reconnects.
+func TestSecondDecisionClosureDoesNotRewriteFrozenAbortedTask(t *testing.T) {
+	v := New(t)
+	id := v.Task("RM-11")
+	d1 := openDecisionWithChoices(t, v, id, abortChoices(), core.ChoiceAbortTask)
+	d2 := openDecisionWithChoices(t, v, id, Choices(), "opt_keep")
+	partition(t, v)
+	if st := task(t, v, id); st.Status != "frozen_partition" || st.FrozenFrom != "parked_needs_decision" {
+		t.Fatalf("fixture: task must freeze from its decision park: %+v", st)
+	}
+
+	_, err := v.E.ResolveDecision(bg, alice, core.ResolveRequest{DecisionID: d1, ExpectedDecisionRevision: 1, ChoiceID: core.ChoiceAbortTask})
+	must(t, err)
+	if st := task(t, v, id); st.Status != "frozen_partition" || st.FrozenFrom != "parked_blocked" || st.Reason != core.WaitAbortedByHuman {
+		t.Fatalf("fixture: frozen abort was not recorded as the restore state: %+v", st)
+	}
+	_, err = v.E.ResolveDecision(bg, alice, core.ResolveRequest{DecisionID: d2, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
+	must(t, err)
+
+	st := task(t, v, id)
+	if st.Status != "frozen_partition" || st.FrozenFrom != "parked_blocked" || st.Reason != core.WaitAbortedByHuman {
+		t.Fatalf("closing the second decision rewrote the frozen abort: %+v", st)
+	}
+	_, err = v.E.HostHeartbeat(bg, hostLocal, contract.HostHeartbeat{HeldLeases: []contract.HeldLease{{TaskID: id, LeaseEpoch: 1}}})
+	must(t, err)
+	st = task(t, v, id)
+	if st.Status != "parked_blocked" || st.Tier != "PARKED" || st.Reason != core.WaitAbortedByHuman || st.Queued {
+		t.Fatalf("reconnect must restore the abort, not runnable work: %+v", st)
+	}
+}

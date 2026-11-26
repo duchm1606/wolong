@@ -185,6 +185,21 @@ func (t *tc) leadIdle(taskID string) (bool, error) {
 	return status == string(contract.FloorPendingBeforeAcceptance), err
 }
 
+// leadAwaitingReviewAtEpoch reports whether reactivating the task should not
+// give its Lead compute: a verified commit at the task's current, still-open
+// lease epoch is already awaiting independent review. An ended lease fails this
+// check even if the stale floor row still says pending; placement must advance
+// the epoch and start a real Lead instead.
+func (t *tc) leadAwaitingReviewAtEpoch(taskID string, epoch int) (bool, error) {
+	var n int
+	err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM tasks k
+		JOIN task_leases l ON l.task_id=k.task_id AND l.lease_epoch=? AND l.state='active'
+		WHERE k.task_id=? AND k.evidence_floor_status=?
+		AND EXISTS (SELECT 1 FROM task_facts f WHERE f.task_id=k.task_id AND f.lease_epoch=? AND f.verify_exit_code=0)`,
+		epoch, taskID, string(contract.FloorPendingBeforeAcceptance), epoch).Scan(&n)
+	return n > 0, err
+}
+
 // resetFloorForNewEpoch clears the evidence floor STATUS when the lease epoch
 // advances: facts are per epoch, so "satisfied" or "pending" from the previous
 // epoch must not be shown at a new epoch that has no commit yet. The ratchet
@@ -228,6 +243,22 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 	}
 	if task.Stop != "" {
 		return false, waitReasonForStop(task.Stop), nil
+	}
+	// A Lead awaiting independent review is deliberately idle. Reactivating the
+	// task after a decision round-trip must not consume compute: at quota 1 that
+	// slot is needed by the reviewer the task is waiting for. Because no slot is
+	// acquired, host capacity and availability do not gate this activation.
+	idle, err := t.leadAwaitingReviewAtEpoch(task.ID, task.Epoch)
+	if err != nil {
+		return false, "", err
+	}
+	if idle {
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, wait_deadline_at=NULL, ever_started=1, archive_grace_until=NULL, archive_claimed_at=NULL, updated_at=? WHERE task_id=?`, t.now, task.ID); err != nil {
+			return false, "", err
+		}
+		_, err := t.event(task.ID, task.Project, "task.lead_idle", fmt.Sprintf("Task active without Lead slot: verified commit awaits independent review (lease epoch %d)", task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
+			map[string]any{"leaseEpoch": task.Epoch, "reason": "awaiting_independent_review"})
+		return true, "", err
 	}
 	hostID := task.Home
 	if hostID == "" {
@@ -301,7 +332,7 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, wait_deadline_at=NULL, ever_started=1, archive_grace_until=NULL, archive_claimed_at=NULL, updated_at=? WHERE task_id=?`, t.now, task.ID); err != nil {
 		return false, "", err
 	}
-	_, err := t.event(task.ID, task.Project, "task.placed", fmt.Sprintf("Lead slot acquired on host %s (lease epoch %d)", hostID, task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
+	_, err = t.event(task.ID, task.Project, "task.placed", fmt.Sprintf("Lead slot acquired on host %s (lease epoch %d)", hostID, task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
 		map[string]any{"hostId": hostID, "leaseEpoch": task.Epoch})
 	return true, "", err
 }
