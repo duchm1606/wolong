@@ -1,0 +1,154 @@
+// Command fixtureharness is a fake coding-agent CLI for tests. It is compiled
+// and pointed at by the live driver flags, so the runner is exercised end to end
+// without any real harness binary, network or paid model call.
+//
+// It answers to both argv shapes the live drivers use: "exec ... -C <dir> -"
+// (a writable builder) and "-p ..." (a read-only seat). The prompt arrives on
+// stdin. What it does is steered by FIXTURE_* variables of its environment.
+//
+//	FIXTURE_BUILD   commit (default) | nocommit | dirty | hang | slowcommit | fail
+//	FIXTURE_FILE    file the builder creates (default danger.txt when the prompt mentions danger, else plain.txt)
+//	FIXTURE_REVIEW  clean (default) | defects | defects_once | none | fail
+//	FIXTURE_SLEEP   duration of slowcommit / hang
+//	FIXTURE_PIDFILE where hang records "<pid> <grandchild pid>"
+//	FIXTURE_STATE   directory for per-run markers (defects_once)
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func main() {
+	if os.Getenv("FIXTURE_GRANDCHILD") == "1" {
+		time.Sleep(10 * time.Minute)
+		return
+	}
+	prompt, _ := io.ReadAll(os.Stdin)
+	p := string(prompt)
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "exec" {
+		builder(args, p)
+		return
+	}
+	readOnly(p)
+}
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func git(dir string, a ...string) {
+	cmd := exec.Command("git", a...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "git %v: %v\n%s", a, err, out)
+		os.Exit(4)
+	}
+}
+
+func builder(args []string, prompt string) {
+	dir, _ := os.Getwd()
+	for i, a := range args {
+		if a == "-C" && i+1 < len(args) {
+			dir = args[i+1]
+		}
+	}
+	mode := env("FIXTURE_BUILD", "commit")
+	fmt.Println("builder: reading the task")
+	name := env("FIXTURE_FILE", "")
+	if name == "" { // the title steers it: a "danger" task touches a file the blast-radius rules match
+		name = "plain.txt"
+		if strings.Contains(prompt, "danger") {
+			name = "danger.txt"
+		}
+	}
+	if strings.Contains(prompt, "found defects") {
+		name = "fix-" + name // the fix cycle: a second, distinct change
+	}
+	write := func() {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("built by the fixture builder\n"), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(4)
+		}
+		fmt.Println("builder: wrote " + name)
+	}
+	switch mode {
+	case "fail":
+		fmt.Fprintln(os.Stderr, "builder: giving up")
+		os.Exit(3)
+	case "nocommit":
+		write()
+		fmt.Println("builder: done (forgot to commit)")
+	case "dirty":
+		write()
+		git(dir, "add", "-A")
+		git(dir, "commit", "-q", "-m", "fixture commit")
+		_ = os.WriteFile(filepath.Join(dir, "leftover.txt"), []byte("x\n"), 0o644)
+		fmt.Println("builder: done (left a file behind)")
+	case "hang":
+		gc := exec.Command(os.Args[0])
+		gc.Env = append(os.Environ(), "FIXTURE_GRANDCHILD=1")
+		if err := gc.Start(); err == nil {
+			if pf := os.Getenv("FIXTURE_PIDFILE"); pf != "" {
+				_ = os.WriteFile(pf, []byte(strconv.Itoa(os.Getpid())+" "+strconv.Itoa(gc.Process.Pid)+"\n"), 0o600)
+			}
+		}
+		fmt.Println("builder: working (this will take a while)")
+		time.Sleep(10 * time.Minute)
+	case "slowcommit":
+		d, _ := time.ParseDuration(env("FIXTURE_SLEEP", "1s"))
+		fmt.Println("builder: working")
+		time.Sleep(d)
+		write()
+		git(dir, "add", "-A")
+		git(dir, "commit", "-q", "-m", "fixture commit")
+		fmt.Println("builder: committed")
+	default:
+		write()
+		git(dir, "add", "-A")
+		git(dir, "commit", "-q", "-m", "fixture commit: "+name)
+		fmt.Println("builder: committed " + name)
+	}
+}
+
+func readOnly(prompt string) {
+	switch {
+	case strings.Contains(prompt, "read-only scout"):
+		fmt.Println("scout: looked at the repository")
+		fmt.Println("scout: the work belongs in a new file at the top level")
+		fmt.Println("scout: risk is low")
+	case strings.Contains(prompt, "independent read-only reviewer"):
+		fmt.Println("reviewer: read the diff")
+		switch env("FIXTURE_REVIEW", "clean") {
+		case "fail":
+			fmt.Fprintln(os.Stderr, "reviewer: crashed")
+			os.Exit(3)
+		case "none":
+			fmt.Println("reviewer: looks fine to me")
+		case "defects":
+			fmt.Println("VERDICT: DEFECTS: the change misses an error path")
+		case "defects_once":
+			marker := filepath.Join(env("FIXTURE_STATE", os.TempDir()), "defects-once")
+			if _, err := os.Stat(marker); err != nil {
+				_ = os.WriteFile(marker, []byte("x"), 0o600)
+				fmt.Println("VERDICT: DEFECTS: the change misses an error path")
+			} else {
+				fmt.Println("VERDICT: CLEAN")
+			}
+		default:
+			fmt.Println("VERDICT: CLEAN")
+		}
+	default:
+		fmt.Println("fixture: nothing to do")
+	}
+}

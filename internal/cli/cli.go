@@ -87,6 +87,11 @@ Commands:
   serve --db PATH [--listen ADDR] [--bootstrap-local] [--expiry-interval D] [--decision-ttl D]
         [--outbound-sweep-interval D] [--heartbeat-interval D] [--heartbeat-timeout D] [--partition-ttl D]
         [--archive-grace D] [--host-sweep-interval D] [--lifecycle-sweep-interval D] [--workspace-root DIR]
+        [--claude-bin PATH] [--codex-bin PATH] [--devin-bin PATH]
+        [--repo DIR --verify-cmd CMD [--runner-interval D]]
+                                         --repo turns on the seat launcher: read-only scouts, builders in per-task git
+                                         worktrees under --workspace-root, independent verifiers/reviewers per the
+                                         blast-radius rules, and acceptance only on a runner-verified commit
   worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D] [--attempt-timeout D]
   ps [--json|--view]
   top [--once]                           live ViewDoc dashboard driven by view_changed SSE

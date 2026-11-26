@@ -1,0 +1,498 @@
+package runner
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/duchoang/wolong/internal/contract"
+	"github.com/duchoang/wolong/internal/harness"
+)
+
+func bg() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), ioTimeout)
+}
+
+// ---- scout ---------------------------------------------------------------------
+
+func (r *Runner) startScout(t contract.RunnableTask) {
+	key := "scout:" + t.TaskID
+	if r.coolingDown(key) {
+		return
+	}
+	r.start(key, t.TaskID, kindScout, t.LeaseEpoch, func(ctx context.Context) { r.scout(ctx, t, key) })
+}
+
+// scout runs the read-only first look at a task that holds no write lease yet.
+// The seat is pinned to the repository's HEAD commit, holds one host slot for as
+// long as it runs, and gives it back when it ends.
+func (r *Runner) scout(ctx context.Context, t contract.RunnableTask, key string) {
+	say := r.emitter(t.TaskID, contract.ScoutSeatID)
+	head, err := r.wt.SourceHead(ctx)
+	if err != nil {
+		r.logf("scout %s: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	}
+	routing, err := r.cfg.Engine.EffectiveRouting(ctx)
+	if err != nil {
+		r.logf("scout %s: routing: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	}
+	auth := harness.Authority{ReadOnly: true}
+	route, _, err := resolveRoute(r.cfg.Registry, routing, RoleScout, auth, nil)
+	if err != nil {
+		say("no_route", err.Error())
+		r.cooldown(key)
+		return
+	}
+	slot, err := r.cfg.Engine.DispatchReadOnlySeat(ctx, contract.SeatDispatchRequest{TaskID: t.TaskID, SeatID: contract.ScoutSeatID, DriverID: route.DriverID, SnapshotRef: head})
+	if err != nil {
+		if !noCapacity(err) && ctx.Err() == nil {
+			r.logf("scout %s: dispatch: %v", t.TaskID, err)
+		}
+		r.cooldown(key)
+		return
+	}
+	defer func() {
+		c, cancel := bg()
+		defer cancel()
+		if err := r.cfg.Engine.ReleaseSeat(c, slot.SlotID); err != nil {
+			r.logf("scout %s: release slot: %v", t.TaskID, err)
+		}
+	}()
+	if slot.HostID != r.cfg.HostID {
+		say("placed_elsewhere", "scout was placed on host "+slot.HostID+"; this runner serves "+r.cfg.HostID)
+		return
+	}
+	say("started", fmt.Sprintf("read-only scout on %s at %s", route.DriverID, short(head)))
+	out, err := r.runSeat(ctx, route, harness.SeatSpec{
+		SeatID: contract.ScoutSeatID, TaskID: t.TaskID, Role: RoleScout, Authority: auth, Workdir: r.cfg.Repo, Prompt: scoutPrompt(t, head),
+	}, t.LeaseEpoch)
+	_ = out
+	switch {
+	case ctx.Err() != nil:
+		return
+	case err != nil:
+		say("failed", "scout ended with an error: "+clip(err.Error(), 200))
+	default:
+		say("finished", "scout finished")
+	}
+}
+
+// ---- builder -------------------------------------------------------------------
+
+// build runs one builder cycle: provision the worktree, run a writable seat bound
+// to (task, lease epoch), then check what it did against reality: a new commit,
+// a clean tree, and a verification command the runner ran itself.
+func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect) {
+	eng, host, epoch := r.cfg.Engine, r.cfg.HostID, t.LeaseEpoch
+	say := r.emitter(t.TaskID, contract.LeadSeatID)
+	key := "task:" + t.TaskID
+
+	wt, err := r.wt.Provision(ctx, t.TaskID)
+	if err != nil {
+		say("workspace_failed", "could not provision the task worktree: "+clip(err.Error(), 200))
+		r.logf("build %s: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	}
+	r.mu.Lock()
+	st := r.stateOf(t.TaskID, epoch)
+	reported := st.ckpt
+	lastFail := st.lastFail
+	r.mu.Unlock()
+	if !reported {
+		if _, err := eng.ReportCheckpoint(ctx, host, contract.CheckpointReport{TaskID: t.TaskID, LeaseEpoch: epoch, WIPBranch: wt.Branch, WorkspacePath: wt.Path, Summary: "task worktree provisioned"}); err != nil {
+			r.abortOrCool(err, "build "+t.TaskID+": checkpoint", key)
+			return
+		}
+		r.mu.Lock()
+		r.stateOf(t.TaskID, epoch).ckpt = true
+		r.mu.Unlock()
+	}
+
+	routing, err := eng.EffectiveRouting(ctx)
+	if err != nil {
+		r.abortOrCool(err, "build "+t.TaskID+": routing", key)
+		return
+	}
+	auth := harness.Authority{WriteScope: []string{wt.Path}}
+	route, _, err := resolveRoute(r.cfg.Registry, routing, RoleBuilder, auth, nil)
+	if err != nil {
+		say("no_route", err.Error())
+		r.cooldown(key)
+		return
+	}
+	if err := eng.AdmitSeat(ctx, t.TaskID, route.DriverID, auth); err != nil {
+		say("admission_refused", clip(err.Error(), 200))
+		r.abortOrCool(err, "build "+t.TaskID+": admit", key)
+		return
+	}
+	r.mu.Lock()
+	r.stateOf(t.TaskID, epoch).builder = &route
+	r.mu.Unlock()
+
+	before, err := wt.Head(ctx)
+	if err != nil {
+		r.logf("build %s: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	}
+	say("started", fmt.Sprintf("builder on %s starts at %s in %s", route.DriverID, short(before), wt.Branch))
+	_, runErr := r.runSeat(ctx, route, harness.SeatSpec{
+		SeatID: contract.LeadSeatID, TaskID: t.TaskID, Role: RoleBuilder, Authority: auth, Workdir: wt.Path, Prompt: buildPrompt(t, wt, fix, lastFail),
+	}, epoch)
+	if ctx.Err() != nil {
+		return // stopped, paused, frozen or superseded: nothing it produced is accepted
+	}
+	if runErr != nil {
+		r.failCycle(t, "build", seatFamily(runErr), "builder seat failed: "+clip(runErr.Error(), 240))
+		return
+	}
+
+	head, err := wt.Head(ctx)
+	if err != nil {
+		r.logf("build %s: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	}
+	if head == before {
+		r.failCycle(t, "build", FamilyNoCommit, "builder ended without making a new commit")
+		return
+	}
+	if dirty, err := wt.Dirty(ctx); err != nil {
+		r.logf("build %s: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	} else if dirty {
+		r.failCycle(t, "build", FamilyDirty, "builder left uncommitted changes; the verification must describe the commit, so everything must be committed or discarded")
+		return
+	}
+	vr, err := wt.Verify(ctx, r.cfg.VerifyCmd, func(s harness.Session) func() { return r.track(t.TaskID, epoch, "verify", s) })
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		r.logf("build %s: verification could not run: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	}
+	if vr.ExitCode != 0 {
+		how := fmt.Sprintf("exited %d", vr.ExitCode)
+		if vr.TimedOut {
+			how = "timed out"
+		}
+		r.failCycle(t, "build", FamilyVerifyFailed, fmt.Sprintf("verification %q %s: %s", r.cfg.VerifyCmd, how, vr.Digest))
+		return
+	}
+	base, err := wt.Base(ctx)
+	if err != nil {
+		r.logf("build %s: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	}
+	paths, err := wt.ChangedPaths(ctx, base)
+	if err != nil {
+		r.logf("build %s: %v", t.TaskID, err)
+		r.cooldown(key)
+		return
+	}
+	eval, err := eng.RecordCompletionFacts(ctx, host, epoch, t.TaskID, contract.CompletionFacts{
+		SeatID: contract.LeadSeatID, Branch: wt.Branch, CommitSHA: head, ChangedPaths: paths,
+		VerifyCmd: r.cfg.VerifyCmd, VerifyExitCode: vr.ExitCode, VerifyOutputDigest: vr.Digest,
+	})
+	if err != nil {
+		r.abortOrCool(err, "build "+t.TaskID+": completion facts", key)
+		return
+	}
+	r.mu.Lock()
+	st = r.stateOf(t.TaskID, epoch)
+	st.lastFail, st.failures, st.defects = "", 0, nil
+	r.mu.Unlock()
+	say("verified", fmt.Sprintf("commit %s verified (%q exit 0, %d file(s) changed); evidence floor %s needs %d independent review(s)", short(head), r.cfg.VerifyCmd, len(paths), eval.Topology, eval.RequiredReviewers))
+	if _, err := eng.ReportCheckpoint(ctx, host, contract.CheckpointReport{TaskID: t.TaskID, LeaseEpoch: epoch, WIPBranch: wt.Branch, WorkspacePath: wt.Path, Summary: "verified commit " + short(head)}); err != nil {
+		r.abortOrCool(err, "build "+t.TaskID+": checkpoint", key)
+		return
+	}
+	if eval.RequiredReviewers == 0 {
+		r.complete(ctx, contract.RunnableTask{TaskID: t.TaskID, LeaseEpoch: epoch, CommitSHA: head})
+	}
+}
+
+// abortOrCool handles an error from a Core write: a fenced refusal means this
+// runner's lease is gone and the work is simply abandoned; anything else is
+// logged and retried after a cool-down.
+func (r *Runner) abortOrCool(err error, what, key string) {
+	if fenced(err) {
+		r.logf("%s: refused, the lease no longer allows it: %v", what, err)
+		return
+	}
+	if r.life.Err() == nil {
+		r.logf("%s: %v", what, err)
+	}
+	r.cooldown(key)
+}
+
+// failCycle records one failed builder cycle and, when the breaker trips, says so.
+func (r *Runner) failCycle(t contract.RunnableTask, phase, family, summary string) {
+	say := r.emitter(t.TaskID, contract.LeadSeatID)
+	say("failed", fmt.Sprintf("%s: %s", family, summary))
+	c, cancel := bg()
+	defer cancel()
+	escalated, decisionID, err := r.cfg.Engine.RecordCycleFailure(c, r.cfg.HostID, t.LeaseEpoch, t.TaskID, phase, family, summary)
+	if err != nil {
+		r.abortOrCool(err, "cycle failure of "+t.TaskID, "task:"+t.TaskID)
+		return
+	}
+	r.mu.Lock()
+	st := r.stateOf(t.TaskID, t.LeaseEpoch)
+	st.lastFail = family + ": " + summary
+	st.failures++
+	capped := st.failures >= maxBuildFailures && !escalated
+	if capped {
+		st.gaveUp = true
+	}
+	if escalated {
+		st.failures = 0
+	}
+	r.mu.Unlock()
+	switch {
+	case escalated:
+		say("escalated", fmt.Sprintf("stuck loop (%s): task parked, decision %s needs a ruling", family, decisionID))
+	case capped:
+		say("gave_up", fmt.Sprintf("%d failed builder cycles at this lease: the runner stops retrying until restarted", maxBuildFailures))
+	}
+}
+
+// complete asks Core to accept the task. Core itself refuses unless the ledger
+// holds a passing fact at this lease epoch AND the evidence floor is satisfied.
+func (r *Runner) complete(ctx context.Context, t contract.RunnableTask) {
+	err := r.cfg.Engine.CompleteTask(ctx, r.cfg.HostID, t.LeaseEpoch, t.TaskID)
+	if err != nil {
+		r.abortOrCool(err, "completion of "+t.TaskID, "task:"+t.TaskID)
+		return
+	}
+	r.say(t.TaskID, contract.LeadSeatID, "completed", fmt.Sprintf("task accepted at commit %s", short(t.CommitSHA)))
+	r.mu.Lock()
+	delete(r.state, t.TaskID)
+	r.mu.Unlock()
+}
+
+// ---- verifier / team of reviewers ----------------------------------------------
+
+type reviewResult struct {
+	seatID  string
+	verdict contract.ReviewVerdict
+	summary string
+}
+
+// review dispatches the independent read-only reviewers the evidence floor
+// requires for the task's latest verified commit. Every seat is pinned to that
+// exact commit, runs on a distinct harness from the builder whenever one is
+// available, and holds a host slot through the host quota. When capacity is
+// short the missing reviewers wait: the floor is never lowered to fit.
+func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
+	eng, epoch, commit := r.cfg.Engine, t.LeaseEpoch, t.CommitSHA
+	key := "task:" + t.TaskID
+	n := t.RequiredReviewers
+	if n <= 0 {
+		r.logf("review %s: floor is %s but no reviewer is required", t.TaskID, t.EvidenceFloorStatus)
+		r.cooldown(key)
+		return
+	}
+	role := RoleReviewer
+	if n == 1 {
+		role = RoleVerifier
+	}
+	routing, err := eng.EffectiveRouting(ctx)
+	if err != nil {
+		r.abortOrCool(err, "review "+t.TaskID+": routing", key)
+		return
+	}
+	auth := harness.Authority{ReadOnly: true}
+	r.mu.Lock()
+	st := r.stateOf(t.TaskID, epoch)
+	var avoid *Route
+	if st.builder != nil {
+		b := *st.builder
+		avoid = &b
+	}
+	r.mu.Unlock()
+	if avoid == nil { // after a restart: what the builder would be routed to now
+		if b, _, err := resolveRoute(r.cfg.Registry, routing, RoleBuilder, harness.Authority{WriteScope: []string{r.wt.Path(t.TaskID)}}, nil); err == nil {
+			avoid = &b
+		}
+	}
+	wt := Worktree{TaskID: t.TaskID, Path: r.wt.Path(t.TaskID), Branch: BranchPrefix + t.TaskID, m: r.wt}
+
+	var wg sync.WaitGroup
+	results := make(chan reviewResult, n)
+	waiting := false
+	for i := 1; i <= n; i++ {
+		seatID := fmt.Sprintf("%s-%d", role, i)
+		r.mu.Lock()
+		done := st.reviews[commit][seatID] != ""
+		r.mu.Unlock()
+		if done {
+			continue
+		}
+		route, independent, err := resolveRoute(r.cfg.Registry, routing, role, auth, avoid)
+		if err != nil {
+			r.say(t.TaskID, seatID, "no_route", err.Error())
+			r.cooldown(key)
+			break
+		}
+		slot, err := eng.DispatchReadOnlySeat(ctx, contract.SeatDispatchRequest{TaskID: t.TaskID, SeatID: seatID, DriverID: route.DriverID, SnapshotRef: commit})
+		if err != nil {
+			switch {
+			case noCapacity(err):
+				waiting = true
+				r.say(t.TaskID, seatID, "review_waiting", fmt.Sprintf("no free seat slot for %s: the evidence floor still needs %d independent review(s), it is not lowered", seatID, n))
+			default:
+				r.abortOrCool(err, "review "+t.TaskID+": dispatch", key)
+			}
+			break
+		}
+		if slot.HostID != r.cfg.HostID {
+			r.say(t.TaskID, seatID, "placed_elsewhere", "reviewer was placed on host "+slot.HostID+"; this runner serves "+r.cfg.HostID)
+			c, cancel := bg()
+			_ = eng.ReleaseSeat(c, slot.SlotID)
+			cancel()
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				c, cancel := bg()
+				defer cancel()
+				if err := eng.ReleaseSeat(c, slot.SlotID); err != nil {
+					r.logf("review %s: release %s: %v", t.TaskID, slot.SlotID, err)
+				}
+			}()
+			if res, ok := r.reviewSeat(ctx, t, wt, role, seatID, route, independent, avoid); ok {
+				results <- res
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	var found []string
+	for res := range results {
+		if res.verdict == contract.VerdictDefectsFound {
+			found = append(found, res.seatID+": "+res.summary)
+		}
+	}
+	if len(found) > 0 {
+		r.mu.Lock()
+		r.stateOf(t.TaskID, epoch).defects = &defect{epoch: epoch, commit: commit, summary: strings.Join(found, " | ")}
+		r.mu.Unlock()
+	}
+	if waiting {
+		r.cooldown(key)
+	}
+}
+
+func (r *Runner) reviewSeat(ctx context.Context, t contract.RunnableTask, wt Worktree, role, seatID string, route Route, independent bool, avoid *Route) (reviewResult, bool) {
+	epoch, commit := t.LeaseEpoch, t.CommitSHA
+	say := r.emitter(t.TaskID, seatID)
+	how := "a different harness from the builder"
+	if !independent {
+		how = "the SAME harness family as the builder (no other capable harness is registered)"
+	} else if avoid != nil && route.sameDriver(*avoid) {
+		how = "a different model on the builder's harness"
+	}
+	say("started", fmt.Sprintf("%s reviews commit %s on %s (%s)", seatID, short(commit), route.DriverID, how))
+	out, err := r.runSeat(ctx, route, harness.SeatSpec{
+		SeatID: seatID, TaskID: t.TaskID, Role: role, Authority: harness.Authority{ReadOnly: true}, Workdir: wt.Path, Prompt: reviewPrompt(t, wt, commit),
+	}, epoch)
+	if ctx.Err() != nil {
+		return reviewResult{}, false
+	}
+	verdict, summary := parseVerdict(out, err)
+	c, cancel := bg()
+	defer cancel()
+	if err := r.cfg.Engine.RecordReviewVerdict(c, t.TaskID, epoch, commit, seatID, route.DriverID, route.Model, verdict, summary); err != nil {
+		r.abortOrCool(err, "review "+t.TaskID+": verdict of "+seatID, "task:"+t.TaskID)
+		return reviewResult{}, false
+	}
+	r.mu.Lock()
+	st := r.stateOf(t.TaskID, epoch)
+	if st.reviews[commit] == nil {
+		st.reviews[commit] = map[string]contract.ReviewVerdict{}
+	}
+	st.reviews[commit][seatID] = verdict
+	r.mu.Unlock()
+	say("verdict", fmt.Sprintf("%s: %s", verdict, clip(summary, 200)))
+	return reviewResult{seatID: seatID, verdict: verdict, summary: summary}, true
+}
+
+// parseVerdict reads a reviewer's structured verdict from its output. It fails
+// closed: a non-zero exit, a timeout, no verdict line, or any DEFECTS line makes
+// the verdict defects_found. Only an output with a "VERDICT: CLEAN" line and no
+// "VERDICT: DEFECTS" line, from a clean exit, is clean.
+func parseVerdict(out string, runErr error) (contract.ReviewVerdict, string) {
+	if runErr != nil {
+		return contract.VerdictDefectsFound, "review seat did not finish cleanly: " + clip(runErr.Error(), 200)
+	}
+	clean, defects := false, false
+	var summary string
+	for _, line := range strings.Split(out, "\n") {
+		l := strings.TrimSpace(line)
+		upper := strings.ToUpper(l)
+		switch {
+		case upper == "VERDICT: CLEAN" || strings.HasPrefix(upper, "VERDICT: CLEAN "):
+			clean = true
+			if summary == "" {
+				summary = strings.TrimSpace(l[len("VERDICT: CLEAN"):])
+			}
+		case strings.HasPrefix(upper, "VERDICT: DEFECTS"):
+			defects = true
+			rest := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(l[len("VERDICT: DEFECTS"):]), ":"))
+			if rest != "" {
+				summary = rest
+			}
+		}
+	}
+	switch {
+	case defects:
+		if summary == "" {
+			summary = "reviewer reported defects"
+		}
+		return contract.VerdictDefectsFound, summary
+	case clean:
+		if summary == "" {
+			summary = "no defects found"
+		}
+		return contract.VerdictClean, summary
+	}
+	return contract.VerdictDefectsFound, "review produced no parseable VERDICT line (failing closed)"
+}
+
+// ---- prompts -------------------------------------------------------------------
+
+func buildPrompt(t contract.RunnableTask, wt Worktree, fix *defect, lastFail string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are the builder seat for task %s: %s (%s %s).\n", t.TaskID, t.Title, t.RefKind, t.RefID)
+	fmt.Fprintf(&b, "Work ONLY inside this directory, a dedicated git worktree on branch %s. Implement the task, then commit ALL of your work with git. Leave no uncommitted changes.\n", wt.Branch)
+	b.WriteString("An external verification command is run by the runner after you exit; a task is never accepted on your own claim of being done.\n")
+	if fix != nil {
+		fmt.Fprintf(&b, "\nAn independent review of commit %s found defects. Fix them in a NEW commit:\n%s\n", short(fix.commit), fix.summary)
+	} else if lastFail != "" {
+		fmt.Fprintf(&b, "\nThe previous attempt failed: %s\nFix that, and commit.\n", lastFail)
+	}
+	return b.String()
+}
+
+func scoutPrompt(t contract.RunnableTask, head string) string {
+	return fmt.Sprintf("You are a read-only scout for task %s: %s (%s %s).\nThe repository is pinned at commit %s. Do NOT modify anything. Look at the code this task would touch and report, in a few short lines, where the work belongs and what could go wrong.\n",
+		t.TaskID, t.Title, t.RefKind, t.RefID, head)
+}
+
+func reviewPrompt(t contract.RunnableTask, wt Worktree, commit string) string {
+	return fmt.Sprintf("You are an independent read-only reviewer for task %s: %s (%s %s).\nReview commit %s on branch %s in this directory (use git show). Do NOT modify any file. Look for correctness defects, regressions and missing tests.\nEnd your answer with exactly one final line, either\nVERDICT: CLEAN\nor\nVERDICT: DEFECTS: <one-line summary of the defects>\n",
+		t.TaskID, t.Title, t.RefKind, t.RefID, commit, wt.Branch)
+}

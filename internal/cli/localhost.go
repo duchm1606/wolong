@@ -31,6 +31,18 @@ import (
 // example the daemon itself was suspended) reconnect and have its frozen tasks
 // restored; a bare heartbeat would leave them frozen with no way out.
 func localHeartbeat(ctx context.Context, st *store.Store, engine *core.Engine) error {
+	return localHeartbeatWith(ctx, st, engine, nil)
+}
+
+// stopFunc stops every process of a task on this host and confirms the stop to
+// Core once none is left alive (runner.Runner.StopTask).
+type stopFunc func(ctx context.Context, taskID string, leaseEpoch int) error
+
+// localHeartbeatWith is localHeartbeat for a daemon that runs seats itself
+// (--repo). A stop is then answered by killing the task's live seat process
+// trees and confirming only once they are verified dead, instead of waiting for
+// a slot-free ledger. With stop nil it is exactly localHeartbeat.
+func localHeartbeatWith(ctx context.Context, st *store.Store, engine *core.Engine, stop stopFunc) error {
 	rows, err := st.DB().QueryContext(ctx, `SELECT task_id, lease_epoch FROM tasks
 		WHERE home_host_id=? AND write_authority=1 AND status<>'done' AND lifecycle_tier IN ('ACTIVE','PARKED')
 		AND (stop_state IS NULL OR stop_state='stop_requested') ORDER BY task_id`, localHostID)
@@ -57,7 +69,19 @@ func localHeartbeat(ctx context.Context, st *store.Store, engine *core.Engine) e
 	if !ack.Accepted {
 		return fmt.Errorf("host %s was declared dead: its heartbeat is refused until it is replaced", localHostID)
 	}
+	var stopErrs []error
 	for _, l := range ack.StopRequested {
+		if stop != nil {
+			err := stop(ctx, l.TaskID, l.LeaseEpoch)
+			var ce *core.Error
+			if errors.As(err, &ce) && ce.Kind == core.KindConflict {
+				continue // the task moved on since the heartbeat; the next beat sees the new state
+			}
+			if err != nil {
+				stopErrs = append(stopErrs, err) // one stuck task must not keep the others from being stopped
+			}
+			continue
+		}
 		var slots int
 		if err := st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND state='active'`, l.TaskID).Scan(&slots); err != nil {
 			return err
@@ -74,7 +98,7 @@ func localHeartbeat(ctx context.Context, st *store.Store, engine *core.Engine) e
 			return err
 		}
 	}
-	return nil
+	return errors.Join(stopErrs...)
 }
 
 // localTeardownHooks is Core's archive seam for the local host, backed by
@@ -94,6 +118,9 @@ func localHeartbeat(ctx context.Context, st *store.Store, engine *core.Engine) e
 // another task's workspace. No component beneath root may be a symlink.
 type localTeardownHooks struct {
 	root string
+	// pids, when set, lists the live process ids of a task's seats (the runner's
+	// own); their process trees are killed before the workspace is removed.
+	pids func(taskID string) []int
 }
 
 // confine reports why the workspace is not this task's own directory under root.
@@ -142,9 +169,14 @@ func (h localTeardownHooks) Teardown(ctx context.Context, req contract.TeardownR
 	if err := h.confine(req.TaskID, req.WorkspacePath); err != nil {
 		return err
 	}
+	var roots []int
+	if h.pids != nil {
+		roots = h.pids(req.TaskID)
+	}
 	_, err := lifecycle.Teardown(ctx, lifecycle.Spec{
 		Workdir:     req.WorkspacePath,
 		AllowedRoot: h.root,
+		RootPIDs:    roots,
 		// The checkpoint gate already ran in Checkpoint (Core's order); this one
 		// re-asserts it so internal/lifecycle's own precondition is met.
 		Checkpointer: lifecycle.CheckpointFunc(func(context.Context) (lifecycle.CheckpointInfo, error) {

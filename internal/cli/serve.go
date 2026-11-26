@@ -28,6 +28,7 @@ import (
 	"github.com/duchoang/wolong/internal/harness/claude"
 	"github.com/duchoang/wolong/internal/harness/codex"
 	"github.com/duchoang/wolong/internal/harness/devin"
+	"github.com/duchoang/wolong/internal/runner"
 	"github.com/duchoang/wolong/internal/store"
 )
 
@@ -320,6 +321,8 @@ type daemonParts struct {
 	bootstrap bool
 	// liveDrivers are the harness drivers registered as live (opt-in), not stubs.
 	liveDrivers []string
+	// runner is the execution loop of host_local; nil unless --repo was given.
+	runner *runner.Runner
 }
 
 // daemonOptions are the serve knobs that are not part of the ledger.
@@ -334,7 +337,24 @@ type daemonOptions struct {
 	// harnesses selects the opt-in live harness drivers. The zero value keeps
 	// every driver an isolated stub that never runs a process.
 	harnesses harnessOptions
+	// runner opts in to the seat launcher and execution loop (--repo). The zero
+	// value keeps the daemon exactly what it was before Milestone 5.
+	runner runnerOptions
+	// log receives the runner's decision log (nil: discarded).
+	log io.Writer
 }
+
+// runnerOptions are the opt-in knobs of the execution loop.
+type runnerOptions struct {
+	// repo is the source repository every task worktree is created from. Empty disables the runner.
+	repo string
+	// verifyCmd is the verification command the runner runs in a task worktree.
+	verifyCmd string
+	// interval paces the runner's poll (0: the runner default).
+	interval time.Duration
+}
+
+func (o runnerOptions) enabled() bool { return o.repo != "" }
 
 // harnessOptions are the opt-in live harness drivers of `wolong serve`. A live
 // driver is registered only when its binary flag is set; otherwise the stub
@@ -570,11 +590,24 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 		return fail(err)
 	}
 
+	var run *runner.Runner
+	if opts.runner.enabled() {
+		if len(liveDrivers) == 0 {
+			return fail(errors.New("--repo needs at least one live harness driver (--claude-bin, --codex-bin or --devin-bin): a stub driver runs no process"))
+		}
+		run, err = runner.New(runner.Config{
+			Engine: engine, Registry: reg, HostID: localHostID, Repo: opts.runner.repo, WorkspaceRoot: opts.hosts.workspaceRoot,
+			VerifyCmd: opts.runner.verifyCmd, Interval: opts.runner.interval, Log: opts.log,
+		})
+		if err != nil {
+			return fail(err)
+		}
+	}
 	apiServer, err := api.NewServer(api.Config{Store: st, Engine: engine, Harnesses: reg, Tokens: tokens, ConnectorTokens: connectorTokens, HostTokens: hostTokens})
 	if err != nil {
 		return fail(err)
 	}
-	return &daemonParts{handler: apiServer, engine: engine, store: st, close: closeStore, tokenPath: tokenPath, bootstrap: bootstrap, hosts: opts.hosts, liveDrivers: liveDrivers}, nil
+	return &daemonParts{handler: apiServer, engine: engine, store: st, close: closeStore, tokenPath: tokenPath, bootstrap: bootstrap, hosts: opts.hosts, liveDrivers: liveDrivers, runner: run}, nil
 }
 
 // portalBaseURL turns a listen address into the URL operators reach the daemon
@@ -660,6 +693,9 @@ func runLifecycleSweeps(ctx context.Context, engine *core.Engine, hooks contract
 // runLocalHeartbeats keeps host_local alive from inside the daemon.
 func runLocalHeartbeats(ctx context.Context, parts *daemonParts, interval time.Duration, stderr io.Writer) {
 	runSweeps(ctx, "heartbeat", interval, stderr, func(ctx context.Context) error {
+		if parts.runner != nil {
+			return localHeartbeatWith(ctx, parts.store, parts.engine, parts.runner.StopTask)
+		}
 		return localHeartbeat(ctx, parts.store, parts.engine)
 	})
 }
@@ -693,6 +729,10 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&ho.devinAutoApprove, "devin-auto-approve", false, "grant the devin agent's permission requests for seats that are not read-only (default: deny); needs --devin-bin")
 	fs.DurationVar(&ho.timeout, "harness-timeout", 0, "default session timeout of every live harness driver (0: none)")
 	workspaceRoot := fs.String("workspace-root", "", "directory under which archive teardown may delete workspaces (default: <db dir>/workspaces)")
+	var ro runnerOptions
+	fs.StringVar(&ro.repo, "repo", "", "opt in to the seat launcher and execution loop: the source git repository task worktrees are created from (never modified); needs --verify-cmd and a live harness driver")
+	fs.StringVar(&ro.verifyCmd, "verify-cmd", "", "verification command the runner itself runs (sh -c) in a task worktree after the builder commits; exit 0 is the pass the evidence floor is measured against; needs --repo")
+	fs.DurationVar(&ro.interval, "runner-interval", 0, "how often the runner polls for runnable work (default 2s); needs --repo")
 	positional, err := parseInterspersed(fs, args, "bootstrap-local", "devin-auto-approve")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -728,12 +768,28 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	if abs, err := filepath.Abs(hosts.workspaceRoot); err == nil {
 		hosts.workspaceRoot = abs
 	}
+	if err := ro.validate(fs); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
+	}
+	if ro.enabled() {
+		pctx, pcancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := runner.PreflightPS(pctx)
+		if err == nil {
+			err = runner.PreflightRepo(pctx, ro.repo, hosts.workspaceRoot)
+		}
+		pcancel()
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		fmt.Fprintln(stderr, "error: listen:", err)
 		return 1
 	}
-	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String(), hosts: hosts, harnesses: ho})
+	parts, err := prepareDaemon(context.Background(), *dbPath, daemonOptions{bootstrap: *bootstrap, decisionTTL: *decisionTTL, listenAddr: ln.Addr().String(), hosts: hosts, harnesses: ho, runner: ro, log: stderr})
 	if err != nil {
 		ln.Close()
 		fmt.Fprintln(stderr, "error: prepare daemon:", err)
@@ -769,6 +825,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if parts.runner != nil {
+		fmt.Fprintf(stdout, "runner: on (repo %s, workspaces %s, verify %q)\n", ro.repo, hosts.workspaceRoot, ro.verifyCmd)
+	}
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// The sweeper stops before the store closes (defers run last-in first-out).
@@ -782,8 +841,15 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 	goSweep(func() { runHostSweeps(sweepCtx, parts.engine, hosts.hostSweepInterval, stderr) })
 	goSweep(func() {
-		runLifecycleSweeps(sweepCtx, parts.engine, localTeardownHooks{root: hosts.workspaceRoot}, hosts.lifecycleSweepInterval, stderr)
+		hooks := localTeardownHooks{root: hosts.workspaceRoot}
+		if parts.runner != nil {
+			hooks.pids = parts.runner.ActivePIDs
+		}
+		runLifecycleSweeps(sweepCtx, parts.engine, hooks, hosts.lifecycleSweepInterval, stderr)
 	})
+	if parts.runner != nil {
+		goSweep(func() { parts.runner.Run(sweepCtx) })
+	}
 	defer func() { stopSweeps(); sweeps.Wait() }()
 	select {
 	case <-signals.Done():
@@ -803,4 +869,34 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: serve:", err)
 		return 1
 	}
+}
+
+// validate rejects runner flag combinations that would silently do nothing, and
+// an execution loop with no way to verify its own work. It also normalises repo
+// to an absolute path.
+func (o *runnerOptions) validate(fs *flag.FlagSet) error {
+	intervalSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "runner-interval" {
+			intervalSet = true
+		}
+	})
+	if !o.enabled() {
+		if o.verifyCmd != "" || intervalSet {
+			return errors.New("--verify-cmd and --runner-interval need --repo (the execution loop is opt-in)")
+		}
+		return nil
+	}
+	if strings.TrimSpace(o.verifyCmd) == "" {
+		return errors.New("--repo needs --verify-cmd: a task is never accepted on a seat's own claim, the runner runs the verification itself")
+	}
+	if o.interval < 0 || (intervalSet && o.interval == 0) {
+		return errors.New("--runner-interval must be positive")
+	}
+	abs, err := filepath.Abs(o.repo)
+	if err != nil {
+		return err
+	}
+	o.repo = abs
+	return nil
 }
