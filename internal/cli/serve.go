@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -346,15 +347,28 @@ type daemonOptions struct {
 
 // runnerOptions are the opt-in knobs of the execution loop.
 type runnerOptions struct {
-	// repo is the source repository every task worktree is created from. Empty disables the runner.
+	// repo is the source repository the task worktrees of every project that is
+	// not in projects are created from. Empty (with no projects) disables the runner.
 	repo string
-	// verifyCmd is the verification command the runner runs in a task worktree.
+	// baseBranch is the ref of repo that worktrees fork from ("": its HEAD).
+	baseBranch string
+	// verifyCmd is the verification command the runner runs in a task worktree
+	// (the default of every project that sets none).
 	verifyCmd string
+	// projectsFile is the JSON file projects are read from (--projects-file).
+	projectsFile string
+	// projects maps a project id to its own repository, base branch and
+	// verification command. Host-local: it is not part of Core's configuration.
+	projects map[string]runner.ProjectConfig
+	// fullAccessBuilders runs builder seats with no sandbox (--full-access-builders).
+	fullAccessBuilders bool
 	// interval paces the runner's poll (0: the runner default).
 	interval time.Duration
 }
 
-func (o runnerOptions) enabled() bool { return o.repo != "" }
+func (o runnerOptions) enabled() bool {
+	return o.repo != "" || len(o.projects) > 0 || o.projectsFile != ""
+}
 
 // harnessOptions are the opt-in live harness drivers of `wolong serve`. A live
 // driver is registered only when its binary flag is set; otherwise the stub
@@ -378,6 +392,12 @@ type harnessOptions struct {
 	// because a stub starts no process, so a runner that fell back to one would
 	// "run" a seat that does nothing.
 	liveOnly bool
+
+	// fullAccessBuilders makes every live driver run a seat whose authority
+	// constrains nothing (the builder, in a runner with unrestricted builders)
+	// with the host user's full permissions and no sandbox. Constrained seats
+	// (read-only) keep the enforcement they asked for on every driver.
+	fullAccessBuilders bool
 }
 
 // kvFlag is a repeatable `key=value` flag.
@@ -468,7 +488,11 @@ func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error)
 	}
 	var err error
 	if o.claudeBin != "" {
-		err = add(claude.NewLive(claude.LiveConfig{BinaryPath: o.claudeBin, DefaultTimeout: o.timeout}), true)
+		cc := claude.LiveConfig{BinaryPath: o.claudeBin, DefaultTimeout: o.timeout}
+		if o.fullAccessBuilders {
+			cc.DefaultPermissionMode = "bypassPermissions"
+		}
+		err = add(claude.NewLive(cc), true)
 	} else if !o.liveOnly {
 		err = add(claude.New(), false)
 	}
@@ -478,7 +502,7 @@ func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error)
 	if o.codexBin != "" {
 		err = add(codex.NewLive(codex.LiveConfig{
 			BinaryPath: o.codexBin, Model: o.codexModel, Profile: o.codexProfile, Provider: o.codexProvider,
-			ConfigOverrides: o.codexConfig, DefaultTimeout: o.timeout,
+			ConfigOverrides: o.codexConfig, DefaultTimeout: o.timeout, UnrestrictedWrite: o.fullAccessBuilders,
 		}), true)
 	} else if !o.liveOnly {
 		err = add(codex.New(), false)
@@ -492,7 +516,7 @@ func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error)
 	if o.devinBin != "" {
 		err = add(devin.NewLive(devin.LiveConfig{
 			BinaryPath: o.devinBin, Args: o.devinArgs, ReadOnlyMode: o.devinReadOnlyMode, WriteMode: o.devinWriteMode,
-			AutoApprove: o.devinAutoApprove, DefaultTimeout: o.timeout,
+			AutoApprove: o.devinAutoApprove || o.fullAccessBuilders, DefaultTimeout: o.timeout,
 		}), true)
 		if err != nil {
 			return nil, nil, err
@@ -564,12 +588,13 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 	}
 	harnesses := opts.harnesses
 	harnesses.liveOnly = opts.runner.enabled() // a live runner never sees (or falls back to) a no-op stub
+	harnesses.fullAccessBuilders = opts.runner.enabled() && opts.runner.fullAccessBuilders
 	reg, liveDrivers, err := buildHarnessRegistry(harnesses)
 	if err != nil {
 		return fail(err)
 	}
 	if opts.runner.enabled() && len(liveDrivers) == 0 {
-		return fail(errors.New("--repo needs at least one live harness driver (--claude-bin, --codex-bin or --devin-bin): a stub driver runs no process"))
+		return fail(errors.New("--repo and --projects-file need at least one live harness driver (--claude-bin, --codex-bin or --devin-bin): a stub driver runs no process"))
 	}
 	portal := portalBaseURL(opts.listenAddr)
 	engine := core.New(st, core.Options{
@@ -605,7 +630,8 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 	var run *runner.Runner
 	if opts.runner.enabled() {
 		run, err = runner.New(runner.Config{
-			Engine: engine, Registry: reg, HostID: localHostID, Repo: opts.runner.repo, WorkspaceRoot: opts.hosts.workspaceRoot,
+			Engine: engine, Registry: reg, HostID: localHostID, Repo: opts.runner.repo, BaseBranch: opts.runner.baseBranch,
+			Projects: opts.runner.projects, UnrestrictedBuilders: opts.runner.fullAccessBuilders, WorkspaceRoot: opts.hosts.workspaceRoot,
 			VerifyCmd: opts.runner.verifyCmd, Interval: opts.runner.interval, Log: opts.log,
 		})
 		if err != nil {
@@ -740,9 +766,12 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	workspaceRoot := fs.String("workspace-root", "", "directory under which archive teardown may delete workspaces (default: <db dir>/workspaces)")
 	var ro runnerOptions
 	fs.StringVar(&ro.repo, "repo", "", "opt in to the seat launcher and execution loop: the source git repository task worktrees are created from (never modified); needs --verify-cmd and a live harness driver")
-	fs.StringVar(&ro.verifyCmd, "verify-cmd", "", "verification command the runner itself runs (sh -c) in a task worktree after the builder commits; exit 0 is the pass the evidence floor is measured against; needs --repo")
-	fs.DurationVar(&ro.interval, "runner-interval", 0, "how often the runner polls for runnable work (default 2s); needs --repo")
-	positional, err := parseInterspersed(fs, args, "bootstrap-local", "devin-auto-approve")
+	fs.StringVar(&ro.verifyCmd, "verify-cmd", "", "verification command the runner itself runs (sh -c) in a task worktree after the builder commits; exit 0 is the pass the evidence floor is measured against; needs --repo (or is the default of --projects-file entries that set none)")
+	fs.DurationVar(&ro.interval, "runner-interval", 0, "how often the runner polls for runnable work (default 2s); needs --repo or --projects-file")
+	fs.StringVar(&ro.baseBranch, "base-branch", "", "ref of --repo that task worktrees fork from and changes are measured against (default: the repository's HEAD); needs --repo")
+	fs.StringVar(&ro.projectsFile, "projects-file", "", `JSON file mapping a project id to its own repository: {"proj_a": {"repoPath": "...", "baseBranch": "main", "verifyCmd": "..."}}; one runner then serves several projects at once, and --repo/--verify-cmd stay the default of every project not listed`)
+	fs.BoolVar(&ro.fullAccessBuilders, "full-access-builders", false, "run builder seats with NO sandbox: the full permissions of the host user, in the task's worktree (claude-code bypassPermissions, codex danger-full-access, devin auto-approve); read-only seats stay read-only; needs --repo or --projects-file")
+	positional, err := parseInterspersed(fs, args, "bootstrap-local", "devin-auto-approve", "full-access-builders")
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -784,8 +813,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	if ro.enabled() {
 		pctx, pcancel := context.WithTimeout(context.Background(), 20*time.Second)
 		err := runner.PreflightPS(pctx)
+		if err == nil && ro.repo != "" {
+			err = runner.PreflightBase(pctx, ro.repo, ro.baseBranch, hosts.workspaceRoot)
+		}
 		if err == nil {
-			err = runner.PreflightRepo(pctx, ro.repo, hosts.workspaceRoot)
+			err = runner.PreflightProjects(pctx, ro.projects, hosts.workspaceRoot)
 		}
 		pcancel()
 		if err != nil {
@@ -835,7 +867,26 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if parts.runner != nil {
-		fmt.Fprintf(stdout, "runner: on (repo %s, workspaces %s, verify %q)\n", ro.repo, hosts.workspaceRoot, ro.verifyCmd)
+		if ro.repo != "" {
+			base := ""
+			if ro.baseBranch != "" {
+				base = ", base " + ro.baseBranch
+			}
+			fmt.Fprintf(stdout, "runner: on (repo %s%s, workspaces %s, verify %q)\n", ro.repo, base, hosts.workspaceRoot, ro.verifyCmd)
+		} else {
+			fmt.Fprintf(stdout, "runner: on (workspaces %s)\n", hosts.workspaceRoot)
+		}
+		if len(ro.projects) > 0 {
+			ids := make([]string, 0, len(ro.projects))
+			for id := range ro.projects {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			fmt.Fprintf(stdout, "runner: projects %s (from %s)\n", strings.Join(ids, ", "), ro.projectsFile)
+		}
+		if ro.fullAccessBuilders {
+			fmt.Fprintln(stdout, "runner: FULL ACCESS builders: builder seats run without a sandbox, with the permissions of this user")
+		}
 	}
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -881,8 +932,8 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 }
 
 // validate rejects runner flag combinations that would silently do nothing, and
-// an execution loop with no way to verify its own work. It also normalises repo
-// to an absolute path.
+// an execution loop with no way to verify its own work. It reads --projects-file
+// and normalises every repository path to an absolute one.
 func (o *runnerOptions) validate(fs *flag.FlagSet) error {
 	intervalSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -890,22 +941,96 @@ func (o *runnerOptions) validate(fs *flag.FlagSet) error {
 			intervalSet = true
 		}
 	})
+	if o.projectsFile != "" {
+		projects, err := loadProjectsFile(o.projectsFile)
+		if err != nil {
+			return err
+		}
+		o.projects = projects
+	}
 	if !o.enabled() {
-		if o.verifyCmd != "" || intervalSet {
-			return errors.New("--verify-cmd and --runner-interval need --repo (the execution loop is opt-in)")
+		switch {
+		case o.verifyCmd != "" || intervalSet:
+			return errors.New("--verify-cmd and --runner-interval need --repo or --projects-file (the execution loop is opt-in)")
+		case o.baseBranch != "":
+			return errors.New("--base-branch needs --repo (it is the base of the default repository)")
+		case o.fullAccessBuilders:
+			return errors.New("--full-access-builders needs --repo or --projects-file (the execution loop is opt-in)")
 		}
 		return nil
 	}
-	if strings.TrimSpace(o.verifyCmd) == "" {
+	if o.repo != "" && strings.TrimSpace(o.verifyCmd) == "" {
 		return errors.New("--repo needs --verify-cmd: a task is never accepted on a seat's own claim, the runner runs the verification itself")
+	}
+	if o.repo == "" && o.baseBranch != "" {
+		return errors.New("--base-branch needs --repo (set a project's baseBranch in --projects-file instead)")
+	}
+	if strings.HasPrefix(o.baseBranch, "-") {
+		return fmt.Errorf("--base-branch %q is not a ref", o.baseBranch)
+	}
+	for id, p := range o.projects {
+		if strings.TrimSpace(p.VerifyCmd) == "" && strings.TrimSpace(o.verifyCmd) == "" {
+			return fmt.Errorf("project %q in %s has no verifyCmd and there is no default --verify-cmd: a task is never accepted on a seat's own claim", id, o.projectsFile)
+		}
 	}
 	if o.interval < 0 || (intervalSet && o.interval == 0) {
 		return errors.New("--runner-interval must be positive")
 	}
-	abs, err := filepath.Abs(o.repo)
-	if err != nil {
-		return err
+	if o.repo != "" {
+		abs, err := filepath.Abs(o.repo)
+		if err != nil {
+			return err
+		}
+		o.repo = abs
 	}
-	o.repo = abs
 	return nil
+}
+
+// projectsFileEntry is one project of --projects-file.
+type projectsFileEntry struct {
+	RepoPath   string `json:"repoPath"`
+	BaseBranch string `json:"baseBranch"`
+	VerifyCmd  string `json:"verifyCmd"`
+}
+
+// loadProjectsFile reads --projects-file: one JSON object mapping a project id
+// to {repoPath, baseBranch, verifyCmd}. It is strict (an unknown key or a
+// second document is an error, so a typo never silently drops a setting) and
+// makes every repoPath absolute.
+func loadProjectsFile(path string) (map[string]runner.ProjectConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--projects-file: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var entries map[string]projectsFileEntry
+	if err := dec.Decode(&entries); err != nil {
+		return nil, fmt.Errorf("--projects-file %s: %w", path, err)
+	}
+	var more json.RawMessage
+	if err := dec.Decode(&more); err != io.EOF {
+		return nil, fmt.Errorf("--projects-file %s: expected exactly one JSON object", path)
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("--projects-file %s lists no project", path)
+	}
+	out := make(map[string]runner.ProjectConfig, len(entries))
+	for id, e := range entries {
+		if strings.TrimSpace(id) == "" {
+			return nil, fmt.Errorf("--projects-file %s: a project id must not be empty", path)
+		}
+		if strings.TrimSpace(e.RepoPath) == "" {
+			return nil, fmt.Errorf("--projects-file %s: project %q needs a repoPath", path, id)
+		}
+		if strings.HasPrefix(e.BaseBranch, "-") {
+			return nil, fmt.Errorf("--projects-file %s: project %q has an invalid baseBranch %q", path, id, e.BaseBranch)
+		}
+		abs, err := filepath.Abs(e.RepoPath)
+		if err != nil {
+			return nil, err
+		}
+		out[id] = runner.ProjectConfig{RepoPath: abs, BaseBranch: e.BaseBranch, VerifyCmd: e.VerifyCmd}
+	}
+	return out, nil
 }

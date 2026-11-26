@@ -6,7 +6,10 @@
 // (a writable builder) and "-p ..." (a read-only seat). The prompt arrives on
 // stdin. What it does is steered by FIXTURE_* variables of its environment.
 //
-//	FIXTURE_BUILD   commit (default) | nocommit (edits, never runs git: the runner commits) | nochange (edits nothing) | dirty | hang | slowcommit | fail
+//	FIXTURE_BUILD   commit (default) | nocommit (edits, never runs git: the runner commits) | nochange (edits nothing) | dirty | hang | slowcommit | fail | ask (edits, commits nothing, and ends with FIXTURE_BUILD_SAY: a builder asking a human)
+//	FIXTURE_BUILD_SAY  verbatim text a builder prints after its work (funnel lines: assumptions, a question)
+//	FIXTURE_SCOUT_SAY  verbatim text a scout prints after its look (funnel lines)
+//	FIXTURE_SCOUT_FAIL 1: the scout prints its text, then exits non-zero
 //	FIXTURE_FILE    file the builder creates (default danger.txt when the prompt mentions danger, else plain.txt)
 //	FIXTURE_CONTENT contents of that file (default "built by the fixture builder")
 //	FIXTURE_REVIEW  clean (default) | defects | defects_once | defects_once_each (defects the first time EACH seat reviews, clean after) | none | fail
@@ -85,7 +88,15 @@ func builder(args []string, prompt string) {
 		}
 		fmt.Println("builder: wrote " + name)
 	}
+	defer func() {
+		if say := os.Getenv("FIXTURE_BUILD_SAY"); say != "" {
+			fmt.Println(say)
+		}
+	}()
 	switch mode {
+	case "ask":
+		write()
+		fmt.Println("builder: stopping to ask a question")
 	case "nochange":
 		fmt.Println("builder: looked around and changed nothing")
 	case "fail":
@@ -135,6 +146,12 @@ func readOnly(prompt string) {
 		fmt.Println("scout: looked at the repository")
 		fmt.Println("scout: the work belongs in a new file at the top level")
 		fmt.Println("scout: risk is low")
+		if say := os.Getenv("FIXTURE_SCOUT_SAY"); say != "" {
+			fmt.Println(say)
+		}
+		if os.Getenv("FIXTURE_SCOUT_FAIL") == "1" {
+			os.Exit(3)
+		}
 	case strings.Contains(prompt, "independent read-only reviewer"):
 		fmt.Println("reviewer: read the diff")
 		switch env("FIXTURE_REVIEW", "clean") {

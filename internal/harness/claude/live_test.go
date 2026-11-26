@@ -80,6 +80,10 @@ func TestArgvPerAuthorityTier(t *testing.T) {
 	}{
 		{"unconstrained gets acceptEdits", harness.SeatSpec{}, nil,
 			[]string{"--permission-mode", "acceptEdits"}},
+		{"unconstrained can run with every permission check bypassed", harness.SeatSpec{}, func(c *claude.LiveConfig) { c.DefaultPermissionMode = "bypassPermissions" },
+			[]string{"--permission-mode", "bypassPermissions"}},
+		{"bypassPermissions never loosens a read-only seat", harness.SeatSpec{Authority: harness.Authority{ReadOnly: true}}, func(c *claude.LiveConfig) { c.DefaultPermissionMode = "bypassPermissions" },
+			[]string{"--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--disallowedTools", "Write,Edit,MultiEdit,NotebookEdit,Bash", "--strict-mcp-config"}},
 		{"unconstrained honours the configured mode", harness.SeatSpec{}, func(c *claude.LiveConfig) { c.DefaultPermissionMode = "dontAsk" },
 			[]string{"--permission-mode", "dontAsk"}},
 		{"read only", harness.SeatSpec{Authority: harness.Authority{ReadOnly: true}}, nil,

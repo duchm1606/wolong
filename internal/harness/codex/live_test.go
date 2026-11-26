@@ -570,3 +570,46 @@ func TestLastMessageDirIsRemovedEvenIfNobodyAsks(t *testing.T) {
 		t.Fatalf("a failed launch left temp files behind: %v", left)
 	}
 }
+
+// UnrestrictedWrite lifts the sandbox ONLY for a seat whose authority constrains
+// nothing: a read-only seat and a write-scoped seat keep the sandbox they asked
+// for, whatever the operator configured.
+func TestUnrestrictedWriteAppliesOnlyToAnUnconstrainedSeat(t *testing.T) {
+	w := workdir(t)
+	unrestricted := func(c *codex.LiveConfig) { c.UnrestrictedWrite = true }
+	cases := []struct {
+		name string
+		auth harness.Authority
+		want []string
+	}{
+		{"unconstrained gets no sandbox", harness.Authority{},
+			[]string{"exec", "--color", "never", "-s", "danger-full-access", "-C", w, "-o", lastMsg, "-"}},
+		{"read only keeps the read-only sandbox", harness.Authority{ReadOnly: true},
+			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
+		{"read only wins over a write scope", harness.Authority{ReadOnly: true, WriteScope: []string{"src"}},
+			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
+		{"a write scope keeps workspace-write on exactly the scope", harness.Authority{WriteScope: []string{"src"}},
+			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "-c", wr(w + "/src"),
+				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-o", lastMsg, "-"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, rec := fake(t, proctest.BehaviorOK, unrestricted)
+			launch(t, d, harness.SeatSpec{Workdir: w, Authority: tc.auth})
+			if got := argvOf(t, rec, w); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("argv\n got %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+	// off by default: the same unconstrained seat is workspace-write again
+	d, rec := fake(t, proctest.BehaviorOK, nil)
+	launch(t, d, harness.SeatSpec{Workdir: w})
+	if got := argvOf(t, rec, w); !contains(got, "-s", "workspace-write") || contains(got, "-s", "danger-full-access") {
+		t.Fatalf("without UnrestrictedWrite an unconstrained seat stays sandboxed: %q", got)
+	}
+	// and the capability set does not change: it is not a claim of enforcement
+	live := codex.NewLive(codex.LiveConfig{UnrestrictedWrite: true})
+	if want := []harness.Capability{harness.CapEnforceReadOnly, harness.CapEnforceWriteScope}; !reflect.DeepEqual(live.Capabilities().List(), want) {
+		t.Fatalf("%v", live.Capabilities().List())
+	}
+}

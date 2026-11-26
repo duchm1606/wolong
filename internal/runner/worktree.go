@@ -42,10 +42,40 @@ type WorktreeManager struct {
 	Repo string
 	// Root is the directory every task worktree is created under.
 	Root string
+	// BaseBranch, when set, is the ref (a branch name) task worktrees fork from
+	// and the one a task's changes are measured against. Empty keeps the source
+	// repository's current HEAD as that base.
+	BaseBranch string
 	// VerifyTimeout bounds one verification command (0: 10 minutes).
 	VerifyTimeout time.Duration
+}
 
-	mu sync.Mutex // serializes git operations that mutate the shared repository metadata
+// repoLocks serializes the git operations that mutate one repository's shared
+// metadata (worktree add, prune, commit). It is keyed by repository, not by
+// manager: two projects that point at the same repository share the lock.
+var repoLocks sync.Map // resolved repository path -> *sync.Mutex
+
+// lock takes the metadata lock of the manager's repository and returns its release.
+func (m *WorktreeManager) lock() func() {
+	key := m.Repo
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	if real, err := filepath.EvalSymlinks(key); err == nil {
+		key = real
+	}
+	v, _ := repoLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// baseRef is the ref task worktrees fork from: BaseBranch, or HEAD when unset.
+func (m *WorktreeManager) baseRef() string {
+	if m.BaseBranch != "" {
+		return m.BaseBranch
+	}
+	return "HEAD"
 }
 
 // Worktree is one provisioned task workspace.
@@ -100,9 +130,10 @@ func gitEnvIn(ctx context.Context, dir string, extra []string, args ...string) (
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-// SourceHead is the commit the source repository is at right now.
+// SourceHead is the commit the task worktrees fork from right now: the tip of
+// BaseBranch, or the source repository's HEAD when no base branch is set.
 func (m *WorktreeManager) SourceHead(ctx context.Context) (string, error) {
-	return git(ctx, m.Repo, "rev-parse", "HEAD")
+	return git(ctx, m.Repo, "rev-parse", "--verify", m.baseRef()+"^{commit}")
 }
 
 // validTaskID rejects ids that could steer a path or a branch name.
@@ -120,8 +151,7 @@ func (m *WorktreeManager) Provision(ctx context.Context, taskID string) (Worktre
 	if err := validTaskID(taskID); err != nil {
 		return Worktree{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lock()()
 	wt := Worktree{TaskID: taskID, Path: m.Path(taskID), Branch: BranchPrefix + taskID, m: m}
 	if err := os.MkdirAll(m.Root, 0o700); err != nil {
 		return wt, err
@@ -163,7 +193,7 @@ func (w Worktree) Head(ctx context.Context) (string, error) {
 }
 
 // Base is the commit the task's branch forked from the source repository: the
-// merge base of the worktree and the source's current HEAD.
+// merge base of the worktree and the tip the worktrees fork from (see SourceHead).
 func (w Worktree) Base(ctx context.Context) (string, error) {
 	src, err := w.m.SourceHead(ctx)
 	if err != nil {
@@ -201,8 +231,7 @@ const (
 // not. Hooks and signing are off: the commit is a mechanical snapshot of what the
 // seat left, and what it left is verified and reviewed afterwards like any other.
 func (w Worktree) CommitPending(ctx context.Context, message string) (string, error) {
-	w.m.mu.Lock()
-	defer w.m.mu.Unlock()
+	defer w.m.lock()()
 	var extra []string
 	for k, v := range map[string]string{
 		"GIT_AUTHOR_NAME": runnerIdentityName, "GIT_AUTHOR_EMAIL": runnerIdentityEmail,

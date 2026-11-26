@@ -867,3 +867,36 @@ func TestTranscriptIsBounded(t *testing.T) {
 		t.Fatalf("%q", out)
 	}
 }
+
+// A full-access builder is launched with an empty Authority: the driver needs
+// no enforcement capability for it (even one that cannot enforce read-only at
+// all), applies the configured write mode, and grants the agent's permission
+// requests. The same driver still refuses a seat that asks for read-only.
+func TestUnrestrictedBuilderRunsWithAnEmptyAuthorityAndAutoApproves(t *testing.T) {
+	d, dir := fake(t, "permission,modes=agent+plan+edit", func(c *devin.LiveConfig) {
+		c.ReadOnlyMode, c.WriteMode, c.AutoApprove = "", "edit", true
+	})
+	if len(d.Capabilities().List()) != 0 {
+		t.Fatalf("no ReadOnlyMode: no capability is claimed, got %v", d.Capabilities().List())
+	}
+	if err := harness.EnforceCeiling(devin.ID, harness.Authority{}, d.Capabilities()); err != nil {
+		t.Fatalf("an empty authority needs no capability: %v", err)
+	}
+	seat, err := d.Launch(context.Background(), spec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitOK(t, seat)
+	if m := params(t, dir, "session/set_mode"); m["modeId"] != "edit" {
+		t.Fatalf("write mode not applied: %v", m)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "permission.json"))
+	if err != nil || !strings.Contains(string(b), `"yes"`) {
+		t.Fatalf("permission request not granted: %s %v", b, err)
+	}
+	sp := spec(t)
+	sp.Authority = harness.Authority{ReadOnly: true}
+	if _, err := d.Launch(context.Background(), sp); err == nil {
+		t.Fatal("a driver that cannot enforce read-only must still refuse a read-only seat")
+	}
+}

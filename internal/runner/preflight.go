@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -45,15 +46,53 @@ func PreflightPS(ctx context.Context) error {
 // one commit (the base every task worktree forks from), and the workspace root
 // lies outside it (workspaces inside the source checkout would dirty it).
 func PreflightRepo(ctx context.Context, repo, workspaceRoot string) error {
+	return preflightRepo(ctx, "--repo", repo, "", workspaceRoot)
+}
+
+// PreflightBase is PreflightRepo for a repository with a named base branch: the
+// branch must resolve to a commit, because that is what task worktrees fork from.
+func PreflightBase(ctx context.Context, repo, baseBranch, workspaceRoot string) error {
+	return preflightRepo(ctx, "--repo", repo, baseBranch, workspaceRoot)
+}
+
+// PreflightProjects runs the repository preflight for every configured project,
+// so one bad entry stops the host at startup instead of failing its first task.
+// Projects are checked in id order; the error names the project.
+func PreflightProjects(ctx context.Context, projects map[string]ProjectConfig, workspaceRoot string) error {
+	ids := make([]string, 0, len(projects))
+	for id := range projects {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		pc := projects[id]
+		if err := preflightRepo(ctx, fmt.Sprintf("project %q repoPath", id), pc.RepoPath, pc.BaseBranch, workspaceRoot); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func preflightRepo(ctx context.Context, label, repo, baseBranch, workspaceRoot string) error {
 	if _, err := exec.LookPath("git"); err != nil {
 		return fmt.Errorf("runner preflight: git is required: %w", err)
 	}
 	top, err := git(ctx, repo, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return fmt.Errorf("runner preflight: --repo %q is not a git work tree: %w", repo, err)
+		return fmt.Errorf("runner preflight: %s %q is not a git work tree: %w", label, repo, err)
 	}
-	if _, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
-		return fmt.Errorf("runner preflight: --repo %q has no commit to fork task worktrees from", repo)
+	base := "HEAD"
+	if baseBranch != "" {
+		if strings.HasPrefix(baseBranch, "-") {
+			return fmt.Errorf("runner preflight: %s %q has an invalid base branch %q", label, repo, baseBranch)
+		}
+		base = baseBranch
+	}
+	if _, err := git(ctx, repo, "rev-parse", "--verify", "--quiet", base+"^{commit}"); err != nil {
+		if baseBranch != "" {
+			return fmt.Errorf("runner preflight: %s %q has no base branch %q to fork task worktrees from", label, repo, baseBranch)
+		}
+		return fmt.Errorf("runner preflight: %s %q has no commit to fork task worktrees from", label, repo)
 	}
 	root, err := filepath.Abs(workspaceRoot)
 	if err != nil {
@@ -77,7 +116,7 @@ func PreflightRepo(ctx context.Context, repo, workspaceRoot string) error {
 		top = real
 	}
 	if rel, err := filepath.Rel(top, root); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("runner preflight: --workspace-root %q lies inside the source repository %q; choose a directory outside it", workspaceRoot, repo)
+		return fmt.Errorf("runner preflight: --workspace-root %q lies inside the source repository %q (%s); choose a directory outside it", workspaceRoot, repo, label)
 	}
 	return nil
 }

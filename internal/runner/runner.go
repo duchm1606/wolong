@@ -54,21 +54,52 @@ const (
 	ioTimeout        = 10 * time.Second
 )
 
+// ProjectConfig is where one project's code lives on this host and how its work
+// is verified. It is host-local configuration, never part of Core's ledger.
+type ProjectConfig struct {
+	// RepoPath is the project's source repository. It is never modified: task
+	// worktrees are created from it.
+	RepoPath string
+	// BaseBranch is the ref task worktrees fork from and a task's changes are
+	// measured against ("" : the repository's current HEAD).
+	BaseBranch string
+	// VerifyCmd is the verification command the runner itself runs in a task's
+	// worktree ("" : Config.VerifyCmd).
+	VerifyCmd string
+}
+
 // Config configures a Runner.
 type Config struct {
 	Engine   *core.Engine
 	Registry *harness.Registry
 	// HostID is the host this runner provides compute for.
 	HostID string
-	// Repo is the source repository every task worktree is created from. It is
-	// never modified.
+	// Repo is the source repository the task worktrees of every project NOT named
+	// in Projects are created from. It is never modified. Optional when Projects
+	// is set.
 	Repo string
+	// BaseBranch is the base ref of Repo (see ProjectConfig.BaseBranch).
+	BaseBranch string
+	// Projects maps a project id to its own repository, base branch and
+	// verification command, so one runner serves several independent projects at
+	// once. A task of a project that is not listed here uses Repo and VerifyCmd;
+	// without a Repo it is skipped (and said so in the log), never run in a
+	// repository that is not its own.
+	Projects map[string]ProjectConfig
 	// WorkspaceRoot is the directory the task worktrees are created under
 	// (<WorkspaceRoot>/<taskID>).
 	WorkspaceRoot string
 	// VerifyCmd is the verification command the runner itself runs in a task's
-	// worktree; a non-zero exit is a failed cycle. Required.
+	// worktree; a non-zero exit is a failed cycle. Required with Repo, and the
+	// default of every Projects entry that sets none.
 	VerifyCmd string
+	// UnrestrictedBuilders runs a builder seat with no path confinement at all:
+	// it asks its harness for an empty authority (the full permissions of the
+	// host user, inside the task's worktree as its working directory) instead of
+	// a write scope only a harness that can enforce one may take. It is the
+	// operator's explicit opt-in, and it widens only the builder: scouts,
+	// verifiers and reviewers stay mechanically read-only.
+	UnrestrictedBuilders bool
 	// Interval paces the poll loop (0: 2s).
 	Interval time.Duration
 	// SeatTimeout bounds one seat session (0: 30 minutes).
@@ -137,7 +168,15 @@ type taskState struct {
 // Runner is the execution loop of one host.
 type Runner struct {
 	cfg Config
-	wt  *WorktreeManager
+	// wt is the manager of the default repository; with no default it only
+	// carries the workspace root (Path).
+	wt *WorktreeManager
+	// projects are the resolved per-project managers, by project id.
+	projects map[string]*project
+	// fallback is the project of every id not in projects (nil: none).
+	fallback *project
+	// unconfigured remembers the project ids a "no repository" line was written for.
+	unconfigured map[string]bool
 
 	life     context.Context
 	stopLife context.CancelFunc
@@ -157,15 +196,18 @@ type Runner struct {
 
 // New validates cfg and returns a Runner. It starts nothing.
 func New(cfg Config) (*Runner, error) {
+	hasDefault := strings.TrimSpace(cfg.Repo) != ""
 	switch {
 	case cfg.Engine == nil || cfg.Registry == nil:
 		return nil, errors.New("runner: an engine and a harness registry are required")
 	case cfg.HostID == "":
 		return nil, errors.New("runner: a host id is required")
-	case strings.TrimSpace(cfg.Repo) == "" || strings.TrimSpace(cfg.WorkspaceRoot) == "":
+	case (!hasDefault && len(cfg.Projects) == 0) || strings.TrimSpace(cfg.WorkspaceRoot) == "":
 		return nil, errors.New("runner: a source repository and a workspace root are required")
-	case strings.TrimSpace(cfg.VerifyCmd) == "":
+	case hasDefault && strings.TrimSpace(cfg.VerifyCmd) == "":
 		return nil, errors.New("runner: a verification command is required (acceptance is never the seat's own claim)")
+	case !hasDefault && cfg.BaseBranch != "":
+		return nil, errors.New("runner: a base branch needs the default source repository it applies to")
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = defaultInterval
@@ -173,20 +215,82 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.SeatTimeout <= 0 {
 		cfg.SeatTimeout = defaultSeatTimeout
 	}
-	life, stop := context.WithCancel(context.Background())
-	return &Runner{
-		cfg:      cfg,
-		wt:       &WorktreeManager{Repo: cfg.Repo, Root: cfg.WorkspaceRoot, VerifyTimeout: cfg.VerifyTimeout},
-		life:     life,
-		stopLife: stop,
-		jobs:     map[string]*job{},
-		seats:    map[*seatRun]struct{}{},
-		state:    map[string]*taskState{},
-		cool:     map[string]time.Time{},
-	}, nil
+	r := &Runner{
+		cfg:          cfg,
+		wt:           &WorktreeManager{Repo: cfg.Repo, Root: cfg.WorkspaceRoot, BaseBranch: cfg.BaseBranch, VerifyTimeout: cfg.VerifyTimeout},
+		projects:     map[string]*project{},
+		unconfigured: map[string]bool{},
+		jobs:         map[string]*job{},
+		seats:        map[*seatRun]struct{}{},
+		state:        map[string]*taskState{},
+		cool:         map[string]time.Time{},
+	}
+	if hasDefault {
+		r.fallback = &project{wt: r.wt, verifyCmd: cfg.VerifyCmd}
+	}
+	for id, pc := range cfg.Projects {
+		verify := strings.TrimSpace(pc.VerifyCmd)
+		if verify == "" {
+			verify = cfg.VerifyCmd
+		}
+		switch {
+		case strings.TrimSpace(id) == "":
+			return nil, errors.New("runner: a project id must not be empty")
+		case strings.TrimSpace(pc.RepoPath) == "":
+			return nil, fmt.Errorf("runner: project %q needs a source repository", id)
+		case strings.TrimSpace(verify) == "":
+			return nil, fmt.Errorf("runner: project %q needs a verification command (acceptance is never the seat's own claim)", id)
+		case strings.HasPrefix(pc.BaseBranch, "-"):
+			return nil, fmt.Errorf("runner: project %q has an invalid base branch %q", id, pc.BaseBranch)
+		}
+		r.projects[id] = &project{
+			wt:        &WorktreeManager{Repo: pc.RepoPath, Root: cfg.WorkspaceRoot, BaseBranch: pc.BaseBranch, VerifyTimeout: cfg.VerifyTimeout},
+			verifyCmd: verify,
+		}
+	}
+	r.life, r.stopLife = context.WithCancel(context.Background())
+	return r, nil
 }
 
-// Worktrees is the runner's worktree manager.
+// project is what the runner needs to work one project's tasks.
+type project struct {
+	wt        *WorktreeManager
+	verifyCmd string
+}
+
+// projectOf resolves a task's project: its own entry, else the default
+// repository. ok is false when neither exists; the task is then left alone.
+func (r *Runner) projectOf(projectID string) (*project, bool) {
+	if p, ok := r.projects[projectID]; ok {
+		return p, true
+	}
+	return r.fallback, r.fallback != nil
+}
+
+// skipUnconfigured logs, once per project id, that the runner has no repository
+// for a project it was handed work of.
+func (r *Runner) skipUnconfigured(projectID string) {
+	r.mu.Lock()
+	first := !r.unconfigured[projectID]
+	r.unconfigured[projectID] = true
+	r.mu.Unlock()
+	if first {
+		r.logf("project %q has no configured repository on this host (no --projects-file entry and no default --repo): its tasks are skipped", projectID)
+	}
+}
+
+// builderAuthority is the authority a builder seat asks its harness for: the
+// task's worktree as its write scope, or nothing at all when the operator opted
+// into unrestricted builders.
+func (r *Runner) builderAuthority(worktreePath string) harness.Authority {
+	if r.cfg.UnrestrictedBuilders {
+		return harness.Authority{}
+	}
+	return harness.Authority{WriteScope: []string{worktreePath}}
+}
+
+// Worktrees is the worktree manager of the default repository. Every project's
+// worktrees live under the same root, so its Path is every task's workspace.
 func (r *Runner) Worktrees() *WorktreeManager { return r.wt }
 
 func (r *Runner) logf(format string, a ...any) {
@@ -333,6 +437,10 @@ func (r *Runner) Tick(ctx context.Context) error {
 		j.cancel()
 	}
 	for _, t := range tasks {
+		if _, ok := r.projectOf(t.ProjectID); !ok {
+			r.skipUnconfigured(t.ProjectID)
+			continue
+		}
 		switch t.Kind {
 		case contract.RunnableScout:
 			r.startScout(t)

@@ -49,6 +49,13 @@ type LiveConfig struct {
 	BaseEnv map[string]string
 	// DefaultTimeout bounds a session whose spec.Timeout is 0 (0: no deadline).
 	DefaultTimeout time.Duration
+	// UnrestrictedWrite runs a seat whose authority constrains nothing (neither
+	// ReadOnly nor a WriteScope) with `-s danger-full-access`: no sandbox, the
+	// host user's own permissions. It never loosens a constrained seat: a
+	// ReadOnly seat still gets `-s read-only` and a WriteScope seat still gets
+	// `-s workspace-write`. Off by default, where such a seat gets the
+	// workspace-write sandbox of its workdir.
+	UnrestrictedWrite bool
 	// OutputLimit bounds captured output bytes (0: proc default).
 	OutputLimit int
 	// Grace and KillWait tune teardown (0: proc defaults).
@@ -151,6 +158,8 @@ func (l *Live) args(spec harness.SeatSpec, workdir, lastMessageFile string) ([]s
 		}
 		root, more = scope[0], scope[1:]
 		writable = scope
+	case l.cfg.UnrestrictedWrite:
+		sandbox = "danger-full-access"
 	default:
 		sandbox = "workspace-write"
 	}

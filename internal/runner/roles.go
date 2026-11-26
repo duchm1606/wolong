@@ -29,7 +29,12 @@ func (r *Runner) startScout(t contract.RunnableTask) {
 // long as it runs, and gives it back when it ends.
 func (r *Runner) scout(ctx context.Context, t contract.RunnableTask, key string) {
 	say := r.emitter(t.TaskID, contract.ScoutSeatID)
-	head, err := r.wt.SourceHead(ctx)
+	proj, ok := r.projectOf(t.ProjectID)
+	if !ok {
+		r.skipUnconfigured(t.ProjectID)
+		return
+	}
+	head, err := proj.wt.SourceHead(ctx)
 	if err != nil {
 		r.logf("scout %s: %v", t.TaskID, err)
 		r.cooldown(key)
@@ -68,17 +73,20 @@ func (r *Runner) scout(ctx context.Context, t contract.RunnableTask, key string)
 		return
 	}
 	say("started", fmt.Sprintf("read-only scout on %s at %s", route.DriverID, short(head)))
+	prompt := scoutPrompt(t, head) + scoutBaseNote(proj.wt.BaseBranch)
 	out, err := r.runSeat(ctx, route, harness.SeatSpec{
-		SeatID: contract.ScoutSeatID, TaskID: t.TaskID, Role: RoleScout, Authority: auth, Workdir: r.cfg.Repo, Prompt: scoutPrompt(t, head),
+		SeatID: contract.ScoutSeatID, TaskID: t.TaskID, Role: RoleScout, Authority: auth, Workdir: proj.wt.Repo, Prompt: prompt,
 	}, t.LeaseEpoch)
-	_ = out
 	switch {
 	case ctx.Err() != nil:
 		return
 	case err != nil:
+		// A scout that did not finish cleanly is not trusted to have said anything.
 		say("failed", "scout ended with an error: "+clip(err.Error(), 200))
 	default:
 		say("finished", "scout finished")
+		// The scout holds no lease: what it reported is a read-only result (epoch 0).
+		r.consumeFunnel(t, 0, contract.ScoutSeatID, out, prompt)
 	}
 }
 
@@ -91,8 +99,14 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 	eng, host, epoch := r.cfg.Engine, r.cfg.HostID, t.LeaseEpoch
 	say := r.emitter(t.TaskID, contract.LeadSeatID)
 	key := "task:" + t.TaskID
+	proj, ok := r.projectOf(t.ProjectID)
+	if !ok {
+		r.skipUnconfigured(t.ProjectID)
+		return
+	}
+	verifyCmd := proj.verifyCmd
 
-	wt, err := r.wt.Provision(ctx, t.TaskID)
+	wt, err := proj.wt.Provision(ctx, t.TaskID)
 	if err != nil {
 		say("workspace_failed", "could not provision the task worktree: "+clip(err.Error(), 200))
 		r.logf("build %s: %v", t.TaskID, err)
@@ -119,7 +133,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		r.abortOrCool(err, "build "+t.TaskID+": routing", key)
 		return
 	}
-	auth := harness.Authority{WriteScope: []string{wt.Path}}
+	auth := r.builderAuthority(wt.Path)
 	route, _, err := resolveRoute(r.cfg.Registry, routing, RoleBuilder, auth, nil)
 	if err != nil {
 		say("no_route", err.Error())
@@ -162,14 +176,26 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		return
 	}
 	say("started", fmt.Sprintf("builder on %s starts at %s in %s", route.DriverID, short(before), wt.Branch))
-	_, runErr := r.runSeat(ctx, route, harness.SeatSpec{
-		SeatID: contract.LeadSeatID, TaskID: t.TaskID, Role: RoleBuilder, Authority: auth, Workdir: wt.Path, Prompt: buildPrompt(t, wt, fix, lastFail),
+	prompt := buildPrompt(t, wt, fix, lastFail)
+	out, runErr := r.runSeat(ctx, route, harness.SeatSpec{
+		SeatID: contract.LeadSeatID, TaskID: t.TaskID, Role: RoleBuilder, Authority: auth, Workdir: wt.Path, Prompt: prompt,
 	}, epoch)
 	if ctx.Err() != nil {
 		return // stopped, paused, frozen or superseded: nothing it produced is accepted
 	}
 	if runErr != nil {
 		r.failCycle(t, "build", seatFamily(runErr), "builder seat failed: "+clip(runErr.Error(), 240))
+		return
+	}
+	// What a builder that finished cleanly reported about its ambiguities. A
+	// question for a human parks the task: nothing the builder left is committed,
+	// verified or counted as a failed cycle; the next cycle resumes in the same
+	// worktree once the decision is ruled.
+	switch fo := r.consumeFunnel(t, epoch, contract.LeadSeatID, out, prompt); {
+	case fo.fenced:
+		return
+	case fo.parked:
+		say("parked", "the builder asked a question only a human can answer: the task is parked until it is ruled")
 		return
 	}
 
@@ -214,7 +240,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		r.failCycle(t, "build", FamilyDirty, "builder left uncommitted changes; the verification must describe the commit, so everything must be committed or discarded")
 		return
 	}
-	vr, err := wt.Verify(ctx, r.cfg.VerifyCmd, func(s harness.Session) func() { return r.track(t.TaskID, epoch, "verify", s) })
+	vr, err := wt.Verify(ctx, verifyCmd, func(s harness.Session) func() { return r.track(t.TaskID, epoch, "verify", s) })
 	if ctx.Err() != nil {
 		return
 	}
@@ -228,7 +254,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		if vr.TimedOut {
 			how = "timed out"
 		}
-		r.failCycle(t, "build", FamilyVerifyFailed, fmt.Sprintf("verification %q %s: %s", r.cfg.VerifyCmd, how, vr.Digest))
+		r.failCycle(t, "build", FamilyVerifyFailed, fmt.Sprintf("verification %q %s: %s", verifyCmd, how, vr.Digest))
 		return
 	}
 	base, err := wt.Base(ctx)
@@ -260,7 +286,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 	}
 	eval, err := eng.RecordCompletionFacts(ctx, host, epoch, t.TaskID, contract.CompletionFacts{
 		SeatID: contract.LeadSeatID, Branch: wt.Branch, CommitSHA: head, ChangedPaths: paths, Markers: markers,
-		VerifyCmd: r.cfg.VerifyCmd, VerifyExitCode: vr.ExitCode, VerifyOutputDigest: vr.Digest,
+		VerifyCmd: verifyCmd, VerifyExitCode: vr.ExitCode, VerifyOutputDigest: vr.Digest,
 	})
 	if err != nil {
 		r.abortOrCool(err, "build "+t.TaskID+": completion facts", key)
@@ -270,7 +296,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 	st = r.stateOf(t.TaskID, epoch)
 	st.lastFail, st.failures, st.defects = "", 0, nil
 	r.mu.Unlock()
-	say("verified", fmt.Sprintf("commit %s verified (%q exit 0, %d file(s) changed); evidence floor %s needs %d independent review(s)", short(head), r.cfg.VerifyCmd, len(paths), eval.Topology, eval.RequiredReviewers))
+	say("verified", fmt.Sprintf("commit %s verified (%q exit 0, %d file(s) changed); evidence floor %s needs %d independent review(s)", short(head), verifyCmd, len(paths), eval.Topology, eval.RequiredReviewers))
 	if _, err := eng.ReportCheckpoint(ctx, host, contract.CheckpointReport{TaskID: t.TaskID, LeaseEpoch: epoch, WIPBranch: wt.Branch, WorkspacePath: wt.Path, Summary: "verified commit " + short(head)}); err != nil {
 		r.abortOrCool(err, "build "+t.TaskID+": checkpoint", key)
 		return
@@ -365,6 +391,11 @@ type reviewResult struct {
 func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 	eng, epoch, commit := r.cfg.Engine, t.LeaseEpoch, t.CommitSHA
 	key := "task:" + t.TaskID
+	proj, ok := r.projectOf(t.ProjectID)
+	if !ok {
+		r.skipUnconfigured(t.ProjectID)
+		return
+	}
 	n := t.RequiredReviewers
 	if n <= 0 {
 		r.logf("review %s: floor is %s but no reviewer is required", t.TaskID, t.EvidenceFloorStatus)
@@ -390,11 +421,11 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 	}
 	r.mu.Unlock()
 	if avoid == nil { // after a restart: what the builder would be routed to now
-		if b, _, err := resolveRoute(r.cfg.Registry, routing, RoleBuilder, harness.Authority{WriteScope: []string{r.wt.Path(t.TaskID)}}, nil); err == nil {
+		if b, _, err := resolveRoute(r.cfg.Registry, routing, RoleBuilder, r.builderAuthority(proj.wt.Path(t.TaskID)), nil); err == nil {
 			avoid = &b
 		}
 	}
-	wt := Worktree{TaskID: t.TaskID, Path: r.wt.Path(t.TaskID), Branch: BranchPrefix + t.TaskID, m: r.wt}
+	wt := Worktree{TaskID: t.TaskID, Path: proj.wt.Path(t.TaskID), Branch: BranchPrefix + t.TaskID, m: proj.wt}
 
 	var wg sync.WaitGroup
 	results := make(chan reviewResult, n)
@@ -606,6 +637,7 @@ func buildPrompt(t contract.RunnableTask, wt Worktree, fix *defect, lastFail str
 	b.WriteString("If git is read-only for you (a sandboxed worktree can refuse `git add` / `git commit`), do NOT fight it: leave your finished edits in the working tree and the runner will commit them for you, outside the sandbox.\n")
 	b.WriteString("An external verification command is run by the runner after you exit; a task is never accepted on your own claim of being done.\n")
 	b.WriteString(taskTextBlock(t.Body))
+	b.WriteString(funnelInstructions(true))
 	if fix != nil {
 		fmt.Fprintf(&b, "\nAn independent review of commit %s found defects. Fix them (in a NEW commit, or as edits the runner will commit):\n%s\n", short(fix.commit), fix.summary)
 	} else if lastFail != "" {
@@ -616,7 +648,31 @@ func buildPrompt(t contract.RunnableTask, wt Worktree, fix *defect, lastFail str
 
 func scoutPrompt(t contract.RunnableTask, head string) string {
 	return fmt.Sprintf("You are a read-only scout for task %s: %s (%s %s).\nThe repository is pinned at commit %s. Do NOT modify anything. Look at the code this task would touch and report, in a few short lines, where the work belongs and what could go wrong.\n",
-		t.TaskID, oneLine(t.Title), oneLine(t.RefKind), oneLine(t.RefID), head) + taskTextBlock(t.Body)
+		t.TaskID, oneLine(t.Title), oneLine(t.RefKind), oneLine(t.RefID), head) + taskTextBlock(t.Body) + funnelInstructions(false)
+}
+
+// scoutBaseNote tells a scout where to read when the project builds on a named
+// base branch: the checkout in its directory may be on another branch.
+func scoutBaseNote(baseBranch string) string {
+	if baseBranch == "" {
+		return ""
+	}
+	return fmt.Sprintf("\nThe work will be built on branch %s: read the code at the pinned commit (git show, git ls-tree or git grep against it), because the checkout in this directory may be on another branch.\n", oneLine(baseBranch))
+}
+
+// funnelInstructions tell a seat how to report an ambiguity. Like the verdict
+// format they are prose, never a line of their own that starts with a keyword:
+// a harness that echoes its prompt back must not hand the runner an assumption
+// or a question. builder is true for the seat that holds the write lease.
+func funnelInstructions(builder bool) string {
+	var b strings.Builder
+	b.WriteString("\nWhen you meet an ambiguity, report it in your final answer, each on a line of its own outside any code fence.\n")
+	b.WriteString("An internal technical gap (a name, an internal structure, any reversible choice with no externally visible effect): pick the smallest reversible path, carry on, and record it with a line that starts with the word ASSUMPTION, then a colon, then one plain sentence saying what you assumed.\n")
+	b.WriteString("A value or commitment gap (two readings would build different externally visible behavior, break backward compatibility, change an API or UX contract, or need authority you do not hold): do not guess. Write exactly one line that starts with the word NEEDS_DECISION, then a colon, then one single-line JSON object with the keys question (one answerable question), choices (an array of at least two objects, each with id and label; an id is letters, digits, underscore or hyphen only), default (the id of the choice you recommend), costOfWaiting (what waiting for the answer costs) and evidence (an array of at least one observed citation such as path:line). Bundle every such gap into that one question.\n")
+	if builder {
+		b.WriteString("If you ask such a question, stop there: leave your edits as they are, do not commit them, and the runner will park the task until a human answers.\n")
+	}
+	return b.String()
 }
 
 // oneLine folds untrusted single-line fields (a title, a reference) into one
