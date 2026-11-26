@@ -141,7 +141,7 @@ func (t *tc) openDecision(d decisionSpec, w who) (string, error) {
 	if d.Escalation == contract.EscalationBlocked {
 		status = "parked_blocked"
 	}
-	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status=?, lifecycle_tier='PARKED', updated_at=? WHERE task_id=?`, status, t.now, d.TaskID); err != nil {
+	if err := t.park(d.TaskID, status, w); err != nil {
 		return "", err
 	}
 	if _, err := t.event(d.TaskID, d.ProjectID, "decision.opened", fmt.Sprintf("Opened %s", id), w, "ok",
@@ -154,7 +154,41 @@ func (t *tc) openDecision(d decisionSpec, w who) (string, error) {
 	if err := t.enqueueStatusCard(d.TaskID); err != nil {
 		return "", err
 	}
+	// The slot this task just yielded may let a queued task run.
+	if _, err := t.schedule(); err != nil {
+		return "", err
+	}
 	return id, nil
+}
+
+// park moves a task into a decision-parked status. Entering PARKED releases
+// every active seat slot at once and takes the task out of the scheduling
+// queue; ownership (home host, lease epoch) is retained. A task frozen by a
+// partition stays frozen_partition (the park is recorded in frozen_from_status
+// so reconnection restores it), and an ARCHIVED task is rehydrated first: a
+// new decision means the work is live again.
+func (t *tc) park(taskID, status string, w who) error {
+	task, err := t.loadTask(taskID)
+	if err != nil {
+		return err
+	}
+	switch task.Tier {
+	case "PURGED":
+		return t.conflict(taskID, task.Project, w, "decision.open", "task_purged", "the task was purged")
+	case "ARCHIVED":
+		if err := t.rehydrate(task, w, "decision_opened"); err != nil {
+			return err
+		}
+	}
+	if _, err := t.releaseSlots(taskID); err != nil {
+		return err
+	}
+	if task.Status == "frozen_partition" {
+		_, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET frozen_from_status=?, updated_at=? WHERE task_id=?`, status, t.now, taskID)
+		return err
+	}
+	_, err = t.tx.ExecContext(t.ctx, `UPDATE tasks SET status=?, lifecycle_tier='PARKED', waiting_reason='', queued_at=NULL, archive_grace_until=NULL, updated_at=? WHERE task_id=?`, status, t.now, taskID)
+	return err
 }
 
 func (t *tc) insertRevision(id string, rev int, summary string, evidence []string, choices []contract.Choice, def, cost string) error {
@@ -412,6 +446,11 @@ func (t *tc) loser(d decisionRow, w who) error {
 // closeDecision is the one place a decision closes. The caller has already
 // authorized the closer and validated the choice against the current revision.
 func (t *tc) closeDecision(d decisionRow, choiceID string, w who) (ResolveResult, error) {
+	if task, err := t.loadTask(d.TaskID); err != nil {
+		return ResolveResult{}, err
+	} else if task.Tier == "PURGED" {
+		return ResolveResult{}, t.conflict(d.TaskID, d.ProjectID, w, "decision.resolve", "task_purged", "the task was purged; there is nothing left to resume")
+	}
 	seq, err := t.event(d.TaskID, d.ProjectID, "decision.closed", fmt.Sprintf("%s closed as %s by %s via %s", d.ID, choiceID, w.principalID, w.channel), w, "ok",
 		map[string]any{"decisionId": d.ID, "revision": d.Revision, "choiceId": choiceID})
 	if err != nil {
@@ -441,13 +480,32 @@ func (t *tc) applyClosure(d decisionRow, choiceID string, w who) error {
 			return err
 		}
 	}
+	task, err := t.loadTask(d.TaskID)
+	if err != nil {
+		return err
+	}
+	if task.Tier == "ARCHIVED" {
+		// Late reply: a valid ruling on an archived task rehydrates it.
+		if err := t.rehydrate(task, w, "late_reply"); err != nil {
+			return err
+		}
+	}
 	var open int
 	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, d.TaskID).Scan(&open); err != nil {
 		return err
 	}
 	if open == 0 {
-		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', updated_at=? WHERE task_id=? AND status IN ('parked_needs_decision','parked_blocked')`, t.now, d.TaskID); err != nil {
-			return err
+		switch task.Status {
+		case "parked_needs_decision", "parked_blocked":
+			if _, err := t.settle(d.TaskID); err != nil {
+				return err
+			}
+		case "frozen_partition":
+			if task.FrozenFrom == "parked_needs_decision" || task.FrozenFrom == "parked_blocked" {
+				if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET frozen_from_status='active', updated_at=? WHERE task_id=?`, t.now, d.TaskID); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	// Same transaction as the closure: mirrors learn the decision is closed and

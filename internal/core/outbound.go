@@ -88,6 +88,7 @@ type claimRow struct {
 	claimedAt  sql.NullInt64
 	nextAt     int64
 	taskID     string
+	leaseEpoch int
 }
 
 // ClaimOutbound leases up to limit due outbound intents of an enabled
@@ -118,7 +119,7 @@ func (e *Engine) ClaimOutbound(ctx context.Context, connID, claimOwner string, l
 		if _, err := t.sweepExpired(connID); err != nil {
 			return err
 		}
-		rows, err := t.tx.QueryContext(t.ctx, `SELECT rowid, delivery_key, intent_type, decision_id, decision_revision, payload, attempt_count, claimed_at, next_attempt_at, task_id
+		rows, err := t.tx.QueryContext(t.ctx, `SELECT rowid, delivery_key, intent_type, decision_id, decision_revision, payload, attempt_count, claimed_at, next_attempt_at, task_id, lease_epoch
 			FROM outbox WHERE connection_id=? AND terminal=0 ORDER BY rowid`, connID)
 		if err != nil {
 			return err
@@ -126,7 +127,7 @@ func (e *Engine) ClaimOutbound(ctx context.Context, connID, claimOwner string, l
 		var cands []claimRow
 		for rows.Next() {
 			var c claimRow
-			if err := rows.Scan(&c.rowid, &c.key, &c.intentType, &c.decisionID, &c.decRev, &c.payload, &c.attempts, &c.claimedAt, &c.nextAt, &c.taskID); err != nil {
+			if err := rows.Scan(&c.rowid, &c.key, &c.intentType, &c.decisionID, &c.decRev, &c.payload, &c.attempts, &c.claimedAt, &c.nextAt, &c.taskID, &c.leaseEpoch); err != nil {
 				rows.Close()
 				return err
 			}
@@ -146,6 +147,27 @@ func (e *Engine) ClaimOutbound(ctx context.Context, connID, claimOwner string, l
 			}
 			if c.claimedAt.Valid || c.nextAt > t.now {
 				continue
+			}
+			if c.leaseEpoch > 0 {
+				// A lease-fenced external effect leaves only while its lease is still the
+				// task's current one. Re-checked here, at delivery time, not just when queued.
+				closed, hold, reason, err := t.fenceVerdict(c.taskID, c.leaseEpoch)
+				if err != nil {
+					return err
+				}
+				if closed {
+					if _, err := t.tx.ExecContext(t.ctx, `UPDATE outbox SET terminal=1, claimed_at=NULL, claim_owner='', claim_expires_at=NULL WHERE delivery_key=?`, c.key); err != nil {
+						return err
+					}
+					if _, err := t.event(c.taskID, "", "delivery.fenced_rejected", fmt.Sprintf("%s closed, never delivered: %s", c.key, reason), who{surface: "core", channel: "outbound_claim"}, "denied",
+						map[string]any{"deliveryKey": c.key, "outboxLeaseEpoch": c.leaseEpoch, "reason": reason}); err != nil {
+						return err
+					}
+					continue
+				}
+				if hold {
+					continue
+				}
 			}
 			obsolete, err := t.obsolete(c, newest)
 			if err != nil {

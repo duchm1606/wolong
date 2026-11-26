@@ -335,10 +335,21 @@ func TestAllowedActionsArePrincipalScopedHints(t *testing.T) {
 	if !errors.As(err, &ee) || ee.Code != "decision_closed" {
 		t.Fatal(err)
 	}
-	// Row-level "decide" follows the same rule.
+	// Row-level "decide" follows the same rule. Milestone 3 adds task commands
+	// (pause/stop/...) for human operators only: Bob (routine grants, no
+	// policy_loosen) and the service Lead never see one.
 	for _, r := range alice.Board.Rows {
-		if len(r.AllowedActions) != 1 || r.AllowedActions[0] != "decide" {
-			t.Fatalf("alice row actions %v", r.AllowedActions)
+		if len(r.AllowedActions) == 0 || r.AllowedActions[0] != "decide" {
+			t.Fatalf("alice row actions %v: a decision-parked task offers decide first", r.AllowedActions)
+		}
+	}
+	for name, d := range map[string]view.Doc{"bob": bob, "lead": lead} {
+		for _, r := range d.Board.Rows {
+			for _, a := range r.AllowedActions {
+				if a != "decide" {
+					t.Fatalf("%s must not be offered the task command %q (row %s)", name, a, r.TaskID)
+				}
+			}
 		}
 	}
 }

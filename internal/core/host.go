@@ -1,0 +1,485 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/duchoang/wolong/internal/contract"
+	"github.com/duchoang/wolong/internal/harness"
+)
+
+// SurfaceHost attributes ledger records written on behalf of an execution host.
+const SurfaceHost = "host"
+
+// Waiting reasons of a parked_waiting task. The first three are queue
+// reasons (the scheduler retries them); the rest are held until a human acts.
+const (
+	WaitHostQuotaExhausted = "host_quota_exhausted"
+	WaitNoHostAvailable    = "no_host_available"
+	WaitHomeHostUnavail    = "home_host_unavailable"
+	WaitHomeHostDraining   = "home_host_draining"
+	WaitPaused             = "paused"
+	WaitStopped            = "stopped"
+	WaitStopRequested      = "stop_requested"
+	WaitLeaseRevoked       = "lease_revoked"
+)
+
+// ---- Row loaders ---------------------------------------------------------
+
+// taskRow is the Milestone 3 view of a tasks row.
+type taskRow struct {
+	ID, Project, Status, Tier string
+	WriteAuth                 bool
+	Epoch                     int
+	Home                      string
+	Stop                      contract.StopState
+	FrozenFrom, WaitReason    string
+	WaitDeadline              sql.NullInt64
+	QueuedAt                  sql.NullInt64
+	EverStarted               bool
+	ArchiveGrace              sql.NullInt64
+	ArchiveClaimed            sql.NullInt64
+	CheckpointRef             string
+}
+
+const taskCols = `task_id, project_id, status, lifecycle_tier, write_authority, lease_epoch, home_host_id, COALESCE(stop_state,''), COALESCE(frozen_from_status,''), waiting_reason,
+	wait_deadline_at, queued_at, ever_started, archive_grace_until, archive_claimed_at, COALESCE(checkpoint_ref,'')`
+
+type rowScanner interface{ Scan(dest ...any) error }
+
+func scanTask(r rowScanner) (taskRow, error) {
+	var k taskRow
+	var wa, es int
+	var stop string
+	err := r.Scan(&k.ID, &k.Project, &k.Status, &k.Tier, &wa, &k.Epoch, &k.Home, &stop, &k.FrozenFrom, &k.WaitReason, &k.WaitDeadline, &k.QueuedAt, &es, &k.ArchiveGrace, &k.ArchiveClaimed, &k.CheckpointRef)
+	k.WriteAuth, k.EverStarted, k.Stop = wa == 1, es == 1, contract.StopState(stop)
+	return k, err
+}
+
+func (t *tc) loadTask(id string) (taskRow, error) {
+	k, err := scanTask(t.tx.QueryRowContext(t.ctx, `SELECT `+taskCols+` FROM tasks WHERE task_id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return k, notFound("unknown_task", "task %q does not exist", id)
+	}
+	return k, err
+}
+
+func (k taskRow) facts() contract.TaskFacts {
+	return contract.TaskFacts{
+		Status: k.Status, LifecycleTier: k.Tier, StopState: k.Stop, HomeHostID: k.Home, WriteAuthority: k.WriteAuth,
+		Queued: k.QueuedAt.Valid, ArchiveGrace: k.ArchiveGrace.Valid, ArchiveClaimed: k.ArchiveClaimed.Valid,
+	}
+}
+
+// hostRow is a hosts row.
+type hostRow struct {
+	ID, Label, Status string
+	Draining          bool
+	LastHeartbeat     int64
+	Harnesses         []string
+	Capabilities      map[string][]string
+	QuotaLimit        int
+	OpenTasksLimit    int
+	PartitionedAt     sql.NullInt64
+}
+
+const hostCols = `host_id, label, status, draining, last_heartbeat_at, harnesses, capabilities, quota_limit, open_tasks_limit, partitioned_at`
+
+func scanHost(r rowScanner) (hostRow, error) {
+	var h hostRow
+	var dr int
+	var hs, cs string
+	if err := r.Scan(&h.ID, &h.Label, &h.Status, &dr, &h.LastHeartbeat, &hs, &cs, &h.QuotaLimit, &h.OpenTasksLimit, &h.PartitionedAt); err != nil {
+		return h, err
+	}
+	h.Draining = dr == 1
+	if err := json.Unmarshal([]byte(hs), &h.Harnesses); err != nil {
+		return h, err
+	}
+	return h, json.Unmarshal([]byte(cs), &h.Capabilities)
+}
+
+func (t *tc) loadHost(id string) (hostRow, error) {
+	h, err := scanHost(t.tx.QueryRowContext(t.ctx, `SELECT `+hostCols+` FROM hosts WHERE host_id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return h, notFound("unknown_host", "host %q is not registered", id)
+	}
+	return h, err
+}
+
+// effectiveStatus is the displayed host status: dead > partitioned > draining > online.
+func (h hostRow) effectiveStatus() contract.HostStatus {
+	return EffectiveHostStatus(h.Status, h.Draining)
+}
+
+// EffectiveHostStatus derives the displayed host status from the stored status and drain flag.
+func EffectiveHostStatus(stored string, draining bool) contract.HostStatus {
+	return contract.EffectiveHostStatus(stored, draining)
+}
+
+// hostUsed is the live quota usage of a host: COUNT of its active slots,
+// evaluated inside the caller's single-writer transaction.
+func (t *tc) hostUsed(hostID string) (int, error) {
+	var n int
+	err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM seat_slots WHERE host_id=? AND state='active'`, hostID).Scan(&n)
+	return n, err
+}
+
+func capSet(caps []string) harness.CapabilitySet {
+	s := make(harness.CapabilitySet, len(caps))
+	for _, c := range caps {
+		s[harness.Capability(c)] = struct{}{}
+	}
+	return s
+}
+
+// ---- Slots ---------------------------------------------------------------
+
+// releaseSlots releases every active slot a task holds (entering PARKED yields
+// compute immediately) and reports how many it released.
+func (t *tc) releaseSlots(taskID string) (int, error) {
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE seat_slots SET state='released', released_at=? WHERE task_id=? AND state='active'`, t.now, taskID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+func (t *tc) hasLeadSlot(taskID string) (bool, error) {
+	var n int
+	err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND seat_id='lead' AND state='active'`, taskID).Scan(&n)
+	return n > 0, err
+}
+
+// pickHost returns the least-loaded online, non-draining host with a free
+// slot (ties broken by host ID). When there is none the reason says why.
+func (t *tc) pickHost() (hostID, reason string, err error) {
+	const used = `(SELECT COUNT(*) FROM seat_slots s WHERE s.host_id=h.host_id AND s.state='active')`
+	err = t.tx.QueryRowContext(t.ctx, `SELECT h.host_id FROM hosts h WHERE h.status='online' AND h.draining=0 AND `+used+` < h.quota_limit
+		ORDER BY `+used+`, h.host_id LIMIT 1`).Scan(&hostID)
+	if err == nil {
+		return hostID, "", nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", err
+	}
+	var eligible int
+	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM hosts WHERE status='online' AND draining=0`).Scan(&eligible); err != nil {
+		return "", "", err
+	}
+	if eligible == 0 {
+		return "", WaitNoHostAvailable, nil
+	}
+	return "", WaitHostQuotaExhausted, nil
+}
+
+// place tries to give a write-authority task its Lead slot. A task that
+// already has a home host re-acquires on that host only (write locality);
+// a task with none is homed on the least-loaded eligible host. On success the
+// task is active; otherwise reason says why it still waits.
+func (t *tc) place(task taskRow) (bool, string, error) {
+	if task.Stop != "" {
+		return false, waitReasonForStop(task.Stop), nil
+	}
+	hostID := task.Home
+	if hostID == "" {
+		var reason string
+		var err error
+		if hostID, reason, err = t.pickHost(); err != nil || hostID == "" {
+			return false, reason, err
+		}
+	} else {
+		h, err := scanHost(t.tx.QueryRowContext(t.ctx, `SELECT `+hostCols+` FROM hosts WHERE host_id=?`, hostID))
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return false, WaitHomeHostUnavail, nil
+		case err != nil:
+			return false, "", err
+		case h.Status != "online":
+			return false, WaitHomeHostUnavail, nil
+		case h.Draining:
+			return false, WaitHomeHostDraining, nil
+		}
+		used, err := t.hostUsed(hostID)
+		if err != nil {
+			return false, "", err
+		}
+		if used >= h.QuotaLimit {
+			return false, WaitHostQuotaExhausted, nil
+		}
+	}
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, driver_id, read_only, lease_epoch, state, started_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+		newID("slot_"), task.ID, hostID, "lead", "", 0, task.Epoch, "active", t.now); err != nil {
+		return false, "", err
+	}
+	if task.Home == "" {
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET home_host_id=? WHERE task_id=?`, hostID, task.ID); err != nil {
+			return false, "", err
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_leases(task_id, lease_epoch, host_id, state, granted_at) VALUES (?,?,?,?,?)`, task.ID, task.Epoch, hostID, "active", t.now); err != nil {
+			return false, "", err
+		}
+	}
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, wait_deadline_at=NULL, ever_started=1, archive_grace_until=NULL, updated_at=? WHERE task_id=?`, t.now, task.ID); err != nil {
+		return false, "", err
+	}
+	_, err := t.event(task.ID, task.Project, "task.placed", fmt.Sprintf("Lead slot acquired on host %s (lease epoch %d)", hostID, task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
+		map[string]any{"hostId": hostID, "leaseEpoch": task.Epoch})
+	return true, "", err
+}
+
+func waitReasonForStop(s contract.StopState) string {
+	switch s {
+	case contract.StopRequested:
+		return WaitStopRequested
+	case contract.StopHostConfirmed:
+		return WaitStopped
+	}
+	return WaitLeaseRevoked
+}
+
+// hold parks a task as parked_waiting outside the scheduling queue: it stays
+// until a human resumes it.
+func (t *tc) hold(taskID, reason string) error {
+	_, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='parked_waiting', lifecycle_tier='PARKED', waiting_reason=?, queued_at=NULL, wait_deadline_at=NULL, updated_at=? WHERE task_id=?`, reason, t.now, taskID)
+	return err
+}
+
+// settle moves a task that just lost its last blocker towards running: it
+// leaves a task with an open decision parked, holds a stopped one, activates a
+// read-only one, and queues-then-places a write-authority one. Returns the
+// task's status afterwards.
+func (t *tc) settle(taskID string) (string, error) {
+	task, err := t.loadTask(taskID)
+	if err != nil {
+		return "", err
+	}
+	var open int
+	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, taskID).Scan(&open); err != nil {
+		return "", err
+	}
+	switch {
+	case open > 0:
+		return task.Status, nil
+	case task.Stop != "":
+		return "parked_waiting", t.hold(taskID, waitReasonForStop(task.Stop))
+	case !task.WriteAuth:
+		_, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, archive_grace_until=NULL, updated_at=? WHERE task_id=?`, t.now, taskID)
+		return "active", err
+	}
+	// Join the queue (keeping an earlier position), then try to place.
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='parked_waiting', lifecycle_tier='PARKED', queued_at=COALESCE(queued_at,?), archive_grace_until=NULL, updated_at=? WHERE task_id=?`, t.now, t.now, taskID); err != nil {
+		return "", err
+	}
+	task.Status = "parked_waiting"
+	placed, reason, err := t.place(task)
+	if err != nil {
+		return "", err
+	}
+	if placed {
+		return "active", nil
+	}
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET waiting_reason=? WHERE task_id=?`, reason, taskID); err != nil {
+		return "", err
+	}
+	_, err = t.event(taskID, task.Project, "task.waiting", "Waiting: "+reason, who{surface: "core", channel: "scheduler"}, "info", map[string]any{"reason": reason})
+	return "parked_waiting", err
+}
+
+// schedule hands free capacity to the queue, in order: previously-started
+// tasks before never-started ones, then first-come. Idempotent; it runs after
+// anything that frees or adds capacity.
+func (t *tc) schedule() ([]string, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT `+taskCols+` FROM tasks
+		WHERE status='parked_waiting' AND queued_at IS NOT NULL AND write_authority=1 AND stop_state IS NULL AND lifecycle_tier='PARKED'
+		ORDER BY ever_started DESC, queued_at ASC, task_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	var queue []taskRow
+	for rows.Next() {
+		k, err := scanTask(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		queue = append(queue, k)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var placedIDs []string
+	for _, k := range queue {
+		ok, reason, err := t.place(k)
+		if err != nil {
+			return placedIDs, err
+		}
+		if !ok {
+			if reason != k.WaitReason {
+				if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET waiting_reason=? WHERE task_id=?`, reason, k.ID); err != nil {
+					return placedIDs, err
+				}
+			}
+			continue
+		}
+		placedIDs = append(placedIDs, k.ID)
+		if err := t.enqueueStatusCard(k.ID); err != nil {
+			return placedIDs, err
+		}
+	}
+	return placedIDs, nil
+}
+
+// ScheduleWaitingTasks runs one scheduling pass over the queue and reports the
+// tasks it activated. Core runs it after every transition that frees capacity;
+// a periodic caller makes it a safety net.
+func (e *Engine) ScheduleWaitingTasks(ctx context.Context) ([]string, error) {
+	var ids []string
+	err := e.run(ctx, func(t *tc) (err error) {
+		ids, err = t.schedule()
+		return err
+	})
+	return ids, err
+}
+
+// ---- Read-only seats ------------------------------------------------------
+
+// DispatchReadOnlySeat places a read-only seat on ANY online, non-draining
+// host that has a free slot and whose declared capabilities can mechanically
+// enforce read-only for the driver. The seat is pinned to an explicit
+// snapshotRef. It needs neither write authority nor the task's home host:
+// read mobility, write locality.
+func (e *Engine) DispatchReadOnlySeat(ctx context.Context, req contract.SeatDispatchRequest) (contract.SeatSlot, error) {
+	var out contract.SeatSlot
+	if req.TaskID == "" || req.SeatID == "" || req.DriverID == "" {
+		return out, invalid("missing_fields", "taskId, seatId and driverId are required")
+	}
+	if strings.TrimSpace(req.SnapshotRef) == "" {
+		return out, invalid("missing_snapshot_ref", "a read-only seat must be pinned to an explicit snapshotRef")
+	}
+	if req.SeatID == "lead" {
+		return out, invalid("reserved_seat_id", "seatId %q is reserved for the task's write-authority Lead slot", req.SeatID)
+	}
+	err := e.run(ctx, func(t *tc) error {
+		task, err := t.loadTask(req.TaskID)
+		if err != nil {
+			return err
+		}
+		w := who{surface: "core", channel: "seat_dispatch"}
+		if task.Status == "done" || task.Tier == "ARCHIVED" || task.Tier == "PURGED" {
+			return t.conflict(task.ID, task.Project, w, "seat.dispatch", "task_not_live", fmt.Sprintf("task is %s/%s; no seat can be dispatched", task.Status, task.Tier))
+		}
+		var dup int
+		if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND seat_id=? AND state='active'`, task.ID, req.SeatID).Scan(&dup); err != nil {
+			return err
+		}
+		if dup > 0 {
+			return t.conflict(task.ID, task.Project, w, "seat.dispatch", "seat_already_placed", fmt.Sprintf("seat %q already holds a slot", req.SeatID))
+		}
+		rows, err := t.tx.QueryContext(t.ctx, `SELECT `+hostCols+`, (SELECT COUNT(*) FROM seat_slots s WHERE s.host_id=hosts.host_id AND s.state='active') FROM hosts
+			WHERE status='online' AND draining=0 ORDER BY host_id`)
+		if err != nil {
+			return err
+		}
+		type cand struct {
+			h    hostRow
+			used int
+		}
+		var cands []cand
+		for rows.Next() {
+			var c cand
+			var dr int
+			var hs, cs string
+			if err := rows.Scan(&c.h.ID, &c.h.Label, &c.h.Status, &dr, &c.h.LastHeartbeat, &hs, &cs, &c.h.QuotaLimit, &c.h.OpenTasksLimit, &c.h.PartitionedAt, &c.used); err != nil {
+				rows.Close()
+				return err
+			}
+			c.h.Draining = dr == 1
+			if err := json.Unmarshal([]byte(cs), &c.h.Capabilities); err != nil {
+				rows.Close()
+				return err
+			}
+			cands = append(cands, c)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		sort.SliceStable(cands, func(i, j int) bool { return cands[i].used < cands[j].used })
+		capable, full := 0, 0
+		var chosen *hostRow
+		for i := range cands {
+			c := cands[i]
+			caps, ok := c.h.Capabilities[req.DriverID]
+			if !ok {
+				continue
+			}
+			if harness.EnforceCeiling(req.DriverID, harness.Authority{ReadOnly: true}, capSet(caps)) != nil {
+				continue
+			}
+			capable++
+			if c.used >= c.h.QuotaLimit {
+				full++
+				continue
+			}
+			chosen = &cands[i].h
+			break
+		}
+		if chosen == nil {
+			if capable == 0 {
+				return &Error{Kind: KindConflict, Code: "no_capable_host", Message: fmt.Sprintf("no online, non-draining host can enforce a read-only seat for driver %q", req.DriverID)}
+			}
+			return &Error{Kind: KindConflict, Code: WaitHostQuotaExhausted, Message: fmt.Sprintf("all %d capable hosts are at quota", full)}
+		}
+		id := newID("slot_")
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, driver_id, read_only, lease_epoch, snapshot_ref, state, started_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			id, task.ID, chosen.ID, req.SeatID, req.DriverID, 1, task.Epoch, req.SnapshotRef, "active", t.now); err != nil {
+			return err
+		}
+		if _, err := t.event(task.ID, task.Project, "seat.dispatched", fmt.Sprintf("Read-only seat %s dispatched to host %s at snapshot %s", req.SeatID, chosen.ID, req.SnapshotRef), w, "ok",
+			map[string]any{"hostId": chosen.ID, "seatId": req.SeatID, "driverId": req.DriverID, "snapshotRef": req.SnapshotRef}); err != nil {
+			return err
+		}
+		out = contract.SeatSlot{SlotID: id, TaskID: task.ID, HostID: chosen.ID, SeatID: req.SeatID, DriverID: req.DriverID, ReadOnly: true, LeaseEpoch: task.Epoch,
+			SnapshotRef: req.SnapshotRef, State: "active", StartedAt: t.now}
+		return nil
+	})
+	return out, err
+}
+
+// ReleaseSeat frees the slot of a finished seat (an ephemeral read-only role
+// that delivered its findings) and lets the queue use the capacity. Releasing
+// a slot that is already released is a no-op.
+func (e *Engine) ReleaseSeat(ctx context.Context, slotID string) error {
+	if slotID == "" {
+		return invalid("missing_fields", "slotId is required")
+	}
+	return e.run(ctx, func(t *tc) error {
+		var task, project, state, seat string
+		err := t.tx.QueryRowContext(t.ctx, `SELECT s.task_id, t.project_id, s.state, s.seat_id FROM seat_slots s JOIN tasks t ON t.task_id=s.task_id WHERE s.slot_id=?`, slotID).Scan(&task, &project, &state, &seat)
+		if errors.Is(err, sql.ErrNoRows) {
+			return notFound("unknown_slot", "slot %q does not exist", slotID)
+		}
+		if err != nil || state != "active" {
+			return err
+		}
+		if seat == "lead" {
+			return invalid("lead_slot_not_releasable", "the Lead slot follows the task's state (park, stop, archive); it is not released directly")
+		}
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE seat_slots SET state='released', released_at=? WHERE slot_id=?`, t.now, slotID); err != nil {
+			return err
+		}
+		if _, err := t.event(task, project, "seat.released", "Seat slot "+slotID+" released", who{surface: "core", channel: "seat_dispatch"}, "ok", map[string]any{"slotId": slotID}); err != nil {
+			return err
+		}
+		_, err = t.schedule()
+		return err
+	})
+}

@@ -241,13 +241,16 @@ func (t *tc) openTask(conn connection, s contract.NormalizedSignal, sys who, res
 		return err
 	}
 	taskID := newID("task_")
+	// A granted task joins the scheduling queue and is placed below, once its
+	// events are written; a task that fails the gate starts parked.
 	status, tier, epoch := "parked_needs_decision", "PARKED", 0
+	var queued any
 	if grant {
-		status, tier, epoch = "active", "ACTIVE", 1
+		status, tier, epoch, queued = "parked_waiting", "PARKED", 1, t.now
 	}
-	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO tasks(task_id, project_id, origin_connection_id, ref_kind, ref_id, ref_url, title, status, lifecycle_tier, write_authority, lease_epoch, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, taskID, conn.ProjectID, conn.ID, s.ExternalRef.Kind, s.ExternalRef.ID, s.ExternalRef.URL, s.UntrustedPayload.Title,
-		status, tier, b2i(grant), epoch, t.now, t.now); err != nil {
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO tasks(task_id, project_id, origin_connection_id, ref_kind, ref_id, ref_url, title, status, lifecycle_tier, write_authority, lease_epoch, queued_at, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, taskID, conn.ProjectID, conn.ID, s.ExternalRef.Kind, s.ExternalRef.ID, s.ExternalRef.URL, s.UntrustedPayload.Title,
+		status, tier, b2i(grant), epoch, queued, t.now, t.now); err != nil {
 		return err
 	}
 	// A fresh task owns its refs even if a done task held them before.
@@ -270,6 +273,9 @@ func (t *tc) openTask(conn connection, s contract.NormalizedSignal, sys who, res
 	res.Created, res.TaskID, res.WriteAuthority, res.GateReason = true, taskID, grant, reason
 	if grant {
 		if _, err := t.event(taskID, conn.ProjectID, "lease.granted", "Write lease granted by start gate (epoch 1)", sys, "ok", map[string]any{"reason": reason}); err != nil {
+			return err
+		}
+		if _, err := t.settle(taskID); err != nil {
 			return err
 		}
 		return t.enqueueStatusCard(taskID)

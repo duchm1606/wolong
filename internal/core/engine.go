@@ -47,6 +47,23 @@ type Options struct {
 	// RetryBackoff is the delay before attempt n+1 after attempt n (n>=1)
 	// failed. Defaults to 5s doubling per attempt, capped at 5m.
 	RetryBackoff func(attempt int) time.Duration
+	// HeartbeatTimeout is how long a host may stay silent before SweepHosts
+	// marks it partitioned, and the window within which declare_dead treats a
+	// host as still reachable. Defaults to 30s.
+	HeartbeatTimeout time.Duration
+	// PartitionTTL is the visible wait deadline given to tasks frozen by a
+	// partition. Expiry raises an alert; it never transfers authority.
+	// Defaults to 15m.
+	PartitionTTL time.Duration
+	// ArchiveGrace is the undo window between an archive request and the
+	// checkpoint/teardown. Defaults to 2m.
+	ArchiveGrace time.Duration
+	// PurgeRetention is how long an ARCHIVED task is kept before PURGED.
+	// Defaults to 7 days.
+	PurgeRetention time.Duration
+	// LifecycleClaimTTL is how long a lifecycle sweep's claim on a task holds
+	// before another sweep may take it over (a crashed sweep). Defaults to 5m.
+	LifecycleClaimTTL time.Duration
 }
 
 // DefaultPortalBaseURL is the local daemon's default listen address.
@@ -62,6 +79,8 @@ type Engine struct {
 	portal         string
 	fallbackBefore time.Duration
 	backoff        func(attempt int) time.Duration
+
+	heartbeatTimeout, partitionTTL, archiveGrace, purgeRetention, lifecycleClaimTTL time.Duration
 }
 
 // DefaultFallbackBefore is the default pre-expiry fallback threshold.
@@ -101,6 +120,16 @@ func New(st *store.Store, o Options) *Engine {
 	if e.backoff == nil {
 		e.backoff = defaultBackoff
 	}
+	dflt := func(v *time.Duration, given, def time.Duration) {
+		if *v = given; *v <= 0 {
+			*v = def
+		}
+	}
+	dflt(&e.heartbeatTimeout, o.HeartbeatTimeout, 30*time.Second)
+	dflt(&e.partitionTTL, o.PartitionTTL, 15*time.Minute)
+	dflt(&e.archiveGrace, o.ArchiveGrace, 2*time.Minute)
+	dflt(&e.purgeRetention, o.PurgeRetention, 7*24*time.Hour)
+	dflt(&e.lifecycleClaimTTL, o.LifecycleClaimTTL, 5*time.Minute)
 	return e
 }
 

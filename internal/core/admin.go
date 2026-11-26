@@ -293,23 +293,63 @@ func (e *Engine) SetStartPolicy(ctx context.Context, c Caller, projectID string,
 	})
 }
 
-// RegisterHost records this process's host and the harness drivers it can
-// run, taken from the registry (opaque IDs).
+// RegisterHost records a host and the harness drivers it can run, taken from
+// the registry (opaque IDs) together with the capabilities each can enforce.
+// It is the local bootstrap path: the quotas given are used only when the host
+// row is first created. Re-registering never changes configured quotas (not
+// even downwards): only UpdateHostQuota, a human-only audited command, does,
+// so a restart can neither loosen nor silently revert an operator's setting.
+// Re-registering refreshes the label, harnesses, capabilities and heartbeat of
+// a live host; a partitioned host stays partitioned until it heartbeats with
+// its held leases (HostHeartbeat) and a dead host stays dead.
 func (e *Engine) RegisterHost(ctx context.Context, hostID, label string, quotaLimit, openTasksLimit int) error {
 	if hostID == "" {
 		return invalid("missing_fields", "hostId is required")
 	}
+	if quotaLimit < 0 || openTasksLimit < 0 {
+		return invalid("bad_quota", "quotaLimit and openTasksLimit must not be negative")
+	}
 	var ids []string
+	caps := map[string][]string{}
 	if e.hr != nil {
 		ids = e.hr.IDs()
+		for _, id := range ids {
+			cs, err := e.hr.Capabilities(id)
+			if err != nil {
+				return err
+			}
+			list := []string{}
+			for _, c := range cs.List() {
+				list = append(list, string(c))
+			}
+			caps[id] = list
+		}
 	}
 	return e.run(ctx, func(t *tc) error {
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO hosts(host_id, label, status, last_heartbeat_at, harnesses, quota_limit, open_tasks_limit) VALUES (?,?,?,?,?,?,?)
-			ON CONFLICT(host_id) DO UPDATE SET label=excluded.label, status='online', last_heartbeat_at=excluded.last_heartbeat_at, harnesses=excluded.harnesses, quota_limit=excluded.quota_limit, open_tasks_limit=excluded.open_tasks_limit`,
-			hostID, label, "online", t.now, mustJSON(ids), quotaLimit, openTasksLimit); err != nil {
+		var status string
+		err := t.tx.QueryRowContext(t.ctx, `SELECT status FROM hosts WHERE host_id=?`, hostID).Scan(&status)
+		exists := err == nil
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		_, err := t.event("", "", "host.registered", fmt.Sprintf("Host %s registered with harnesses %v", hostID, ids), who{surface: "core"}, "ok", map[string]any{"hostId": hostID})
+		if !exists {
+			if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO hosts(host_id, label, status, last_heartbeat_at, harnesses, capabilities, quota_limit, open_tasks_limit) VALUES (?,?,?,?,?,?,?,?)`,
+				hostID, label, "online", t.now, mustJSON(ids), mustJSON(caps), quotaLimit, openTasksLimit); err != nil {
+				return err
+			}
+		} else if status == "online" {
+			if _, err := t.tx.ExecContext(t.ctx, `UPDATE hosts SET label=?, last_heartbeat_at=?, harnesses=?, capabilities=? WHERE host_id=?`, label, t.now, mustJSON(ids), mustJSON(caps), hostID); err != nil {
+				return err
+			}
+		} else if _, err := t.tx.ExecContext(t.ctx, `UPDATE hosts SET label=?, harnesses=?, capabilities=? WHERE host_id=?`, label, mustJSON(ids), mustJSON(caps), hostID); err != nil {
+			return err
+		}
+		if _, err := t.event("", "", "host.registered", fmt.Sprintf("Host %s registered with harnesses %v", hostID, ids), who{surface: "core"}, "ok", map[string]any{"hostId": hostID, "existing": exists, "status": status}); err != nil {
+			return err
+		}
+		if !exists {
+			_, err = t.schedule()
+		}
 		return err
 	})
 }

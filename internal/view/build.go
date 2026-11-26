@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -141,7 +142,10 @@ func (b *builder) build(principalID string, now time.Time) (Doc, error) {
 		}
 	}
 
-	boardRows, archived, err := b.rows(inScope, decideTasks, inbox)
+	canOperate := func(project string) bool {
+		return pk == contract.PrincipalHuman && grants[project][contract.TierPolicyLoosen]
+	}
+	boardRows, archived, err := b.rows(inScope, canOperate, decideTasks, inbox)
 	if err != nil {
 		return doc, err
 	}
@@ -150,17 +154,20 @@ func (b *builder) build(principalID string, now time.Time) (Doc, error) {
 	doc.Tabs = tabs(scopes, boardRows, archived)
 	doc.Summary = summarize(boardRows, archived, inbox)
 
-	if doc.Hosts, err = b.hosts(); err != nil {
+	if doc.Hosts, err = b.hosts(loosen); err != nil {
 		return doc, err
 	}
 	for _, h := range doc.Hosts {
-		if h.Status == "online" {
+		switch contract.HostStatus(h.Status) {
+		case contract.HostOnline, contract.HostDraining:
 			doc.Summary.HostsOnline++
-		} else {
+		default:
 			doc.Summary.HostsDegraded++
 		}
-		doc.Summary.SlotsUsed += h.QuotaUsed
-		doc.Summary.SlotsCapacity += h.QuotaLimit
+		if contract.HostStatus(h.Status) != contract.HostDead {
+			doc.Summary.SlotsUsed += h.QuotaUsed
+			doc.Summary.SlotsCapacity += h.QuotaLimit
+		}
 	}
 	if doc.Connections, doc.Summary.DeliveryUncertain, err = b.connections(inScope); err != nil {
 		return doc, err
@@ -215,14 +222,16 @@ func tabs(scopes []string, rows []Row, archived int) []Tab {
 	return append(out, Tab{ID: "archived", Label: "Archived", Count: archived})
 }
 
-func (b *builder) rows(inScope func(string) bool, decideTasks map[string]bool, inbox []InboxItem) ([]Row, int, error) {
+func (b *builder) rows(inScope, canOperate func(string) bool, decideTasks map[string]bool, inbox []InboxItem) ([]Row, int, error) {
 	waiting := map[string]InboxItem{}
 	for _, it := range inbox {
 		if _, ok := waiting[it.TaskID]; !ok {
 			waiting[it.TaskID] = it
 		}
 	}
-	rs, err := b.tx.QueryContext(b.ctx, `SELECT task_id, project_id, ref_kind, ref_id, ref_url, title, status, lifecycle_tier, write_authority, lease_epoch, updated_at FROM tasks ORDER BY created_at, task_id`)
+	rs, err := b.tx.QueryContext(b.ctx, `SELECT task_id, project_id, ref_kind, ref_id, ref_url, title, status, lifecycle_tier, write_authority, lease_epoch, updated_at,
+		home_host_id, COALESCE(stop_state,''), wait_deadline_at, waiting_reason, queued_at IS NOT NULL, archive_grace_until IS NOT NULL, archive_claimed_at IS NOT NULL
+		FROM tasks ORDER BY created_at, task_id`)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -231,8 +240,11 @@ func (b *builder) rows(inScope func(string) bool, decideTasks map[string]bool, i
 	archived := 0
 	for rs.Next() {
 		var r Row
-		var wa int
-		if err := rs.Scan(&r.TaskID, &r.ProjectID, &r.ExternalRef.Kind, &r.ExternalRef.ID, &r.ExternalRef.URL, &r.Title, &r.Status, &r.LifecycleTier, &wa, &r.LeaseEpoch, &r.UpdatedAt); err != nil {
+		var wa, queued, grace, claimed int
+		var stop, reason string
+		var deadline sql.NullInt64
+		if err := rs.Scan(&r.TaskID, &r.ProjectID, &r.ExternalRef.Kind, &r.ExternalRef.ID, &r.ExternalRef.URL, &r.Title, &r.Status, &r.LifecycleTier, &wa, &r.LeaseEpoch, &r.UpdatedAt,
+			&r.HomeHostID, &stop, &deadline, &reason, &queued, &grace, &claimed); err != nil {
 			return nil, 0, err
 		}
 		if !inScope(r.ProjectID) {
@@ -244,12 +256,35 @@ func (b *builder) rows(inScope func(string) bool, decideTasks map[string]bool, i
 		}
 		r.WriteAuthority = wa == 1
 		r.AllowedActions = []string{}
+		if stop != "" {
+			s := stop
+			r.StopState = &s
+		}
+		switch {
+		case r.Status == "frozen_partition":
+			r.WaitingReason = "host_partitioned"
+			if deadline.Valid {
+				v := deadline.Int64
+				r.WaitDeadlineAt = &v
+			}
+		case r.Status == "parked_waiting":
+			r.WaitingReason = reason
+		}
 		if it, ok := waiting[r.TaskID]; ok {
 			r.WaitingReason = "Waiting on " + it.DecisionID
-			r.WaitDeadlineAt = it.ExpiresAt
+			if r.Status != "frozen_partition" {
+				r.WaitDeadlineAt = it.ExpiresAt
+			}
 		}
 		if decideTasks[r.TaskID] {
 			r.AllowedActions = append(r.AllowedActions, "decide")
+		}
+		if canOperate(r.ProjectID) {
+			// The same function Core validates TaskCommand with: the hint cannot promise what Core refuses.
+			for _, c := range contract.AllowedTaskCommands(contract.TaskFacts{Status: r.Status, LifecycleTier: r.LifecycleTier, StopState: contract.StopState(stop), HomeHostID: r.HomeHostID,
+				WriteAuthority: r.WriteAuthority, Queued: queued == 1, ArchiveGrace: grace == 1, ArchiveClaimed: claimed == 1}) {
+				r.AllowedActions = append(r.AllowedActions, string(c))
+			}
 		}
 		out = append(out, r)
 	}
@@ -423,8 +458,15 @@ func (b *builder) amendments(decisionID string, rev int) ([]PendingAmendment, er
 	return out, rs.Err()
 }
 
-func (b *builder) hosts() ([]Host, error) {
-	rs, err := b.tx.QueryContext(b.ctx, `SELECT host_id, label, status, last_heartbeat_at, harnesses, quota_used, quota_limit, open_tasks_count, open_tasks_limit FROM hosts ORDER BY host_id`)
+// hosts lists the registered hosts with live, SQL-derived usage: quotaUsed is
+// the COUNT of active seat slots and openTasksCount the live tasks homed there,
+// never a stored counter. operator is a human holding policy_loosen somewhere;
+// only such a principal is shown host commands (Core re-checks on every write).
+func (b *builder) hosts(operator bool) ([]Host, error) {
+	rs, err := b.tx.QueryContext(b.ctx, `SELECT h.host_id, h.label, h.status, h.draining, h.last_heartbeat_at, h.harnesses, h.quota_limit, h.open_tasks_limit,
+		(SELECT COUNT(*) FROM seat_slots s WHERE s.host_id=h.host_id AND s.state='active'),
+		(SELECT COUNT(*) FROM tasks k WHERE k.home_host_id=h.host_id AND k.status<>'done' AND k.lifecycle_tier IN ('ACTIVE','PARKED'))
+		FROM hosts h ORDER BY h.host_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -432,8 +474,9 @@ func (b *builder) hosts() ([]Host, error) {
 	out := []Host{}
 	for rs.Next() {
 		var h Host
-		var hs string
-		if err := rs.Scan(&h.HostID, &h.Label, &h.Status, &h.LastHeartbeatAt, &hs, &h.QuotaUsed, &h.QuotaLimit, &h.OpenTasksCount, &h.OpenTasksLimit); err != nil {
+		var hs, stored string
+		var draining int
+		if err := rs.Scan(&h.HostID, &h.Label, &stored, &draining, &h.LastHeartbeatAt, &hs, &h.QuotaLimit, &h.OpenTasksLimit, &h.QuotaUsed, &h.OpenTasksCount); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(hs), &h.Harnesses); err != nil {
@@ -442,7 +485,19 @@ func (b *builder) hosts() ([]Host, error) {
 		if h.Harnesses == nil {
 			h.Harnesses = []string{}
 		}
+		status := contract.EffectiveHostStatus(stored, draining == 1)
+		h.Status = string(status)
 		h.AllowedActions = []string{}
+		if operator {
+			switch status {
+			case contract.HostOnline:
+				h.AllowedActions = []string{"drain", "update_quota"}
+			case contract.HostDraining:
+				h.AllowedActions = []string{"undrain", "update_quota"}
+			case contract.HostPartitioned:
+				h.AllowedActions = []string{"declare_dead", "update_quota"}
+			}
+		}
 		out = append(out, h)
 	}
 	return out, rs.Err()
@@ -574,7 +629,46 @@ func (b *builder) alertLive(a Alert) (bool, error) {
 		if errors.Is(err, sql.ErrNoRows) {
 			return true, nil
 		}
-		return state != string(contract.CircuitClosed), err
+		if err != nil || state == string(contract.CircuitClosed) {
+			return false, err
+		}
+		// One alert per open episode: when the circuit re-opened, only the newest
+		// alert of the connection describes the current trouble.
+		var newest int64
+		err = b.tx.QueryRowContext(b.ctx, `SELECT COALESCE(MAX(created_at),0) FROM alerts WHERE kind='circuit_open' AND substr(subject_id,1,length(?)+1)=?||'@'`, conn, conn).Scan(&newest)
+		return a.CreatedAt >= newest, err
+	case "host_partition":
+		// subject: <hostId>@<partitionedAt>. Live while that very partition lasts.
+		host, at, ok := splitSubject(a.SubjectID)
+		if !ok {
+			return true, nil
+		}
+		var status string
+		var partitionedAt sql.NullInt64
+		err := b.tx.QueryRowContext(b.ctx, `SELECT status, partitioned_at FROM hosts WHERE host_id=?`, host).Scan(&status, &partitionedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil && status == "partitioned" && partitionedAt.Valid && partitionedAt.Int64 == at, err
+	case "partition_ttl_expired":
+		// subject: <taskId>@<waitDeadlineAt>. Live while the task is still frozen on that deadline.
+		task, at, ok := splitSubject(a.SubjectID)
+		if !ok {
+			return true, nil
+		}
+		var n int
+		err := b.tx.QueryRowContext(b.ctx, `SELECT COUNT(*) FROM tasks WHERE task_id=? AND status='frozen_partition' AND wait_deadline_at=?`, task, at).Scan(&n)
+		return n > 0, err
+	case "archive_checkpoint_failed", "archive_teardown_failed":
+		// subject: <taskId>@<unix ms>. Live until the task is archived by a later
+		// attempt, or a new archive is requested (which clears the failed one).
+		task, _, ok := splitSubject(a.SubjectID)
+		if !ok {
+			return true, nil
+		}
+		var n int
+		err := b.tx.QueryRowContext(b.ctx, `SELECT COUNT(*) FROM tasks WHERE task_id=? AND lifecycle_tier IN ('ACTIVE','PARKED') AND archive_grace_until IS NULL AND archive_claimed_at IS NULL`, task).Scan(&n)
+		return n > 0, err
 	case "no_fallback_channel":
 		var rows, live int
 		err := b.tx.QueryRowContext(b.ctx, `SELECT COUNT(*), COALESCE(SUM(`+liveOutbox+` AND NOT EXISTS (SELECT 1 FROM outbox f WHERE f.decision_id=o.decision_id AND f.decision_revision=o.decision_revision AND f.delivery_role='fallback')),0)
@@ -582,6 +676,16 @@ func (b *builder) alertLive(a Alert) (bool, error) {
 		return rows == 0 || live > 0, err
 	}
 	return true, nil
+}
+
+// splitSubject splits "<id>@<unix ms>".
+func splitSubject(s string) (string, int64, bool) {
+	i := strings.LastIndexByte(s, '@')
+	if i < 0 {
+		return "", 0, false
+	}
+	n, err := strconv.ParseInt(s[i+1:], 10, 64)
+	return s[:i], n, err == nil
 }
 
 func (b *builder) recentEvents(taskID string) ([]Event, error) {
