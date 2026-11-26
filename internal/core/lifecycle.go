@@ -2,8 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 
 	"github.com/duchoang/wolong/internal/contract"
@@ -135,9 +133,10 @@ func (e *Engine) SweepLifecycle(ctx context.Context, hooks contract.TeardownHook
 // reports whether the task ended ARCHIVED.
 func (e *Engine) archiveOne(ctx context.Context, hooks contract.TeardownHooks, j archiveJob) (bool, error) {
 	sys := who{surface: "core", channel: "lifecycle_sweep"}
+	claim := j.claim
 	abort := func(alertKind, why string) (bool, error) {
 		return false, e.run(ctx, func(t *tc) error {
-			r, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET archive_grace_until=NULL, archive_claimed_at=NULL, updated_at=? WHERE task_id=? AND archive_claimed_at=?`, t.now, j.ID, j.claim)
+			r, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET archive_grace_until=NULL, archive_claimed_at=NULL, updated_at=? WHERE task_id=? AND archive_claimed_at=?`, t.now, j.ID, claim)
 			if err != nil {
 				return err
 			}
@@ -166,20 +165,18 @@ func (e *Engine) archiveOne(ctx context.Context, hooks contract.TeardownHooks, j
 	// checkpoint ran) can be spared: it is superseded here, before teardown, with
 	// its workspace untouched.
 	superseded := false
+	refreshedClaim := int64(0)
 	if err := e.run(ctx, func(t *tc) error {
 		superseded = false
-		var tier string
-		err := t.tx.QueryRowContext(t.ctx, `SELECT lifecycle_tier FROM tasks WHERE task_id=? AND archive_claimed_at=?`, j.ID, j.claim).Scan(&tier)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			superseded = true
-			return nil
-		case err != nil:
+		r, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET archive_claimed_at=? WHERE task_id=? AND archive_claimed_at=? AND lifecycle_tier='PARKED'`, t.now, j.ID, claim)
+		if err != nil {
 			return err
-		case tier != "PARKED":
+		}
+		if n, _ := r.RowsAffected(); n == 0 {
 			superseded = true
 			return nil
 		}
+		refreshedClaim = t.now
 		revived, err := t.reactivateClosed(j.ID, sys)
 		if err != nil {
 			return err
@@ -197,6 +194,7 @@ func (e *Engine) archiveOne(ctx context.Context, hooks contract.TeardownHooks, j
 	if superseded {
 		return false, nil
 	}
+	claim = refreshedClaim
 	ws := ck.WorkspacePath
 	if ws == "" {
 		ws = j.workspacePath
@@ -209,12 +207,16 @@ func (e *Engine) archiveOne(ctx context.Context, hooks contract.TeardownHooks, j
 		purgeAfter := t.now + t.e.purgeRetention.Milliseconds()
 		// Re-verified here as well: an ACTIVE task is never marked ARCHIVED.
 		r, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lifecycle_tier='ARCHIVED', archived_at=?, purge_after=?, archive_grace_until=NULL, archive_claimed_at=NULL, queued_at=NULL, updated_at=?
-			WHERE task_id=? AND archive_claimed_at=? AND lifecycle_tier='PARKED'`, t.now, purgeAfter, t.now, j.ID, j.claim)
+			WHERE task_id=? AND archive_claimed_at=? AND lifecycle_tier='PARKED'`, t.now, purgeAfter, t.now, j.ID, claim)
 		if err != nil {
 			return err
 		}
 		if n, _ := r.RowsAffected(); n == 0 {
-			return nil
+			if err := t.alert(j.Project, "critical", "archive_finalize_lost", fmt.Sprintf("%s@%d", j.ID, t.now), fmt.Sprintf("Archive of task %s tore down its workspace but the final ARCHIVED update matched no row; inspect the task before retrying.", j.ID)); err != nil {
+				return err
+			}
+			_, err := t.event(j.ID, j.Project, "task.archive_finalize_lost", "Teardown executed but the final ARCHIVED update matched no row", sys, "conflict", map[string]any{"code": "archive_finalize_lost", "leaseEpoch": j.Epoch})
+			return err
 		}
 		done = true
 		if _, err := t.releaseSlots(j.ID); err != nil {

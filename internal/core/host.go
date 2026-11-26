@@ -214,6 +214,30 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 			return false, WaitHostQuotaExhausted, nil
 		}
 	}
+	// One lease row per (task, epoch): opened on first placement at that epoch.
+	// A task re-placed at an epoch whose row is still open (it only yielded its
+	// slot to a decision) keeps it. If the row at the current epoch already
+	// ended (pause followed by decision resolution), placement first advances
+	// the epoch; reusing it would make pre-pause writes indistinguishable.
+	for {
+		var leaseState string
+		err := t.tx.QueryRowContext(t.ctx, `SELECT state FROM task_leases WHERE task_id=? AND lease_epoch=?`, task.ID, task.Epoch).Scan(&leaseState)
+		if errors.Is(err, sql.ErrNoRows) || leaseState == "active" {
+			break
+		}
+		if err != nil {
+			return false, "", err
+		}
+		next := task.Epoch + 1
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lease_epoch=?, updated_at=? WHERE task_id=?`, next, t.now, task.ID); err != nil {
+			return false, "", err
+		}
+		if _, err := t.event(task.ID, task.Project, "lease.advanced", fmt.Sprintf("Lease epoch %d -> %d on placement after the prior row had already ended (host %s)", task.Epoch, next, hostID), who{surface: "core", channel: "scheduler"}, "ok",
+			map[string]any{"hostId": hostID, "previousEpoch": task.Epoch, "leaseEpoch": next, "reason": "placement_after_ended_lease"}); err != nil {
+			return false, "", err
+		}
+		task.Epoch = next
+	}
 	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, driver_id, read_only, lease_epoch, state, started_at) VALUES (?,?,?,?,?,?,?,?,?)`,
 		newID("slot_"), task.ID, hostID, "lead", "", 0, task.Epoch, "active", t.now); err != nil {
 		return false, "", err
@@ -223,10 +247,6 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 			return false, "", err
 		}
 	}
-	// One lease row per (task, epoch): opened on first placement at that epoch.
-	// A task re-placed at an epoch whose row is still open (it only yielded its
-	// slot to a decision) keeps it; pause, archive and reassignment all advance
-	// the epoch, so they always open a new one here.
 	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_leases(task_id, lease_epoch, host_id, state, granted_at)
 		SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM task_leases WHERE task_id=? AND lease_epoch=?)`, task.ID, task.Epoch, hostID, "active", t.now, task.ID, task.Epoch); err != nil {
 		return false, "", err
