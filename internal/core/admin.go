@@ -362,6 +362,10 @@ func (e *Engine) AdmitSeat(ctx context.Context, taskID, driverID string, a harne
 		return invalid("no_harness_registry", "engine has no harness registry")
 	}
 	return e.run(ctx, func(t *tc) error {
+		// A seat admission is a natural boundary: queued lateral and loosen config changes take effect now.
+		if err := t.promoteConfig(); err != nil {
+			return err
+		}
 		var project string
 		var writeAuth int
 		err := t.tx.QueryRowContext(t.ctx, `SELECT project_id, write_authority FROM tasks WHERE task_id=? AND status<>'done'`, taskID).Scan(&project, &writeAuth)

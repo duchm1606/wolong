@@ -236,6 +236,10 @@ func (t *tc) startGate(projectID string, s contract.NormalizedSignal) (bool, str
 }
 
 func (t *tc) openTask(conn connection, s contract.NormalizedSignal, sys who, res *IngestResult) error {
+	// A new task is a natural boundary: queued lateral and loosen config changes take effect now.
+	if err := t.promoteConfig(); err != nil {
+		return err
+	}
 	grant, reason, err := t.startGate(conn.ProjectID, s)
 	if err != nil {
 		return err
