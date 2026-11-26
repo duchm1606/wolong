@@ -5,6 +5,8 @@
 // Core re-validates on every write.
 package view
 
+import "github.com/duchoang/wolong/internal/contract"
+
 // Version is the ViewDoc schema version (ViewVersion).
 const Version = 1
 
@@ -178,9 +180,11 @@ type Event struct {
 	Summary string `json:"summary"`
 }
 
-// TaskDetail is the per-task drill-down.
+// TaskDetail is the per-task drill-down. RecordedAssumptions is
+// [{"id","text","status"}] per docs/VIEW-PROJECTION.md, oldest first; text is
+// untrusted seat output.
 type TaskDetail struct {
-	ActiveSeats         []string `json:"activeSeats"`
-	RecordedAssumptions []string `json:"recordedAssumptions"`
-	RecentEvents        []Event  `json:"recentEvents"`
+	ActiveSeats         []string              `json:"activeSeats"`
+	RecordedAssumptions []contract.Assumption `json:"recordedAssumptions"`
+	RecentEvents        []Event               `json:"recentEvents"`
 }

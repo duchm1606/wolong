@@ -344,8 +344,15 @@ func renderTaskWhy(w io.Writer, doc viewpkg.Doc, r viewpkg.Row) {
 		}
 	}
 	fmt.Fprintf(w, "open decisions: %d\n", open)
-	fmt.Fprintln(w, "recent events: (summaries are untrusted)")
 	detail, ok := doc.Details[r.TaskID]
+	fmt.Fprintln(w, "recorded assumptions: (untrusted seat text; never a ruling)")
+	if !ok || len(detail.RecordedAssumptions) == 0 {
+		fmt.Fprintln(w, "  (none)")
+	}
+	for _, a := range detail.RecordedAssumptions {
+		fmt.Fprintf(w, "  - %s [%s]: %s\n", quoteUntrusted(a.ID), printable(a.Status), quoteUntrusted(a.Text))
+	}
+	fmt.Fprintln(w, "recent events: (summaries are untrusted)")
 	if !ok || len(detail.RecentEvents) == 0 {
 		fmt.Fprintln(w, "  (none)")
 		return

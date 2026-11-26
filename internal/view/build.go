@@ -22,6 +22,10 @@ var ErrUnknownPrincipal = errors.New("view: unknown principal")
 
 const recentEventLimit = 20
 
+// recordedAssumptionLimit bounds one task's assumptions in the view; Core caps
+// the OPEN ones at the same number, so only a long-closed backlog is clipped.
+const recordedAssumptionLimit = 100
+
 var columns = []Column{
 	{Status: "active", Label: "Active"},
 	{Status: "parked_needs_decision", Label: "Needs Decision"},
@@ -181,7 +185,11 @@ func (b *builder) build(principalID string, now time.Time) (Doc, error) {
 		if err != nil {
 			return doc, err
 		}
-		doc.Details[r.TaskID] = TaskDetail{ActiveSeats: []string{}, RecordedAssumptions: []string{}, RecentEvents: evs}
+		asm, err := b.recordedAssumptions(r.TaskID)
+		if err != nil {
+			return doc, err
+		}
+		doc.Details[r.TaskID] = TaskDetail{ActiveSeats: []string{}, RecordedAssumptions: asm, RecentEvents: evs}
 	}
 	return doc, nil
 }
@@ -692,6 +700,31 @@ func splitSubject(s string) (string, int64, bool) {
 	}
 	n, err := strconv.ParseInt(s[i+1:], 10, 64)
 	return s[:i], n, err == nil
+}
+
+// recordedAssumptions are the task's assumptions oldest first (the newest
+// recordedAssumptionLimit of them), never nil so the JSON is [] when none.
+func (b *builder) recordedAssumptions(taskID string) ([]contract.Assumption, error) {
+	rs, err := b.tx.QueryContext(b.ctx, `SELECT assumption_id, text, status FROM task_assumptions WHERE task_id=? ORDER BY rowid DESC LIMIT ?`, taskID, recordedAssumptionLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rs.Close()
+	out := []contract.Assumption{}
+	for rs.Next() {
+		var a contract.Assumption
+		if err := rs.Scan(&a.ID, &a.Text, &a.Status); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	if err := rs.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }
 
 func (b *builder) recentEvents(taskID string) ([]Event, error) {
