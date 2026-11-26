@@ -187,6 +187,8 @@ In a single-user local tool, `Row.Actions` depends only on row state. In Wolong 
   - UI and CLI MUST never render `"killed"` unless `"host_confirmed_stopped"` is recorded.
 - **`evidenceFloorStatus`**: `"satisfied" | "pending_before_acceptance"`. A task currently running `builder_verifier` while its floor is `team_of_reviewers` is valid mid-flight, but acceptance is mechanically blocked until the floor is satisfied.
 - **`deliveryStatus`** on Decision Inbox items: `"pending" | "delivered" | "delivery_uncertain" | "failed_fallback_active"`. Ensures humans see uncertain deliveries before a decision deadline expires.
+- **`deliveryStatus: "failed_fallback_active"`**: an actionable `deliveryRole: "fallback"` delivery is active on a secondary channel for the same `decisionRevision` alongside `primary`; `mirror` deliveries remain strictly read-only.
+- **`connections[].circuitState`**: `"closed" | "open" | "half_open"`.
 
 ---
 

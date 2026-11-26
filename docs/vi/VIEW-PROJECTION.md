@@ -187,6 +187,8 @@ Trong công cụ cục bộ 1 người dùng, `Row.Actions` chỉ phụ thuộc 
   - UI và CLI tuyệt đối không hiển thị `"đã kill"` nếu chưa có `"host_confirmed_stopped"`.
 - **`evidenceFloorStatus`**: `"satisfied" | "pending_before_acceptance"`. Một task đang chạy `builder_verifier` trong khi sàn là `team_of_reviewers` là hợp lệ giữa chừng, nhưng nghiệm thu bị chặn cơ học cho tới khi sàn được thỏa mãn.
 - **`deliveryStatus`** trên Decision Inbox: `"pending" | "delivered" | "delivery_uncertain" | "failed_fallback_active"`. Giúp con người nhìn thấy ngay tình trạng giao nhận bất định trước khi quyết định quá hạn.
+- **`deliveryStatus: "failed_fallback_active"`**: một lượt giao có thể thao tác với `deliveryRole: "fallback"` đang có hiệu lực trên kênh phụ cho cùng `decisionRevision` cùng với `primary`; các lượt giao `mirror` vẫn chỉ đọc tuyệt đối.
+- **`connections[].circuitState`**: `"closed" | "open" | "half_open"`.
 
 ---
 

@@ -252,7 +252,9 @@ Delivers a `needs_decision` or `blocked` packet to the designated primary channe
 ```
 
 - When `authorityTier` is `"irreversible"` or `"policy_loosen"`, chat connectors render the summary + `portalUrl` link **without** interactive close buttons.
+- `deliveryRole` is `"primary" | "mirror" | "fallback"`. A `"fallback"` delivery targets a secondary channel for the same `decisionRevision` and is actionable alongside `primary`; `"mirror"` remains strictly read-only.
 - When `deliveryRole` is `"mirror"`, connectors render read-only status (and update to `"Closed"` once resolved).
+- When a decision closes, each delivered mirror or fallback prompt is updated to `"Closed"`.
 
 ### 4.2 `ExternalWriteback`
 Executes a capability-checked writeback against an external system without exposing vendor APIs to Core.
@@ -277,6 +279,7 @@ Executes a capability-checked writeback against an external system without expos
 ```
 
 - **Closed `action` set:** `post_comment`, `upsert_status_card`, `transition_state`, `attach_artifact`, `update_message`.
+- The `"Closed"` prompt update is an `ExternalWriteback{action: "update_message"}` whose `externalRef` targets the delivered mirror/fallback prompt's `externalMessageId`.
 - Connector translates `canonicalState` to platform-specific status names using `ConnectionBinding` mapping tables.
 
 ### 4.3 `DeliveryReceipt` (Connector → Core)
@@ -296,6 +299,7 @@ Every outbound attempt returns a receipt persisted in Core's ledger:
 ```
 
 - **`status` values:** `"delivered" | "retryable_error" | "permanent_error" | "delivery_uncertain"`
+- **`retriesStopped`** (optional boolean, omitted when false): set on a `delivery_uncertain` receipt when a worker stops blind retries of an `ExternalWriteback` whose action is neither idempotent nor reconcilable (§5.2.2).
 
 ---
 
@@ -313,7 +317,7 @@ Decided, Sent, and Acknowledged are three separate facts. An outbound attempt is
 
 1. **`DecisionDelivery`**: Favor **at-least-once delivery** (retry with `isRetry: true` and the same `deliveryKey`/`decisionId`). Because Core closes decisions once via *first valid structured choice wins*, duplicate prompts are safe, whereas silent drops stall tasks indefinitely.
 2. **`ExternalWriteback`**: Retry automatically **only** if `action` is listed in `CapabilityManifest.idempotentActions`, or after a reconciliation query (for `reconcilableActions`) confirms the prior attempt did not land. Otherwise **stop blind retries** and surface `delivery_uncertain` for inspection/reconciliation.
-3. **Controlled Fallback:** If a primary channel remains failed or `delivery_uncertain` past a pre-expiry threshold, Core may deliver a fallback `DecisionDelivery` for the **same `decisionRevision`** on a secondary channel. Because commit-order single closure governs all active deliveries of that revision, valid clicks on either channel remain safe (a prior `deliveryKey` is invalidated only when the decision closes or bumps `decisionRevision` via amendment).
+3. **Controlled Fallback:** If a primary channel remains failed or `delivery_uncertain` past a pre-expiry threshold, Core may deliver a fallback `DecisionDelivery` for the **same `decisionRevision`** on a secondary channel. Because commit-order single closure governs all active deliveries of that revision, valid clicks on either channel remain safe (a prior `deliveryKey` is invalidated only when the decision closes or bumps `decisionRevision` via amendment). The fallback prompt carries `deliveryRole: "fallback"`.
 
 ---
 

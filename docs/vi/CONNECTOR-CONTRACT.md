@@ -252,7 +252,9 @@ Gửi gói `needs_decision` hoặc `blocked` tới kênh chính (hoặc mirror t
 ```
 
 - Khi `authorityTier` là `"irreversible"` hoặc `"policy_loosen"`, connector chat chỉ hiển thị tóm tắt + link `portalUrl`, **không** gắn nút chốt tương tác.
+- `deliveryRole` nhận một trong `"primary" | "mirror" | "fallback"`. Một lượt giao `"fallback"` nhắm tới kênh phụ cho cùng `decisionRevision` và là prompt có thể thao tác cùng với `primary`; `"mirror"` vẫn chỉ đọc tuyệt đối.
 - Khi `deliveryRole` là `"mirror"`, connector chỉ hiển thị trạng thái chỉ đọc (và cập nhật `"Đã chốt"` khi đóng).
+- Khi quyết định đóng, mỗi prompt mirror hoặc fallback đã được giao đều được cập nhật thành `"Closed"`.
 
 ### 4.2 `ExternalWriteback`
 Thực thi ghi ngược có kiểm soát capability lên hệ thống ngoài mà không lộ API nhà cung cấp cho Core.
@@ -277,6 +279,7 @@ Thực thi ghi ngược có kiểm soát capability lên hệ thống ngoài mà
 ```
 
 - **Tập đóng `action`:** `post_comment`, `upsert_status_card`, `transition_state`, `attach_artifact`, `update_message`.
+- Cập nhật `"Closed"` của prompt là một `ExternalWriteback{action: "update_message"}` có `externalRef` nhắm vào `externalMessageId` của prompt mirror/fallback đã được giao.
 - Connector tự dịch `canonicalState` sang trạng thái bản địa của nền tảng dựa theo cấu hình `ConnectionBinding`.
 
 ### 4.3 `DeliveryReceipt` (Connector → Core)
@@ -296,6 +299,7 @@ Mọi lượt gửi outbound trả về biên nhận được lưu bền trong s
 ```
 
 - **Giá trị `status`:** `"delivered" | "retryable_error" | "permanent_error" | "delivery_uncertain"`
+- **`retriesStopped`** (boolean tùy chọn, được lược bỏ khi false): đặt trên biên nhận `delivery_uncertain` khi worker dừng retry mù cho một `ExternalWriteback` có action không idempotent cũng không đối chiếu được (§5.2.2).
 
 ---
 
@@ -313,7 +317,7 @@ Mọi lượt gửi outbound trả về biên nhận được lưu bền trong s
 
 1. **`DecisionDelivery`**: Ưu tiên **at-least-once (chấp nhận gửi trùng)** với `isRetry: true` và cùng `deliveryKey`/`decisionId`. Vì Core chốt đúng 1 lần theo *lựa chọn hợp lệ đầu tiên thắng*, bấm lặp vô hại, còn bỏ sót sẽ treo task vô hạn.
 2. **`ExternalWriteback`**: Chỉ retry tự động khi `action` nằm trong `CapabilityManifest.idempotentActions`, hoặc sau khi đối chiếu (với `reconcilableActions`) xác nhận chắc chắn lượt trước chưa lên. Ngược lại **dừng retry mù** và hiển thị `delivery_uncertain` để kiểm tra/đối chiếu.
-3. **Fallback có kiểm soát:** Nếu kênh chính vẫn lỗi hoặc `delivery_uncertain` quá ngưỡng trước hạn, Core có thể phát thêm `DecisionDelivery` dự phòng cho **cùng `decisionRevision`** trên kênh phụ. Nhờ luật đóng một lần theo thứ tự commit trên toàn bộ lượt giao của revision đó, người duyệt bấm trên kênh nào cũng an toàn (`deliveryKey` cũ chỉ hết hiệu lực khi quyết định đóng hoặc tăng `decisionRevision` qua amendment).
+3. **Fallback có kiểm soát:** Nếu kênh chính vẫn lỗi hoặc `delivery_uncertain` quá ngưỡng trước hạn, Core có thể phát thêm `DecisionDelivery` dự phòng cho **cùng `decisionRevision`** trên kênh phụ. Nhờ luật đóng một lần theo thứ tự commit trên toàn bộ lượt giao của revision đó, người duyệt bấm trên kênh nào cũng an toàn (`deliveryKey` cũ chỉ hết hiệu lực khi quyết định đóng hoặc tăng `decisionRevision` qua amendment). Prompt dự phòng này mang `deliveryRole: "fallback"`.
 
 ---
 
