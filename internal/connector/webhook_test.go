@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,9 +34,13 @@ const (
 var webhookSecret = []byte("webhook test secret")
 
 func webhookSignal(sourceEventID string) contract.NormalizedSignal {
+	return webhookSignalForConnection(webhookConn, sourceEventID)
+}
+
+func webhookSignalForConnection(connectionID, sourceEventID string) contract.NormalizedSignal {
 	return contract.NormalizedSignal{
 		SchemaVersion: contract.SchemaVersion, EnvelopeType: contract.EnvelopeNormalizedSignal,
-		ConnectionID: webhookConn, SourceEventID: sourceEventID,
+		ConnectionID: connectionID, SourceEventID: sourceEventID,
 		OccurredAt: "2026-11-26T09:00:00Z", ReceivedAt: "2026-11-26T09:00:01Z",
 		ExternalRef: contract.ExternalRef{Kind: "issue", ID: "I-1"}, SignalKind: contract.WorkRequested,
 		Actor:            contract.Actor{ExternalActorID: "u1", VerifiedByPlatform: true},
@@ -196,7 +201,24 @@ func newWebhookCore(t *testing.T) (*webhookCore, *connector.Client) {
 		}
 		core.mu.Unlock()
 		w.WriteHeader(st)
-		_, _ = w.Write([]byte(`{"outcome":"accepted"}`))
+		if st >= 200 && st <= 299 {
+			_, _ = w.Write([]byte(`{"outcome":"accepted"}`))
+			return
+		}
+		code := "core_refusal"
+		switch st {
+		case http.StatusBadRequest, http.StatusUnprocessableEntity:
+			code = "invalid_signal"
+		case http.StatusUnauthorized:
+			code = "invalid_token"
+		case http.StatusForbidden:
+			code = "connection_disabled"
+		case http.StatusNotFound:
+			code = "unknown_connection"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{"code": code, "message": "scripted refusal"},
+		})
 	}))
 	t.Cleanup(ts.Close)
 	return core, connector.NewClient(ts.URL, webhookAuthToken, nil)
@@ -230,6 +252,16 @@ func (c *webhookCore) acceptedSignals() []contract.NormalizedSignal {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]contract.NormalizedSignal(nil), c.accepted...)
+}
+
+func (c *webhookCore) attemptedSourceEventIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ids := make([]string, len(c.attempts))
+	for i, sig := range c.attempts {
+		ids[i] = sig.SourceEventID
+	}
+	return ids
 }
 
 func (c *webhookCore) firstToken() string {
@@ -602,7 +634,7 @@ func TestWebhookDrainOnceRetriesTransientFailureWithinBound(t *testing.T) {
 }
 
 func TestWebhookDrainOnceQuarantinesPermanentCoreRefusalAndContinues(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
 		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
 			dir := t.TempDir()
 			q := openWebhookQueue(t, dir)
@@ -776,6 +808,130 @@ func TestWebhookDrainOnceKeepsTransientFailuresActiveAndOutOfQuarantine(t *testi
 			t.Fatalf("network failure was quarantined: %v", names)
 		}
 	})
+}
+
+func TestWebhookDrainOnceConnectionStateRefusalsStayActiveAndRecover(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{http.StatusUnauthorized, "invalid_token"},
+		{http.StatusForbidden, "connection_disabled"},
+		{http.StatusNotFound, "unknown_connection"},
+	} {
+		t.Run(fmt.Sprintf("status_%d", tc.status), func(t *testing.T) {
+			dir := t.TempDir()
+			q := openWebhookQueue(t, dir)
+			core, cl := newWebhookCore(t)
+			wi := newTestWebhookIngress(t, q, cl, 0)
+			sourceEventID := fmt.Sprintf("e-connection-state-%d", tc.status)
+			rec, err := q.Enqueue(context.Background(), webhookSignal(sourceEventID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			core.setStatusForSource(sourceEventID, tc.status)
+
+			acked, err := wi.DrainOnce(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.code) || acked != 0 {
+				t.Fatalf("connection-state refusal unexpectedly succeeded or lost its code: acked=%d err=%v", acked, err)
+			}
+			if attempts, accepted, _ := core.counts(); attempts != 3 || accepted != 0 {
+				t.Fatalf("attempts=%d accepted=%d, want 3 bounded retries and no acceptance", attempts, accepted)
+			}
+			records, err := q.List(context.Background(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(records) != 1 || records[0].ID != rec.ID {
+				t.Fatalf("connection-state refusal did not remain active: %+v", records)
+			}
+			if names := quarantineEntryNames(t, dir); len(names) != 0 {
+				t.Fatalf("connection-state refusal was quarantined: %v", names)
+			}
+
+			core.setStatusForSource(sourceEventID, http.StatusOK)
+			acked, err = wi.DrainOnce(context.Background())
+			if err != nil || acked != 1 {
+				t.Fatalf("recovered connection did not drain: acked=%d err=%v", acked, err)
+			}
+			accepted := core.acceptedSignals()
+			if len(accepted) != 1 || accepted[0].SourceEventID != sourceEventID {
+				t.Fatalf("accepted signals after recovery: %+v", accepted)
+			}
+			if names := queueEntryNames(t, dir); len(names) != 0 {
+				t.Fatalf("recovered record leaked active queue files %v", names)
+			}
+			if names := quarantineEntryNames(t, dir); len(names) != 0 {
+				t.Fatalf("recovered record was quarantined: %v", names)
+			}
+		})
+	}
+}
+
+func TestWebhookDrainOnceTransientFailurePausesOnlyItsConnection(t *testing.T) {
+	dir := t.TempDir()
+	q := openWebhookQueue(t, dir)
+	core, cl := newWebhookCore(t)
+	wi := newTestWebhookIngress(t, q, cl, 0)
+
+	const connA = "conn_a_disabled"
+	const connB = "conn_b_healthy"
+	recA1, err := q.Enqueue(context.Background(), webhookSignalForConnection(connA, "e-a-first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Enqueue(context.Background(), webhookSignalForConnection(connB, "e-b-first")); err != nil {
+		t.Fatal(err)
+	}
+	recA2, err := q.Enqueue(context.Background(), webhookSignalForConnection(connA, "e-a-second"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.setStatusForSource("e-a-first", http.StatusForbidden)
+
+	acked, err := wi.DrainOnce(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "connection_disabled") {
+		t.Fatalf("connA connection_disabled failure missing from drain error: %v", err)
+	}
+	if acked != 1 {
+		t.Fatalf("acked=%d, want only connB acknowledged in the same pass", acked)
+	}
+	if attempts, accepted, _ := core.counts(); attempts != 4 || accepted != 1 {
+		t.Fatalf("attempts=%d accepted=%d, want 3 bounded connA retries plus one connB acceptance", attempts, accepted)
+	}
+	if got, want := core.attemptedSourceEventIDs(), []string{"e-a-first", "e-a-first", "e-a-first", "e-b-first"}; !slices.Equal(got, want) {
+		t.Fatalf("first-pass forwarding order %v, want %v", got, want)
+	}
+	acceptedSignals := core.acceptedSignals()
+	if len(acceptedSignals) != 1 || acceptedSignals[0].ConnectionID != connB || acceptedSignals[0].SourceEventID != "e-b-first" {
+		t.Fatalf("accepted signals while connA is paused: %+v", acceptedSignals)
+	}
+	active, err := q.List(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 2 || active[0].ID != recA1.ID || active[1].ID != recA2.ID {
+		t.Fatalf("connA records did not remain active in FIFO order: %+v", active)
+	}
+	if names := quarantineEntryNames(t, dir); len(names) != 0 {
+		t.Fatalf("connection-state refusal was quarantined: %v", names)
+	}
+
+	core.setStatusForSource("e-a-first", http.StatusOK)
+	acked, err = wi.DrainOnce(context.Background())
+	if err != nil || acked != 2 {
+		t.Fatalf("recovered connA did not drain in FIFO order: acked=%d err=%v", acked, err)
+	}
+	acceptedSignals = core.acceptedSignals()
+	if len(acceptedSignals) != 3 || acceptedSignals[1].SourceEventID != "e-a-first" || acceptedSignals[2].SourceEventID != "e-a-second" {
+		t.Fatalf("accepted signals after recovery: %+v", acceptedSignals)
+	}
+	if got, want := core.attemptedSourceEventIDs(), []string{"e-a-first", "e-a-first", "e-a-first", "e-b-first", "e-a-first", "e-a-second"}; !slices.Equal(got, want) {
+		t.Fatalf("forwarding order after recovery %v, want %v", got, want)
+	}
+	if names := queueEntryNames(t, dir); len(names) != 0 {
+		t.Fatalf("recovered records leaked active queue files %v", names)
+	}
 }
 
 func TestWebhookDuplicateDeliveriesPreserveDedupKeyAndDrainWithoutFileLeaks(t *testing.T) {

@@ -340,11 +340,13 @@ func writeWebhookError(w http.ResponseWriter, status int, code string) {
 
 // DrainOnce forwards one oldest-first batch to Core. A record is acknowledged
 // only after PostSignal returns successfully (HTTP 2xx). A permanent Core
-// refusal (HTTP 4xx other than 408 or 429) is quarantined with its reason and
-// does not block later records. The first transient forwarding or
-// acknowledgement failure stops the batch and leaves that record and every
-// record behind it queued, preserving order and at-least-once delivery. It
-// returns the number of records acknowledged before any failure.
+// refusal (HTTP 400 or 422) is quarantined with its reason and does not block
+// later records. A transient forwarding failure leaves its record in the active
+// queue and pauses only that record's connection for the rest of the pass:
+// later records for the same connection stay behind it, while records for other
+// connections continue. A queue acknowledgement failure stops the batch because
+// local durable state is uncertain. It returns the number of records
+// acknowledged, together with any transient forwarding failures encountered.
 func (wi *WebhookIngress) DrainOnce(ctx context.Context) (int, error) {
 	outcome, err := wi.drainOnce(ctx)
 	return outcome.acked, err
@@ -361,9 +363,14 @@ func (wi *WebhookIngress) drainOnce(ctx context.Context) (webhookDrainOutcome, e
 	if err != nil {
 		return outcome, fmt.Errorf("list webhook ingest queue: %w", err)
 	}
+	pausedConnections := make(map[string]bool)
+	var transientErrs []error
 	for _, rec := range records {
 		if err := ctx.Err(); err != nil {
 			return outcome, err
+		}
+		if pausedConnections[rec.Signal.ConnectionID] {
+			continue
 		}
 		if err := validateWebhookSignal(rec.Signal); err != nil {
 			return outcome, fmt.Errorf("queued webhook record %s is invalid: %w", rec.ID, err)
@@ -378,26 +385,33 @@ func (wi *WebhookIngress) drainOnce(ctx context.Context) (webhookDrainOutcome, e
 				outcome.quarantined++
 				continue
 			}
-			return outcome, fmt.Errorf("forward webhook record %s: %w", rec.ID, err)
+			if ctx.Err() != nil {
+				return outcome, ctx.Err()
+			}
+			pausedConnections[rec.Signal.ConnectionID] = true
+			transientErrs = append(transientErrs, fmt.Errorf("forward webhook record %s: %w", rec.ID, err))
+			continue
 		}
 		if err := wi.cfg.Queue.Ack(ctx, rec.ID); err != nil {
 			return outcome, fmt.Errorf("acknowledge webhook record %s after Core acceptance: %w", rec.ID, err)
 		}
 		outcome.acked++
 	}
-	return outcome, nil
+	return outcome, errors.Join(transientErrs...)
 }
 
-// isPermanentWebhookCoreRefusal separates configuration and contract rejections
-// from transient pressure. HTTP 408 and 429 remain retryable because they are
-// explicitly transient overload/timeout signals; every other 4xx means this
-// exact signal can never be accepted unchanged.
+// isPermanentWebhookCoreRefusal identifies only permanent per-signal contract
+// rejections. HTTP 400 and 422 mean this exact signal cannot be accepted
+// unchanged. Connection-state and credential refusals (401, 403 and 404),
+// transient overload/timeout signals (408, 429 and 5xx), and transport errors
+// all remain retryable because the same signal can be accepted once the
+// connection or Core recovers.
 func isPermanentWebhookCoreRefusal(err error) bool {
 	var he *HTTPError
 	if !errors.As(err, &he) {
 		return false
 	}
-	return he.Status >= 400 && he.Status <= 499 && he.Status != http.StatusRequestTimeout && he.Status != http.StatusTooManyRequests
+	return he.Status == http.StatusBadRequest || he.Status == http.StatusUnprocessableEntity
 }
 
 // postWebhookSignal makes a bounded number of immediate forwarding attempts
