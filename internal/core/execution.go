@@ -35,6 +35,8 @@ const (
 const (
 	// maxFactPaths bounds the changed-path and marker lists of one fact record.
 	maxFactPaths = 10000
+	// maxDeliveryFieldBytes bounds each free-text field of a reported delivery.
+	maxDeliveryFieldBytes = 512
 	// maxSeatLineRunes bounds one curated seat activity line.
 	maxSeatLineRunes = 400
 	// cycleFamilyBreaker is how many consecutive failed cycles of one family trip the breaker.
@@ -678,6 +680,57 @@ func (e *Engine) EscalateExhaustedRetries(ctx context.Context, hostID string, le
 	return decisionID, nil
 }
 
+// EscalateBlocked parks a task its host cannot move forward for a reason that is
+// not a defect in the work: a reviewer that cannot be reached, a harness that
+// will not start, a credential that is gone. It opens a BLOCKED escalation (the
+// task becomes parked_blocked, never needs_decision: nobody is being asked a
+// question about the work) offering retry_fresh or abort_task, cites the
+// concise error the host saw as its evidence, releases every slot the task
+// holds, and queues the status delivery. Fenced like every lease-holder write:
+// a stale epoch, another host, a stop or a freeze refuse it. The request must
+// carry a non-empty error excerpt, because a human deciding whether to retry has
+// to see what failed; the excerpt is clipped to one bounded line.
+func (e *Engine) EscalateBlocked(ctx context.Context, hostID string, req contract.EscalateBlockedRequest) (decisionID string, err error) {
+	if strings.TrimSpace(req.Summary) == "" {
+		return "", invalid("missing_summary", "summary is required: say what was blocked")
+	}
+	if strings.TrimSpace(req.ErrorExcerpt) == "" {
+		return "", invalid("missing_error_excerpt", "errorExcerpt is required: a blocked task must carry the error a human decides on")
+	}
+	for field, v := range map[string]string{"summary": req.Summary, "errorExcerpt": req.ErrorExcerpt} {
+		if err := checkText(field, v); err != nil {
+			return "", err
+		}
+	}
+	err = e.run(ctx, func(t *tc) error {
+		task, err := e.fencedTask(t, hostID, req.TaskID, req.LeaseEpoch, "task.blocked", false)
+		if err != nil {
+			return err
+		}
+		w := who{surface: SurfaceHost, channel: hostID}
+		decisionID, err = t.openDecision(decisionSpec{
+			TaskID: task.ID, ProjectID: task.Project, Escalation: contract.EscalationBlocked, Tier: contract.TierRoutine, Purpose: "generic",
+			Summary:  fmt.Sprintf("Task %s is blocked: %s. Retry from a fresh start, or abort the task?", task.ID, boundLine(req.Summary)),
+			Evidence: []string{"error: " + boundLine(req.ErrorExcerpt)},
+			Choices: []contract.Choice{
+				{ChoiceID: ChoiceRetryFresh, Label: "1. Retry from a fresh start"},
+				{ChoiceID: ChoiceAbortTask, Label: "2. Abort this task"},
+			},
+			CostOfWaiting: "The task is parked and holds no compute: no progress until a ruling.",
+		}, w)
+		if err != nil {
+			return err
+		}
+		_, err = t.event(task.ID, task.Project, "task.blocked_escalated", fmt.Sprintf("Blocked: parked, decision %s opened", decisionID), w, "ok",
+			map[string]any{"decisionId": decisionID, "leaseEpoch": task.Epoch})
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return decisionID, nil
+}
+
 // ---- completion -----------------------------------------------------------
 
 // CompleteTask moves a task to done. Fenced like every lease-holder write, and
@@ -687,6 +740,25 @@ func (e *Engine) EscalateExhaustedRetries(ctx context.Context, hostID string, le
 // enough. Done releases the task's seats, ends its lease, queues the done
 // status card and records an immutable task.completed event.
 func (e *Engine) CompleteTask(ctx context.Context, hostID string, leaseEpoch int, taskID string) error {
+	return e.CompleteTaskWithDelivery(ctx, hostID, leaseEpoch, taskID, nil)
+}
+
+// CompleteTaskWithDelivery is CompleteTask that also records where the runner
+// delivered the accepted commit. The delivery is evidence for the ledger and
+// the status card and nothing else: it is validated (a mode and a status are
+// required, every field is bounded) but it never decides whether the task is
+// accepted.
+func (e *Engine) CompleteTaskWithDelivery(ctx context.Context, hostID string, leaseEpoch int, taskID string, d *contract.Delivery) error {
+	if d != nil {
+		if strings.TrimSpace(d.Mode) == "" || strings.TrimSpace(d.Status) == "" {
+			return invalid("bad_delivery", "a delivery needs a mode and a status")
+		}
+		for field, v := range map[string]string{"delivery.mode": d.Mode, "delivery.targetBranch": d.TargetBranch, "delivery.commitSha": d.CommitSHA, "delivery.status": d.Status} {
+			if len(v) > maxDeliveryFieldBytes {
+				return invalid("bad_delivery", "%s exceeds %d bytes", field, maxDeliveryFieldBytes)
+			}
+		}
+	}
 	return e.run(ctx, func(t *tc) error {
 		task, err := e.fencedTask(t, hostID, taskID, leaseEpoch, "task.complete", false)
 		if err != nil {
@@ -721,8 +793,13 @@ func (e *Engine) CompleteTask(ctx context.Context, hostID string, leaseEpoch int
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE task_leases SET state='ended', ended_at=?, ended_reason='completed' WHERE task_id=? AND state='active'`, t.now, task.ID); err != nil {
 			return err
 		}
-		if _, err := t.event(task.ID, task.Project, "task.completed", fmt.Sprintf("Completed at commit %s (evidence floor %s)", shortSHA(commit), status), w, "ok",
-			map[string]any{"hostId": hostID, "leaseEpoch": leaseEpoch, "commitSha": commit, "evidenceFloorStatus": status}); err != nil {
+		summary := fmt.Sprintf("Completed at commit %s (evidence floor %s)", shortSHA(commit), status)
+		detail := map[string]any{"hostId": hostID, "leaseEpoch": leaseEpoch, "commitSha": commit, "evidenceFloorStatus": status}
+		if d != nil {
+			summary += fmt.Sprintf("; delivery %s: %s", boundLine(d.Mode), boundLine(d.Status))
+			detail["delivery"] = map[string]any{"mode": d.Mode, "targetBranch": d.TargetBranch, "commitSha": d.CommitSHA, "status": d.Status}
+		}
+		if _, err := t.event(task.ID, task.Project, "task.completed", summary, w, "ok", detail); err != nil {
 			return err
 		}
 		if err := t.enqueueStatusCard(task.ID); err != nil {

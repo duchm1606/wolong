@@ -211,6 +211,82 @@ type EscalationResponse struct {
 type CompleteTaskRequest struct {
 	TaskID     string `json:"taskId"`
 	LeaseEpoch int    `json:"leaseEpoch"`
+	// Delivery, when the runner delivered the accepted commit anywhere, says
+	// where. It is a record for the ledger and the status card; it never decides
+	// whether the task is accepted.
+	Delivery *Delivery `json:"delivery,omitempty"`
+}
+
+// Delivery is what a runner did with the commit it is asking Core to accept.
+// All four are the runner's own words and are bounded free text to Core.
+type Delivery struct {
+	// Mode is how the commit was delivered (for example "branch" or "none").
+	Mode string `json:"mode"`
+	// TargetBranch is the branch it was delivered to ("" when none).
+	TargetBranch string `json:"targetBranch,omitempty"`
+	// CommitSHA is the commit that was delivered.
+	CommitSHA string `json:"commitSha,omitempty"`
+	// Status is how the delivery ended (for example "delivered" or "failed").
+	Status string `json:"status"`
+}
+
+// EscalateBlockedRequest parks a task whose host cannot make progress for a
+// reason no human ruling on the work itself would change (an unreachable
+// reviewer, a missing credential, a harness that will not start). It is the
+// host-initiated blocked escalation: the lease holder says what failed and a
+// human decides whether to retry or abort.
+type EscalateBlockedRequest struct {
+	TaskID     string `json:"taskId"`
+	LeaseEpoch int    `json:"leaseEpoch"`
+	// Summary says in a line what was blocked.
+	Summary string `json:"summary"`
+	// ErrorExcerpt is the concise error the host observed. Required: a task is
+	// never parked blocked without the evidence a human needs to decide.
+	ErrorExcerpt string `json:"errorExcerpt"`
+}
+
+// EscalateBlockedResponse names the blocked decision opened for the human.
+type EscalateBlockedResponse struct {
+	DecisionID string `json:"decisionId"`
+}
+
+// Where a seat usage figure came from.
+const (
+	// UsageReported: the harness said what the seat consumed.
+	UsageReported = "reported"
+	// UsageUnavailable: the harness did not say. Every figure is absent, never zero.
+	UsageUnavailable = "unavailable"
+)
+
+// RecordSeatUsageRequest reports what one seat run consumed. It is append-only
+// and idempotent on DedupKey: reporting the same run twice records it once.
+type RecordSeatUsageRequest struct {
+	TaskID     string `json:"taskId"`
+	LeaseEpoch int    `json:"leaseEpoch"`
+	SeatID     string `json:"seatId"`
+	// Role, DriverID and Model describe the seat (Role is the routing role).
+	Role     string `json:"role,omitempty"`
+	DriverID string `json:"driverId,omitempty"`
+	Model    string `json:"model,omitempty"`
+	// DedupKey is the reporter's identity of this seat run. Required.
+	DedupKey         string `json:"dedupKey"`
+	InputTokens      int64  `json:"inputTokens"`
+	OutputTokens     int64  `json:"outputTokens"`
+	CacheReadTokens  int64  `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int64  `json:"cacheWriteTokens,omitempty"`
+	// CostUSD is nil when the cost is unknown, which is not the same as 0.
+	CostUSD *float64 `json:"costUsd"`
+	// UsageSource is UsageReported or UsageUnavailable. Unavailable carries no
+	// figures at all.
+	UsageSource string `json:"usageSource"`
+	DurationMS  int64  `json:"durationMs,omitempty"`
+}
+
+// RecordSeatUsageResponse says whether the report was new. A repeat of a
+// DedupKey already recorded is not an error: Duplicate is true, nothing is written.
+type RecordSeatUsageResponse struct {
+	Recorded  bool `json:"recorded"`
+	Duplicate bool `json:"duplicate,omitempty"`
 }
 
 // ReviewVerdictRequest is a reviewer host's verdict on one commit. Core accepts

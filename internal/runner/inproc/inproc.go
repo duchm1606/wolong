@@ -113,6 +113,20 @@ func (c *Client) CompleteTask(ctx context.Context, leaseEpoch int, taskID string
 	return wire(c.e.CompleteTask(ctx, c.host, leaseEpoch, taskID))
 }
 
+func (c *Client) CompleteTaskDelivered(ctx context.Context, req contract.CompleteTaskRequest) error {
+	return wire(c.e.CompleteTaskWithDelivery(ctx, c.host, req.LeaseEpoch, req.TaskID, req.Delivery))
+}
+
+func (c *Client) EscalateBlocked(ctx context.Context, req contract.EscalateBlockedRequest) (string, error) {
+	id, err := c.e.EscalateBlocked(ctx, c.host, req)
+	return id, wire(err)
+}
+
+func (c *Client) RecordSeatUsage(ctx context.Context, req contract.RecordSeatUsageRequest) (contract.RecordSeatUsageResponse, error) {
+	resp, err := c.e.RecordSeatUsage(ctx, c.host, req)
+	return resp, wire(err)
+}
+
 func (c *Client) RecordReviewVerdict(ctx context.Context, req contract.ReviewVerdictRequest) error {
 	return wire(c.e.RecordHostReviewVerdict(ctx, c.host, req))
 }

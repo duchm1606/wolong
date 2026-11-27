@@ -118,8 +118,15 @@ func (s *Server) registerHostRoutes(mux *http.ServeMux) {
 		return contract.EscalationResponse{DecisionID: id}, err
 	})))
 	mux.HandleFunc("POST /v1/hosts/{hostId}/complete", h(hostCall(s, func(r *http.Request, host string, req contract.CompleteTaskRequest) (contract.AckResponse, error) {
-		err := s.engine.CompleteTask(r.Context(), host, req.LeaseEpoch, req.TaskID)
+		err := s.engine.CompleteTaskWithDelivery(r.Context(), host, req.LeaseEpoch, req.TaskID, req.Delivery)
 		return contract.AckResponse{Recorded: err == nil}, err
+	})))
+	mux.HandleFunc("POST /v1/hosts/{hostId}/blocked", h(hostCall(s, func(r *http.Request, host string, req contract.EscalateBlockedRequest) (contract.EscalateBlockedResponse, error) {
+		id, err := s.engine.EscalateBlocked(r.Context(), host, req)
+		return contract.EscalateBlockedResponse{DecisionID: id}, err
+	})))
+	mux.HandleFunc("POST /v1/hosts/{hostId}/usage", h(hostCall(s, func(r *http.Request, host string, req contract.RecordSeatUsageRequest) (contract.RecordSeatUsageResponse, error) {
+		return s.engine.RecordSeatUsage(r.Context(), host, req)
 	})))
 	mux.HandleFunc("POST /v1/hosts/{hostId}/reviews", h(hostCall(s, func(r *http.Request, host string, req contract.ReviewVerdictRequest) (contract.AckResponse, error) {
 		err := s.engine.RecordHostReviewVerdict(r.Context(), host, req)

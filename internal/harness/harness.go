@@ -159,6 +159,32 @@ type Session interface {
 	Output() string
 }
 
+// Usage is what a finished seat consumed, as its harness reported it. It is
+// optional on purpose: a harness that cannot say (or a run that ended before it
+// could) yields Reported == false, and every other field is then meaningless.
+// An absent figure is never a zero: CostUSD is nil when the harness gave tokens
+// but no price, and Reported is false when it gave nothing.
+type Usage struct {
+	// Reported is true when the harness stated usage for the run.
+	Reported         bool
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	// CostUSD is nil when the cost is unknown (not the same as free).
+	CostUSD *float64
+	// Model is the model the harness says it ran, "" when it did not say.
+	Model string
+}
+
+// UsageReporter is the optional capability of a Session that can say what it
+// consumed. Callers assert it (`s.(harness.UsageReporter)`) instead of Session
+// growing a method, so a session that cannot report (the Stub, a test double)
+// stays a valid Session. Usage is meaningful once the session has ended.
+type UsageReporter interface {
+	Usage() Usage
+}
+
 // Driver is the one interface a harness adapter implements.
 type Driver interface {
 	// ID is the opaque registry key.

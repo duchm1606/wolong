@@ -127,3 +127,100 @@ func TestValidateConfigPayload(t *testing.T) {
 		}
 	}
 }
+
+// StartPolicies live inside the policy payload, are decoded strictly, and fail closed.
+func TestPolicyStartPolicies(t *testing.T) {
+	decode := func(body string) (PolicyConfig, error) {
+		v, err := ValidateConfigPayload(ResourcePolicy, json.RawMessage(body))
+		if err != nil {
+			return PolicyConfig{}, err
+		}
+		return v.(PolicyConfig), nil
+	}
+	p, err := decode(`{"hostQuotas":[],"blastRadiusRules":[],"startPolicies":[
+		{"projectId":"p1","autostartKinds":["work_requested","check_failed"]},
+		{"projectId":"p1","connectionId":"c1","autostartKinds":["work_updated"],"requireVerified":false},
+		{"projectId":"p2","autostartKinds":["work_requested"],"requireVerified":true}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.StartPolicies) != 3 {
+		t.Fatalf("%+v", p.StartPolicies)
+	}
+	// Fail closed: only an explicit false drops the verification requirement.
+	if r := p.StartPolicies[0]; r.RequireVerified != nil || !r.VerifiedRequired() {
+		t.Fatalf("an absent requireVerified must mean true: %+v", r)
+	}
+	if r := p.StartPolicies[1]; r.RequireVerified == nil || r.VerifiedRequired() {
+		t.Fatalf("an explicit false must stay false: %+v", r)
+	}
+	if r := p.StartPolicies[2]; !r.VerifiedRequired() {
+		t.Fatalf("%+v", r)
+	}
+	if !(StartPolicyRule{}).VerifiedRequired() {
+		t.Fatal("the zero rule must require verification")
+	}
+	// A policy without start policies is the policy of before, and encodes without the key.
+	old, err := decode(`{"hostQuotas":[],"blastRadiusRules":[]}`)
+	if err != nil || old.StartPolicies != nil {
+		t.Fatalf("%+v %v", old, err)
+	}
+	if raw, _ := json.Marshal(old); strings.Contains(string(raw), "startPolicies") {
+		t.Fatalf("%s", raw)
+	}
+	// A rule that left requireVerified out round-trips without growing one.
+	if raw, _ := json.Marshal(p.StartPolicies[0]); strings.Contains(string(raw), "requireVerified") {
+		t.Fatalf("%s", raw)
+	}
+
+	for name, body := range map[string]string{
+		"empty projectId":        `{"startPolicies":[{"projectId":"","autostartKinds":["work_requested"]}]}`,
+		"blank projectId":        `{"startPolicies":[{"projectId":"  ","autostartKinds":["work_requested"]}]}`,
+		"missing projectId":      `{"startPolicies":[{"autostartKinds":["work_requested"]}]}`,
+		"empty autostartKinds":   `{"startPolicies":[{"projectId":"p","autostartKinds":[]}]}`,
+		"missing autostartKinds": `{"startPolicies":[{"projectId":"p"}]}`,
+		"null autostartKinds":    `{"startPolicies":[{"projectId":"p","autostartKinds":null}]}`,
+		"unknown kind":           `{"startPolicies":[{"projectId":"p","autostartKinds":["work_deleted"]}]}`,
+		"wrong-case kind":        `{"startPolicies":[{"projectId":"p","autostartKinds":["WORK_REQUESTED"]}]}`,
+		"empty kind":             `{"startPolicies":[{"projectId":"p","autostartKinds":[""]}]}`,
+		"one bad kind of two":    `{"startPolicies":[{"projectId":"p","autostartKinds":["work_requested","approve"]}]}`,
+		"repeated kind":          `{"startPolicies":[{"projectId":"p","autostartKinds":["work_requested","work_requested"]}]}`,
+		"repeated scope":         `{"startPolicies":[{"projectId":"p","autostartKinds":["work_requested"]},{"projectId":"p","autostartKinds":["check_failed"]}]}`,
+		"unknown field":          `{"startPolicies":[{"projectId":"p","autostartKinds":["work_requested"],"autostart":true}]}`,
+		"requireVerified string": `{"startPolicies":[{"projectId":"p","autostartKinds":["work_requested"],"requireVerified":"no"}]}`,
+		"requireVerified null+x": `{"startPolicies":[{"projectId":"p","autostartKinds":["work_requested"],"requireVerified":false,"requireSigned":true}]}`,
+	} {
+		if _, err := decode(body); err == nil {
+			t.Errorf("%s must be refused: %s", name, body)
+		}
+	}
+	// Two scopes of one project are fine: one rule per (project, connection).
+	if _, err := decode(`{"startPolicies":[{"projectId":"p","autostartKinds":["work_requested"]},{"projectId":"p","connectionId":"c","autostartKinds":["check_failed"]},{"projectId":"p","connectionId":"d","autostartKinds":["check_failed"]}]}`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStartPolicyRuleCovers(t *testing.T) {
+	r := StartPolicyRule{ProjectID: "p", ConnectionID: "c", AutostartKinds: []SignalKind{WorkRequested, CheckFailed}}
+	wide := StartPolicyRule{ProjectID: "p", AutostartKinds: []SignalKind{WorkRequested}}
+	for _, tc := range []struct {
+		name         string
+		rule         StartPolicyRule
+		project, con string
+		kind         SignalKind
+		want         bool
+	}{
+		{"exact", r, "p", "c", CheckFailed, true},
+		{"other connection of the project", r, "p", "d", CheckFailed, false},
+		{"other project", r, "q", "c", CheckFailed, false},
+		{"kind not listed", r, "p", "c", WorkClosed, false},
+		{"project-wide rule covers any connection", wide, "p", "anything", WorkRequested, true},
+		{"project-wide rule still scopes the project", wide, "q", "c", WorkRequested, false},
+		{"project-wide rule still scopes the kind", wide, "p", "c", CheckPassed, false},
+		{"empty rule covers nothing", StartPolicyRule{}, "p", "c", WorkRequested, false},
+	} {
+		if got := tc.rule.Covers(tc.project, tc.con, tc.kind); got != tc.want {
+			t.Errorf("%s: got %v", tc.name, got)
+		}
+	}
+}

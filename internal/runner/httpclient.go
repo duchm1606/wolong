@@ -198,6 +198,22 @@ func (c *HTTPClient) CompleteTask(ctx context.Context, leaseEpoch int, taskID st
 	return c.do(ctx, http.MethodPost, "/complete", nil, contract.CompleteTaskRequest{TaskID: taskID, LeaseEpoch: leaseEpoch}, nil)
 }
 
+func (c *HTTPClient) CompleteTaskDelivered(ctx context.Context, req contract.CompleteTaskRequest) error {
+	return c.do(ctx, http.MethodPost, "/complete", nil, req, nil)
+}
+
+func (c *HTTPClient) EscalateBlocked(ctx context.Context, req contract.EscalateBlockedRequest) (string, error) {
+	var out contract.EscalateBlockedResponse
+	err := c.do(ctx, http.MethodPost, "/blocked", nil, req, &out)
+	return out.DecisionID, err
+}
+
+func (c *HTTPClient) RecordSeatUsage(ctx context.Context, req contract.RecordSeatUsageRequest) (contract.RecordSeatUsageResponse, error) {
+	var out contract.RecordSeatUsageResponse
+	err := c.do(ctx, http.MethodPost, "/usage", nil, req, &out)
+	return out, err
+}
+
 func (c *HTTPClient) RecordReviewVerdict(ctx context.Context, req contract.ReviewVerdictRequest) error {
 	return c.do(ctx, http.MethodPost, "/reviews", nil, req, nil)
 }

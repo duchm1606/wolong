@@ -212,10 +212,55 @@ type BlastRadiusRule struct {
 	EvidenceFloor string   `json:"evidenceFloor"`
 }
 
-// PolicyConfig is the project-independent policy: host quotas and blast-radius rules.
+// StartPolicyRule says which kinds of signal may start work on their own in one
+// project (and, optionally, one connection of it) without waiting for a human's
+// start-gate ruling. It only ever WIDENS what starts by itself: a signal no rule
+// covers still goes to the start gate, exactly as before.
+//
+// A signal is trusted to autostart only when it is VERIFIED (its origin was
+// authenticated by the connector that carried it). RequireVerified is therefore
+// a pointer so that "not said" is distinguishable from "false": nil means true,
+// and a rule can drop the requirement only by saying false in so many words
+// (fail-closed).
+type StartPolicyRule struct {
+	// ProjectID is the project the rule is for. Required.
+	ProjectID string `json:"projectId"`
+	// ConnectionID narrows the rule to one connection of the project; empty
+	// covers every connection of it.
+	ConnectionID string `json:"connectionId,omitempty"`
+	// AutostartKinds are the signal kinds that may start a task. At least one.
+	AutostartKinds []SignalKind `json:"autostartKinds"`
+	// RequireVerified: only a signal whose origin was verified may autostart.
+	// nil means true.
+	RequireVerified *bool `json:"requireVerified,omitempty"`
+}
+
+// VerifiedRequired is RequireVerified with its fail-closed default applied.
+func (r StartPolicyRule) VerifiedRequired() bool {
+	return r.RequireVerified == nil || *r.RequireVerified
+}
+
+// Covers reports whether the rule lets a signal of kind autostart in project
+// and connection (verification is checked by the caller against
+// VerifiedRequired).
+func (r StartPolicyRule) Covers(projectID, connectionID string, kind SignalKind) bool {
+	if r.ProjectID != projectID || r.ConnectionID != "" && r.ConnectionID != connectionID {
+		return false
+	}
+	for _, k := range r.AutostartKinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// PolicyConfig is the project-independent policy: host quotas, blast-radius
+// rules and the start policies that let some signals start work unattended.
 type PolicyConfig struct {
 	HostQuotas       []HostQuota       `json:"hostQuotas"`
 	BlastRadiusRules []BlastRadiusRule `json:"blastRadiusRules"`
+	StartPolicies    []StartPolicyRule `json:"startPolicies,omitempty"`
 }
 
 // Validate checks shape: non-negative quotas on distinct hosts; every rule has a
@@ -246,6 +291,31 @@ func (c PolicyConfig) Validate() error {
 			return fmt.Errorf("policy: duplicate blast-radius rule %q", r.RuleID)
 		}
 		rules[r.RuleID] = true
+	}
+	scopes := map[[2]string]bool{}
+	for i, r := range c.StartPolicies {
+		if strings.TrimSpace(r.ProjectID) == "" {
+			return fmt.Errorf("policy: startPolicies[%d] needs a projectId", i)
+		}
+		if len(r.AutostartKinds) == 0 {
+			return fmt.Errorf("policy: startPolicies[%d] (%s) needs at least one autostartKinds entry", i, r.ProjectID)
+		}
+		kinds := map[SignalKind]bool{}
+		for _, k := range r.AutostartKinds {
+			if !k.Valid() {
+				return fmt.Errorf("policy: startPolicies[%d] (%s) has unknown signal kind %q", i, r.ProjectID, k)
+			}
+			if kinds[k] {
+				return fmt.Errorf("policy: startPolicies[%d] (%s) lists signal kind %q twice", i, r.ProjectID, k)
+			}
+			kinds[k] = true
+		}
+		// Two rules for one scope would leave which of them applies to chance.
+		scope := [2]string{r.ProjectID, r.ConnectionID}
+		if scopes[scope] {
+			return fmt.Errorf("policy: startPolicies[%d] repeats the scope project %q connection %q", i, r.ProjectID, r.ConnectionID)
+		}
+		scopes[scope] = true
 	}
 	return nil
 }

@@ -20,7 +20,7 @@ func TestExecutionMigrationFreshDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if v, _ := st.SchemaVersion(bg); v != 7 {
+	if v, _ := st.SchemaVersion(bg); v != 8 {
 		t.Fatalf("version %d", v)
 	}
 	db := st.DB()
@@ -80,7 +80,7 @@ func TestExecutionMigrationPopulatedV4Database(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	defer db.Close()
 	ms, err := loadMigrations()
-	if err != nil || len(ms) != 7 {
+	if err != nil || len(ms) != 8 {
 		t.Fatal(err, len(ms))
 	}
 	if err := migrate(bg, db, ms[:4]); err != nil {
@@ -99,7 +99,7 @@ func TestExecutionMigrationPopulatedV4Database(t *testing.T) {
 	}
 	var v int
 	_ = db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&v)
-	if v != 7 {
+	if v != 8 {
 		t.Fatalf("version %d", v)
 	}
 	wantAllExecutionColumns(t, db)

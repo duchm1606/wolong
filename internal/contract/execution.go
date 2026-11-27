@@ -172,3 +172,100 @@ const (
 	RunnableScout = "scout"
 	RunnableWrite = "write"
 )
+
+// ---- stats ------------------------------------------------------------------
+
+// StatsQuery narrows what Stats counts. Zero values mean no bound: every
+// project, from the beginning, to now. Since and Until are Unix milliseconds,
+// Since inclusive and Until exclusive. Usage is windowed by when it was
+// recorded, tasks by when they were created, decisions by when they were
+// opened, review verdicts by when they were recorded and ledger events by when
+// they happened.
+type StatsQuery struct {
+	ProjectID string `json:"projectId,omitempty"`
+	Since     int64  `json:"since,omitempty"`
+	Until     int64  `json:"until,omitempty"`
+}
+
+// UsageTotals is what a group of seat runs consumed. A run whose usage was not
+// available counts in UnavailableRecords and adds nothing to any sum, and a
+// reported run without a cost counts in neither CostRecords nor CostUSD: so a
+// sum can never pass "unknown" off as "free".
+type UsageTotals struct {
+	Records            int     `json:"records"`
+	UnavailableRecords int     `json:"unavailableRecords"`
+	InputTokens        int64   `json:"inputTokens"`
+	OutputTokens       int64   `json:"outputTokens"`
+	CacheReadTokens    int64   `json:"cacheReadTokens"`
+	CacheWriteTokens   int64   `json:"cacheWriteTokens"`
+	CostRecords        int     `json:"costRecords"`
+	CostUSD            float64 `json:"costUsd"`
+	DurationMS         int64   `json:"durationMs"`
+}
+
+// UsageGroup is UsageTotals of one project, host or driver+model.
+type UsageGroup struct {
+	ProjectID string `json:"projectId,omitempty"`
+	HostID    string `json:"hostId,omitempty"`
+	DriverID  string `json:"driverId,omitempty"`
+	Model     string `json:"model,omitempty"`
+	UsageTotals
+}
+
+// DurationStats summarises a set of durations in milliseconds (all zero when Count is 0).
+type DurationStats struct {
+	Count  int   `json:"count"`
+	MeanMS int64 `json:"meanMs"`
+	P50MS  int64 `json:"p50Ms"`
+	MaxMS  int64 `json:"maxMs"`
+}
+
+// DecisionStats is how long humans took to rule. Only decisions a human closed
+// count toward Turnaround: one still open (or expired and still open) has no
+// turnaround yet.
+type DecisionStats struct {
+	Opened     int           `json:"opened"`
+	Closed     int           `json:"closed"`
+	Open       int           `json:"open"`
+	Turnaround DurationStats `json:"turnaround"`
+}
+
+// ReviewStats is how often independent review passed the first time. A task
+// counts as reviewed once any review verdict was recorded for it; it passed on
+// the first pass when no defects_found verdict was ever recorded for it, and
+// was remediated when at least one was.
+type ReviewStats struct {
+	ReviewedTasks   int `json:"reviewedTasks"`
+	FirstPassTasks  int `json:"firstPassTasks"`
+	RemediatedTasks int `json:"remediatedTasks"`
+	// FirstPassRate is FirstPassTasks / ReviewedTasks (0 when none was reviewed).
+	FirstPassRate float64 `json:"firstPassRate"`
+}
+
+// TaskStats is what became of the tasks created in the window.
+type TaskStats struct {
+	Total     int            `json:"total"`
+	ByStatus  map[string]int `json:"byStatus"`
+	Completed int            `json:"completed"`
+	// CompletionTime is creation to acceptance of the completed tasks.
+	CompletionTime DurationStats `json:"completionTime"`
+}
+
+// StatsResponse is the answer of Stats: where the money and the human attention
+// went, and how the execution loop behaved.
+type StatsResponse struct {
+	GeneratedAt   int64         `json:"generatedAt"`
+	Query         StatsQuery    `json:"query"`
+	Usage         UsageTotals   `json:"usage"`
+	ByProject     []UsageGroup  `json:"byProject"`
+	ByHost        []UsageGroup  `json:"byHost"`
+	ByDriverModel []UsageGroup  `json:"byDriverModel"`
+	Decisions     DecisionStats `json:"decisions"`
+	Reviews       ReviewStats   `json:"reviews"`
+	// StuckLoops is how many times the stuck-loop breaker or an exhausted
+	// builder parked a task.
+	StuckLoops int `json:"stuckLoops"`
+	// Blocked is how many blocked escalations were opened.
+	Blocked int       `json:"blocked"`
+	Tasks   TaskStats `json:"tasks"`
+}

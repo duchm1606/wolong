@@ -54,6 +54,17 @@ type CoreClient interface {
 	EscalateExhaustedRetries(ctx context.Context, req contract.EscalationRequest) (decisionID string, err error)
 	// CompleteTask asks Core to accept the task.
 	CompleteTask(ctx context.Context, leaseEpoch int, taskID string) error
+	// CompleteTaskDelivered is CompleteTask that also tells Core where the accepted
+	// commit was delivered (req.Delivery); the delivery never decides acceptance.
+	CompleteTaskDelivered(ctx context.Context, req contract.CompleteTaskRequest) error
+	// EscalateBlocked parks a task its host cannot move forward for a reason that
+	// is not a defect in the work (an unreachable reviewer, a harness that will
+	// not start) as a blocked escalation, with the concise error excerpt a human
+	// decides on. It never opens a needs_decision.
+	EscalateBlocked(ctx context.Context, req contract.EscalateBlockedRequest) (decisionID string, err error)
+	// RecordSeatUsage reports what one seat run of this host consumed. It is
+	// idempotent on req.DedupKey: a repeat is recorded as a Duplicate, not an error.
+	RecordSeatUsage(ctx context.Context, req contract.RecordSeatUsageRequest) (contract.RecordSeatUsageResponse, error)
 
 	// RecordReviewVerdict records the verdict of the read-only seat this host holds.
 	RecordReviewVerdict(ctx context.Context, req contract.ReviewVerdictRequest) error
