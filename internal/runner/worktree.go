@@ -64,6 +64,15 @@ var repoLocks sync.Map // repoLockKey -> *sync.Mutex
 // takes it, so two of them never contend on git's own metadata locks.
 const repoLockFile = "wolong-worktree.lock"
 
+// deliveryLockFile and deliveryLockSuffix are the lock that serializes the
+// delivery of accepted commits into one repository (see lockDelivery). It is a
+// lock of its own, taken the same way, so that the minutes a delivery spends
+// verifying do not hold up the worktree operations of every other task.
+const (
+	deliveryLockFile   = "wolong-delivery.lock"
+	deliveryLockSuffix = "#delivery"
+)
+
 // repoLockKey names the repository a path belongs to: the real path of its git
 // common directory, which is the same for the repository's root, any directory
 // inside it, and every linked worktree of it. When git cannot say (the path is
@@ -94,14 +103,25 @@ func repoLockKey(repo string) (key string, isGit bool) {
 // cannot take the lock file (read-only) is locked in-process only: git's own
 // locks then still arbitrate, as they did before the file lock existed.
 func (m *WorktreeManager) lock(ctx context.Context) (func(), error) {
+	return m.lockAs(ctx, "", repoLockFile)
+}
+
+// lockDelivery takes the delivery lock of the manager's repository, in this
+// process and across processes: one accepted commit at a time is rebased onto the
+// base branch, verified and moved into it.
+func (m *WorktreeManager) lockDelivery(ctx context.Context) (func(), error) {
+	return m.lockAs(ctx, deliveryLockSuffix, deliveryLockFile)
+}
+
+func (m *WorktreeManager) lockAs(ctx context.Context, suffix, file string) (func(), error) {
 	key, isGit := repoLockKey(m.Repo)
-	v, _ := repoLocks.LoadOrStore(key, &sync.Mutex{})
+	v, _ := repoLocks.LoadOrStore(key+suffix, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
 	mu.Lock()
 	if !isGit {
 		return mu.Unlock, nil
 	}
-	unlockFile, err := flockFile(ctx, filepath.Join(key, repoLockFile))
+	unlockFile, err := flockFile(ctx, filepath.Join(key, file))
 	switch {
 	case err == nil:
 		return func() { unlockFile(); mu.Unlock() }, nil
@@ -452,4 +472,229 @@ func digest(out string) string {
 		tail = "…" + strings.ToValidUTF8(tail[len(tail)-digestTailBytes:], "")
 	}
 	return fmt.Sprintf("bytes=%d sha256=%s tail=%q", len(out), hex.EncodeToString(sum[:]), tail)
+}
+
+// ---- delivery --------------------------------------------------------------------
+
+// gitExit runs git and reports its exit code: ok is false only when git could not
+// run at all. Exit 1 of merge-base --is-ancestor is an answer, not a failure.
+func gitExit(ctx context.Context, dir string, extra []string, args ...string) (code int, out string, ok bool) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = gitEnv(extra...)
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	err := cmd.Run()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, strings.TrimSpace(buf.String()), true
+	case errors.As(err, &ee):
+		return ee.ExitCode(), strings.TrimSpace(buf.String()), true
+	}
+	return -1, err.Error(), false
+}
+
+// IsAncestor reports whether the worktree's HEAD is already part of ref's history.
+func (w Worktree) IsAncestor(ctx context.Context, ref string) (bool, error) {
+	return isAncestor(ctx, w.Path, "HEAD", ref)
+}
+
+func isAncestor(ctx context.Context, dir, commit, of string) (bool, error) {
+	code, out, ok := gitExit(ctx, dir, nil, "merge-base", "--is-ancestor", commit, of)
+	switch {
+	case ok && code == 0:
+		return true, nil
+	case ok && code == 1:
+		return false, nil
+	}
+	return false, fmt.Errorf("git merge-base --is-ancestor %s %s: %s", commit, of, clip(out, 200))
+}
+
+// BranchTip is the commit local branch names.
+func (m *WorktreeManager) BranchTip(ctx context.Context, branch string) (string, error) {
+	return git(ctx, m.Repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}")
+}
+
+// rebaseIdentity gives a rebase a committer when the environment has none; the
+// authors of the rebased commits are kept.
+func rebaseIdentity() []string {
+	var extra []string
+	for k, v := range map[string]string{"GIT_COMMITTER_NAME": runnerIdentityName, "GIT_COMMITTER_EMAIL": runnerIdentityEmail} {
+		if os.Getenv(k) == "" {
+			extra = append(extra, k+"="+v)
+		}
+	}
+	sort.Strings(extra)
+	return append(extra, "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true")
+}
+
+// AbortRebase ends a rebase left half done in the worktree (a conflict, a stop in
+// the middle of one, a runner that died in it). It is a no-op when none runs.
+func (w Worktree) AbortRebase(ctx context.Context) error {
+	for _, name := range []string{"rebase-merge", "rebase-apply"} {
+		p, err := git(ctx, w.Path, "rev-parse", "--git-path", name)
+		if err != nil {
+			return err
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(w.Path, p)
+		}
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		_, err = gitEnvIn(ctx, w.Path, rebaseIdentity(), "rebase", "--abort")
+		return err
+	}
+	return nil
+}
+
+// RebaseConflict is a rebase that stopped on a conflict; the rebase is aborted,
+// so the worktree is exactly where it was.
+type RebaseConflict struct {
+	Onto  string
+	Paths []string
+}
+
+func (c *RebaseConflict) Error() string {
+	return fmt.Sprintf("rebase onto %s conflicted in %s (rebase aborted, nothing changed)", short(c.Onto), strings.Join(c.Paths, ", "))
+}
+
+// RebaseOnto replays the worktree's commits on top of onto, with hooks and
+// signing off. On a conflict it aborts the rebase and returns a *RebaseConflict.
+// Any other failure (including ctx ending in the middle of the rebase) also
+// leaves no rebase behind.
+func (w Worktree) RebaseOnto(ctx context.Context, onto string) error {
+	_, err := gitEnvIn(ctx, w.Path, rebaseIdentity(), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "rebase", "--no-autostash", onto)
+	if err == nil {
+		return nil
+	}
+	// Whatever stopped it, clean up even when ctx is what ended: the worktree must
+	// never be left mid-rebase.
+	cctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
+	defer cancel()
+	var paths []string
+	if out, derr := git(cctx, w.Path, "diff", "--name-only", "--diff-filter=U"); derr == nil {
+		for _, p := range strings.Split(out, "\n") {
+			if p = strings.TrimSpace(p); p != "" {
+				paths = append(paths, p)
+			}
+		}
+	}
+	if aerr := w.AbortRebase(cctx); aerr != nil {
+		return fmt.Errorf("%w; and the rebase could not be aborted: %v", err, aerr)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if len(paths) > 0 {
+		return &RebaseConflict{Onto: onto, Paths: paths}
+	}
+	return err
+}
+
+// checkedOutAt is the worktree of the source repository that has branch checked
+// out ("" when none has).
+func (m *WorktreeManager) checkedOutAt(ctx context.Context, branch string) (string, error) {
+	out, err := git(ctx, m.Repo, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	var path string
+	for _, line := range strings.Split(out, "\n") {
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			path = strings.TrimPrefix(line, "worktree ")
+		case line == "branch refs/heads/"+branch:
+			return path, nil
+		}
+	}
+	return "", nil
+}
+
+// ErrBaseMoved says the base branch is no longer where the delivery started: the
+// rebase and the verification describe a stale base, so the delivery starts over.
+var ErrBaseMoved = errors.New("runner: the base branch moved during the delivery")
+
+// FastForward moves local branch from oldTip to newTip, which must descend from
+// it, without ever rewinding or dirtying anyone's checkout. A branch nobody has
+// checked out is moved by compare-and-swap on the ref. A branch checked out in a
+// worktree of the source repository is moved by a fast-forward merge there, and
+// only when that checkout has no tracked change (untracked files are left alone:
+// a merge that would overwrite one refuses by itself). It returns ErrBaseMoved
+// when the branch is no longer at oldTip.
+func (m *WorktreeManager) FastForward(ctx context.Context, branch, oldTip, newTip string) error {
+	if cur, err := m.BranchTip(ctx, branch); err != nil {
+		return fmt.Errorf("base branch %s: %w", branch, err)
+	} else if cur != oldTip {
+		return ErrBaseMoved
+	}
+	if ok, err := isAncestor(ctx, m.Repo, oldTip, newTip); err != nil {
+		return err
+	} else if !ok {
+		return fmt.Errorf("commit %s does not descend from the base branch tip %s: not a fast-forward", short(newTip), short(oldTip))
+	}
+	at, err := m.checkedOutAt(ctx, branch)
+	if err != nil {
+		return err
+	}
+	if at == "" {
+		if _, err := git(ctx, m.Repo, "update-ref", "-m", "wolong: deliver "+short(newTip), "refs/heads/"+branch, newTip, oldTip); err != nil {
+			if cur, terr := m.BranchTip(ctx, branch); terr == nil && cur != oldTip {
+				return ErrBaseMoved
+			}
+			return err
+		}
+		return nil
+	}
+	if out, err := git(ctx, at, "status", "--porcelain", "--untracked-files=no"); err != nil {
+		return err
+	} else if out != "" {
+		return fmt.Errorf("%s has branch %s checked out with uncommitted changes: not touching it", at, branch)
+	}
+	if _, err := git(ctx, at, "-c", "core.hooksPath=/dev/null", "merge", "--ff-only", "--no-edit", newTip); err != nil {
+		if cur, terr := m.BranchTip(ctx, branch); terr == nil && cur != oldTip {
+			return ErrBaseMoved
+		}
+		return err
+	}
+	return nil
+}
+
+// RunHook runs a delivery hook (sh -c) in the worktree with env added to a
+// scrubbed environment, in a process group of its own that is torn down with it,
+// and reports what the runner saw. track, when set, registers the live process so a
+// stop can find and kill it.
+func (w Worktree) RunHook(ctx context.Context, cmd string, env []string, track func(harness.Session) (untrack func())) (VerifyResult, error) {
+	res := VerifyResult{Cmd: cmd}
+	timeout := w.m.VerifyTimeout
+	if timeout <= 0 {
+		timeout = defaultVerifyTimeout
+	}
+	s, err := proc.Start(ctx, proc.Config{
+		Path: "/bin/sh", Args: []string{"-c", cmd}, Dir: w.Path, Env: gitEnv(env...),
+		Timeout: timeout, OutputLimit: verifyOutputLimit,
+	})
+	if err != nil {
+		return res, err
+	}
+	if track != nil {
+		defer track(s)()
+	}
+	werr := s.Wait(context.Background())
+	res.Digest = digest(s.Output())
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	var ee *exec.ExitError
+	switch {
+	case werr == nil:
+	case errors.Is(werr, proc.ErrTimeout):
+		res.ExitCode, res.TimedOut = -1, true
+	case errors.As(werr, &ee):
+		res.ExitCode = ee.ExitCode()
+	default:
+		res.ExitCode = -1
+	}
+	return res, nil
 }

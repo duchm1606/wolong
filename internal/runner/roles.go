@@ -2,7 +2,10 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -85,6 +88,9 @@ func (r *Runner) scout(ctx context.Context, t contract.RunnableTask, key string)
 }
 
 // ---- builder -------------------------------------------------------------------
+
+// buildRetryKey names the builder seat run in the transient-failure accounting.
+const buildRetryKey = "build"
 
 // build runs one builder cycle: provision the worktree, run a writable seat bound
 // to (task, lease epoch), then check what it did against reality: a new commit,
@@ -178,9 +184,14 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		return // stopped, paused, frozen or superseded: nothing it produced is accepted
 	}
 	if runErr != nil {
-		r.failCycle(t, "build", seatFamily(runErr), "builder seat failed: "+clip(runErr.Error(), 240))
+		// The seat itself failed (would not start, timed out, crashed): not a defect
+		// in the work, so no failed cycle. It is retried with backoff and, once the
+		// budget is spent, the task is parked as blocked.
+		r.seatFailed(t, buildRetryKey, contract.LeadSeatID, seatFamily(runErr), seatErrorExcerpt(runErr, out))
+		r.flushBlocked(t)
 		return
 	}
+	r.seatSucceeded(t, buildRetryKey)
 	// What a builder that finished cleanly reported about its ambiguities. A
 	// question for a human parks the task: nothing the builder left is committed,
 	// verified or counted as a failed cycle; the next cycle resumes in the same
@@ -302,7 +313,7 @@ func (r *Runner) build(ctx context.Context, t contract.RunnableTask, fix *defect
 		return
 	}
 	if eval.RequiredReviewers == 0 {
-		r.complete(ctx, contract.RunnableTask{TaskID: t.TaskID, LeaseEpoch: epoch, CommitSHA: head})
+		r.complete(ctx, contract.RunnableTask{TaskID: t.TaskID, ProjectID: t.ProjectID, LeaseEpoch: epoch, CommitSHA: head})
 	}
 }
 
@@ -364,20 +375,208 @@ func (r *Runner) failCycle(t contract.RunnableTask, phase, family, summary strin
 
 // complete asks Core to accept the task. Core itself refuses unless the ledger
 // holds a passing fact at this lease epoch AND the evidence floor is satisfied.
+//
+// A project that opted in to delivery has its accepted commit delivered first,
+// while this runner still holds the fenced lease: a task that is done is then a
+// task whose commit was delivered, and a delivery that cannot be done parks the
+// task as blocked instead of completing it.
 func (r *Runner) complete(ctx context.Context, t contract.RunnableTask) {
-	err := r.cfg.Core.CompleteTask(ctx, t.LeaseEpoch, t.TaskID)
+	var delivery *contract.Delivery
+	if proj, ok := r.projectOf(t.ProjectID); ok && proj.deliveryMode != "" {
+		d, ok := r.deliver(ctx, t, proj)
+		if !ok {
+			return
+		}
+		delivery = d
+	}
+	var err error
+	if delivery != nil {
+		err = r.cfg.Core.CompleteTaskDelivered(ctx, contract.CompleteTaskRequest{TaskID: t.TaskID, LeaseEpoch: t.LeaseEpoch, Delivery: delivery})
+	} else {
+		err = r.cfg.Core.CompleteTask(ctx, t.LeaseEpoch, t.TaskID)
+	}
 	if err != nil {
 		r.abortOrCool(err, "completion of "+t.TaskID, "task:"+t.TaskID)
 		return
 	}
-	r.say(t.TaskID, contract.LeadSeatID, "completed", fmt.Sprintf("task accepted at commit %s", short(t.CommitSHA)))
+	line := fmt.Sprintf("task accepted at commit %s", short(t.CommitSHA))
+	if delivery != nil {
+		line = fmt.Sprintf("task accepted at commit %s; delivered by %s as %s", short(t.CommitSHA), delivery.Mode, short(delivery.CommitSHA))
+	}
+	r.say(t.TaskID, contract.LeadSeatID, "completed", line)
 	r.mu.Lock()
 	delete(r.state, t.TaskID)
 	delete(r.held, t.TaskID)
 	r.mu.Unlock()
 }
 
+// digestTail is what a digest (see digest) says of the end of the output: the
+// size and hash of it are for the ledger, not for the person reading an excerpt.
+func digestTail(d string) string {
+	if _, tail, ok := strings.Cut(d, " tail="); ok {
+		return "output " + tail
+	}
+	return d
+}
+
+// deliver delivers an accepted task's commit as its project asked, and returns
+// the record Core keeps of it. ok is false when the task must not be completed
+// now: the delivery was refused (the task is then parked as blocked, with a
+// concise reason), is to be tried again (the base branch moved, a step could not
+// run), or the lease is gone.
+//
+// The accepted commit is rebased onto the base branch, so what is delivered is
+// what the base will contain: when that changed the commit it is verified again,
+// by the runner, before anything moves. It runs under the repository's delivery
+// lock, so two tasks never race to move one branch. A rebase that conflicts is
+// aborted and leaves everything where it was.
+func (r *Runner) deliver(ctx context.Context, t contract.RunnableTask, proj *project) (*contract.Delivery, bool) {
+	m := proj.wt
+	wt := Worktree{TaskID: t.TaskID, Path: m.Path(t.TaskID), Branch: BranchPrefix + t.TaskID, m: m}
+	key := "task:" + t.TaskID
+	block := func(why, excerpt string) (*contract.Delivery, bool) {
+		r.say(t.TaskID, contract.LeadSeatID, "delivery_failed", clip(why+": "+excerpt, 200))
+		r.markBlocked(t, "delivery of the accepted commit failed: "+why, excerpt)
+		r.flushBlocked(t)
+		return nil, false
+	}
+	// retry gives up for now without parking the task: whatever failed is not a
+	// verdict on the work.
+	retry := func(err error) (*contract.Delivery, bool) {
+		if ctx.Err() == nil {
+			r.logf("deliver %s: %v", t.TaskID, err)
+			r.cooldown(key)
+		}
+		return nil, false
+	}
+	hook := proj.deliveryMode == DeliveryHook
+	base := m.BaseBranch
+
+	unlock, err := m.lockDelivery(ctx)
+	if err != nil {
+		return retry(err)
+	}
+	defer unlock()
+
+	if _, err := os.Lstat(wt.Path); err != nil {
+		return block("the task worktree is gone", clip(err.Error(), 300))
+	}
+	// A runner that died in the middle of a rebase leaves it behind.
+	if err := wt.AbortRebase(ctx); err != nil {
+		return retry(err)
+	}
+	head, err := wt.Head(ctx)
+	if err != nil {
+		return retry(err)
+	}
+	var tip string
+	if hook {
+		tip, err = m.SourceHead(ctx)
+	} else {
+		tip, err = m.BranchTip(ctx, base)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		return block("the base branch cannot be read", clip(err.Error(), 300))
+	}
+	if !hook {
+		// A restart after the base branch moved but before Core was told: the commit
+		// is already in the base branch, so there is nothing left to deliver.
+		if in, err := isAncestor(ctx, wt.Path, head, tip); err != nil {
+			return retry(err)
+		} else if in {
+			return &contract.Delivery{Mode: proj.deliveryMode, TargetBranch: base, CommitSHA: head, Status: "delivered"}, true
+		}
+	}
+	if dirty, err := wt.Dirty(ctx); err != nil {
+		return retry(err)
+	} else if dirty {
+		return block("the task worktree has uncommitted changes", "the accepted commit is not all there is in the worktree, so it is not delivered")
+	}
+
+	if upToDate, err := isAncestor(ctx, wt.Path, tip, "HEAD"); err != nil {
+		return retry(err)
+	} else if !upToDate {
+		if err := wt.RebaseOnto(ctx, tip); err != nil {
+			var conflict *RebaseConflict
+			switch {
+			case ctx.Err() != nil:
+				return nil, false
+			case errors.As(err, &conflict):
+				return block("the task does not rebase cleanly onto the base branch", conflict.Error())
+			}
+			return block("the task could not be rebased onto the base branch", clip(err.Error(), 300))
+		}
+	}
+	if head, err = wt.Head(ctx); err != nil {
+		return retry(err)
+	}
+
+	// The ledger's verification fact describes the accepted commit; a rebased commit
+	// is another one, and nothing is delivered that the runner did not verify.
+	r.mu.Lock()
+	verified := head == t.CommitSHA || r.stateOf(t.TaskID, t.LeaseEpoch).deliveryVerified == head
+	r.mu.Unlock()
+	if !verified {
+		vr, err := wt.Verify(ctx, proj.verifyCmd, func(s harness.Session) func() { return r.track(t.TaskID, t.LeaseEpoch, "verify", s) })
+		switch {
+		case ctx.Err() != nil:
+			return nil, false
+		case err != nil:
+			return retry(fmt.Errorf("verification after the rebase could not run: %w", err))
+		case vr.ExitCode != 0:
+			how := fmt.Sprintf("exited %d", vr.ExitCode)
+			if vr.TimedOut {
+				how = "timed out"
+			}
+			return block("verification failed after rebasing onto the base branch", fmt.Sprintf("%q %s: %s", clip(proj.verifyCmd, 120), how, digestTail(vr.Digest)))
+		}
+		r.mu.Lock()
+		r.stateOf(t.TaskID, t.LeaseEpoch).deliveryVerified = head
+		r.mu.Unlock()
+		r.say(t.TaskID, contract.LeadSeatID, "delivery_verified", fmt.Sprintf("rebased commit %s verified (%q exit 0)", short(head), proj.verifyCmd))
+	}
+
+	if hook {
+		env := []string{
+			"WOLONG_TASK_ID=" + t.TaskID, "WOLONG_PROJECT_ID=" + t.ProjectID, "WOLONG_BRANCH=" + wt.Branch,
+			"WOLONG_BASE_BRANCH=" + base, "WOLONG_COMMIT=" + head, "WOLONG_LEASE_EPOCH=" + strconv.Itoa(t.LeaseEpoch),
+		}
+		hr, err := wt.RunHook(ctx, proj.deliveryHook, env, func(s harness.Session) func() { return r.track(t.TaskID, t.LeaseEpoch, "delivery", s) })
+		switch {
+		case ctx.Err() != nil:
+			return nil, false
+		case err != nil:
+			return block("the delivery hook could not run", clip(err.Error(), 300))
+		case hr.ExitCode != 0:
+			how := fmt.Sprintf("exited %d", hr.ExitCode)
+			if hr.TimedOut {
+				how = "timed out"
+			}
+			return block("the delivery hook failed", fmt.Sprintf("%q %s: %s", clip(proj.deliveryHook, 120), how, digestTail(hr.Digest)))
+		}
+		return &contract.Delivery{Mode: proj.deliveryMode, TargetBranch: base, CommitSHA: head, Status: "delivered"}, true
+	}
+
+	switch err := m.FastForward(ctx, base, tip, head); {
+	case err == nil:
+	case ctx.Err() != nil:
+		return nil, false
+	case errors.Is(err, ErrBaseMoved):
+		return retry(err) // the next attempt rebases onto the new tip and verifies again
+	default:
+		return block("the base branch could not be fast-forwarded", clip(err.Error(), 300))
+	}
+	return &contract.Delivery{Mode: proj.deliveryMode, TargetBranch: base, CommitSHA: head, Status: "delivered"}, true
+}
+
 // ---- verifier / team of reviewers ----------------------------------------------
+
+// reviewRetryKey names one reviewer seat's run on one commit in the
+// transient-failure accounting.
+func reviewRetryKey(commit, seatID string) string { return "review:" + commit + ":" + seatID }
 
 type reviewResult struct {
 	seatID  string
@@ -544,6 +743,7 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 	}
 	wg.Wait()
 	close(results)
+	r.flushBlocked(t) // a reviewer seat that spent its retries parks the task
 	for res := range results {
 		if res.verdict == contract.VerdictDefectsFound {
 			found = append(found, res.seatID+": "+res.summary)
@@ -641,7 +841,8 @@ func (r *Runner) awaitRemoteReview(ctx context.Context, t contract.RunnableTask,
 			return reviewResult{}, false
 		case <-deadline.C:
 			r.say(t.TaskID, seatID, "review_timeout", fmt.Sprintf("no verdict from %s within %s: the seat is released and the review is asked for again", seatID, timeout))
-			r.cooldown("task:" + t.TaskID)
+			// The other host never answered: the seat failed there, whatever the reason.
+			r.seatFailed(t, reviewRetryKey(commit, seatID), seatID, FamilySeatTimeout, fmt.Sprintf("no verdict from %s within %s", seatID, timeout))
 			return reviewResult{}, false
 		case <-tick.C:
 		}
@@ -665,7 +866,17 @@ func (r *Runner) reviewSeat(ctx context.Context, t contract.RunnableTask, wt Wor
 	if ctx.Err() != nil {
 		return reviewResult{}, false
 	}
-	verdict, summary := parseVerdict(out, prompt, err)
+	retryKey := reviewRetryKey(commit, seatID)
+	if err != nil {
+		// The reviewer never gave an answer (would not start, timed out, crashed): that
+		// is a failure of the seat, not a finding about the commit, so NO verdict is
+		// recorded. The slot is given back, the review is asked for again after a
+		// backoff, and a seat that keeps failing parks the task as blocked.
+		r.seatFailed(t, retryKey, seatID, seatFamily(err), seatErrorExcerpt(err, out))
+		return reviewResult{}, false
+	}
+	r.seatSucceeded(t, retryKey)
+	verdict, summary := parseVerdict(out, prompt, nil)
 	c, cancel := bg()
 	defer cancel()
 	if err := r.cfg.Core.RecordReviewVerdict(c, contract.ReviewVerdictRequest{
@@ -725,10 +936,18 @@ func trimVerdictDecoration(line string) string {
 	return strings.TrimSpace(strings.Trim(line, "`*"))
 }
 
+// Bounds of the non-blocking notes a clean verdict keeps.
+const (
+	maxVerdictNotes        = 5
+	maxVerdictSummaryRunes = 600
+)
+
 // parseVerdict reads a reviewer's structured verdict from its output. It fails
 // closed: a non-zero exit, a timeout, no verdict line, or any DEFECTS line makes
 // the verdict defects_found. Only an output with a "VERDICT: CLEAN" line and no
-// "VERDICT: DEFECTS" line, from a clean exit, is clean. prompt is what the seat
+// "VERDICT: DEFECTS" line, from a clean exit, is clean. Lines that start with
+// "NOTE:" are non-blocking remarks: they are kept in a clean verdict's summary
+// and change nothing about the verdict. prompt is what the seat
 // was sent: an echoed copy of it in out is not an answer (see stripEchoedPrompt).
 func parseVerdict(out, prompt string, runErr error) (contract.ReviewVerdict, string) {
 	if runErr != nil {
@@ -738,6 +957,7 @@ func parseVerdict(out, prompt string, runErr error) (contract.ReviewVerdict, str
 	out, own := stripEchoedPrompt(out, prompt)
 	clean, defects := false, false
 	var summary string
+	var notes []string
 	for _, line := range strings.Split(out, "\n") {
 		l := strings.TrimSpace(line)
 		if own[l] {
@@ -746,6 +966,12 @@ func parseVerdict(out, prompt string, runErr error) (contract.ReviewVerdict, str
 		candidate := trimVerdictDecoration(l)
 		upper := strings.ToUpper(candidate)
 		switch {
+		case strings.HasPrefix(upper, "NOTE:"):
+			// A non-blocking remark (out-of-scope hardening, style): kept with a clean
+			// verdict, never a reason for another build cycle.
+			if n := strings.TrimSpace(candidate[len("NOTE:"):]); n != "" && len(notes) < maxVerdictNotes {
+				notes = append(notes, clip(n, 120))
+			}
 		case upper == "VERDICT: CLEAN" || strings.HasPrefix(upper, "VERDICT: CLEAN "):
 			clean = true
 			if summary == "" {
@@ -768,6 +994,9 @@ func parseVerdict(out, prompt string, runErr error) (contract.ReviewVerdict, str
 	case clean:
 		if summary == "" {
 			summary = "no defects found"
+		}
+		if len(notes) > 0 {
+			summary = clip(summary+" (notes: "+strings.Join(notes, " | ")+")", maxVerdictSummaryRunes)
 		}
 		return contract.VerdictClean, summary
 	}

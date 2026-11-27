@@ -310,29 +310,31 @@ func TestRemoteReviewTimeoutReleasesTheSeatAndAsksAgain(t *testing.T) {
 	}
 }
 
-// Fail closed: a host that cannot read the pinned commit never says "clean". It
-// records defects_found saying why, releases the seat, and runs nothing.
+// Fail closed: a host that cannot read the pinned commit never says "clean", and
+// never calls the commit defective either (nobody read it): it records NO verdict,
+// says why on the task's tail, releases the seat and runs nothing. The home host,
+// which sees no verdict arrive, parks the task as blocked once its retries are spent.
 func TestSeatOnAHostWithoutTheCommitFailsClosed(t *testing.T) {
-	g := newRig(t)
+	g := newRig(t, func(c *Config) { c.RemoteSeatTimeout = 300 * time.Millisecond; c.SeatRetryMax = -1 })
 	g.rule("risky", "danger*", "builder_verifier")
 	other := newRepo(t) // a repository that does not have the builder's commit
 	b := g.addRemote("host_z", false, other)
 	b.run(t)
 	task := g.task("M8-6", "danger zone change")
 
-	g.step(func() bool { return g.count(`SELECT COUNT(*) FROM task_reviews WHERE task_id=?`, task) >= 1 })
+	g.step(func() bool { return g.status(task) == "parked_blocked" })
 
-	if got := g.str(`SELECT verdict FROM task_reviews WHERE task_id=? ORDER BY rowid LIMIT 1`, task); got != "defects_found" {
-		t.Fatalf("verdict = %q: a seat that read nothing must not pass the change", got)
+	if got := g.count(`SELECT COUNT(*) FROM task_reviews WHERE task_id=?`, task); got != 0 {
+		t.Fatalf("%d verdict(s) recorded: a seat that read nothing says nothing about the change", got)
 	}
-	if got := g.str(`SELECT summary FROM task_reviews WHERE task_id=? ORDER BY rowid LIMIT 1`, task); !strings.Contains(got, "could not run the review") {
-		t.Fatalf("summary = %q", got)
+	if got := strings.Join(g.events(task, "seat.activity.seat_error"), "\n"); !strings.Contains(got, "could not run the review") {
+		t.Fatalf("the tail does not say why the seat did not run: %q", got)
 	}
 	if n := len(b.drv.launched()); n != 0 {
 		t.Fatalf("the seat was launched %d times with nothing to read", n)
 	}
-	if got := g.status(task); got == "done" {
-		t.Fatal("a task was accepted although nobody read its commit")
+	if got := g.count(`SELECT COUNT(*) FROM seat_slots WHERE task_id=? AND seat_id='verifier-1' AND state='active'`, task); got != 0 {
+		t.Fatalf("the unrunnable seat still holds %d slot(s)", got)
 	}
 }
 

@@ -147,5 +147,14 @@ func reviewPrompt(t contract.RunnableTask, wt Worktree, commit string, index, to
 	return fmt.Sprintf("You are an independent read-only reviewer for task %s: %s (%s %s).\nReview %s (use git show). Do NOT modify any file. Look for correctness defects, regressions and missing tests.\n%s\n",
 		t.TaskID, oneLine(t.Title), oneLine(t.RefKind), oneLine(t.RefID), where, reviewFocus(index, total)) +
 		taskTextBlock(t.Body) +
-		"\nEnd your answer with exactly one final line that starts with the word VERDICT: write `VERDICT: CLEAN` (the keyword, a colon, and CLEAN) when you found no defects, or the keyword VERDICT, a colon, the word DEFECTS, another colon and a one-line summary of the defects when you found any. Put no other text on that line.\n"
+		reviewCalibration +
+		"\nEnd your answer with exactly one final line that starts with the word VERDICT: write `VERDICT: CLEAN` (the keyword, a colon, and CLEAN) when you found no blocking defect, or the keyword VERDICT, a colon, the word DEFECTS, another colon and a one-line summary of the blocking defects when you found any. Put no other text on that line.\n"
 }
+
+// reviewCalibration tells a reviewer what is worth blocking a change for. A
+// verdict of defects sends the builder back for another full cycle, so it is
+// reserved for what makes the change wrong; everything else is still said, as a
+// note that costs nothing. It is prose with no line of its own that starts with a
+// keyword, like the verdict format (a harness that echoes its prompt must not
+// hand the runner an answer).
+const reviewCalibration = "\nCALIBRATION: a DEFECTS verdict sends the builder back for another full cycle, so give it only for a blocking defect: a failure of the task's stated contract or acceptance, a correctness bug a caller can reach, a security or authority hole, or behavior this change adds or alters that no test would catch if it broke. Hardening ideas outside the scope of this task, naming or style preferences, speculative risks you could not tie to a reachable input, and polish are NOT defects. Do not withhold them: put each on a line of its own that starts with the word NOTE and a colon, above your final verdict line, and still conclude with the clean verdict when nothing blocking is left. Notes are recorded for the humans and never block the change.\n"

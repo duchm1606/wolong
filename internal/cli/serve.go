@@ -365,6 +365,10 @@ type runnerOptions struct {
 	// projects maps a project id to its own repository, base branch and
 	// verification command. Host-local: it is not part of Core's configuration.
 	projects map[string]runner.ProjectConfig
+	// deliveryMode and deliveryHook opt the default repository in to delivering an
+	// accepted task's commit before the task is done (--delivery-mode, --delivery-hook).
+	deliveryMode string
+	deliveryHook string
 	// fullAccessBuilders runs builder seats with no sandbox (--full-access-builders).
 	fullAccessBuilders bool
 	// interval paces the runner's poll (0: the runner default).
@@ -641,6 +645,7 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 	if opts.runner.enabled() {
 		run, err = runner.New(runner.Config{
 			Core: inproc.New(engine, localHostID), Registry: reg, HostID: localHostID, Repo: opts.runner.repo, BaseBranch: opts.runner.baseBranch,
+			DeliveryMode: opts.runner.deliveryMode, DeliveryHook: opts.runner.deliveryHook,
 			Projects: opts.runner.projects, UnrestrictedBuilders: opts.runner.fullAccessBuilders, WorkspaceRoot: opts.hosts.workspaceRoot,
 			VerifyCmd: opts.runner.verifyCmd, Interval: opts.runner.interval, Log: opts.log,
 		})
@@ -771,6 +776,8 @@ func addRunnerFlags(fs *flag.FlagSet, ro *runnerOptions) {
 	fs.DurationVar(&ro.interval, "runner-interval", 0, "how often the runner polls for runnable work (default 2s); needs --repo or --projects-file")
 	fs.StringVar(&ro.baseBranch, "base-branch", "", "ref of --repo that task worktrees fork from and changes are measured against (default: the repository's HEAD); needs --repo")
 	fs.StringVar(&ro.projectsFile, "projects-file", "", `JSON file mapping a project id to its own repository: {"proj_a": {"repoPath": "...", "baseBranch": "main", "verifyCmd": "..."}}; one runner then serves several projects at once, and --repo/--verify-cmd stay the default of every project not listed`)
+	fs.StringVar(&ro.deliveryMode, "delivery-mode", "", `opt in to delivering an accepted task's commit before the task is marked done: "rebase-merge" (rebase it onto --base-branch, verify it again, fast-forward --base-branch) or "hook" (rebase and verify, then run --delivery-hook); default: deliver nothing; needs --repo`)
+	fs.StringVar(&ro.deliveryHook, "delivery-hook", "", "shell command (sh -c, in the task worktree, with WOLONG_TASK_ID, WOLONG_PROJECT_ID, WOLONG_BRANCH, WOLONG_BASE_BRANCH, WOLONG_COMMIT and WOLONG_LEASE_EPOCH set) that delivers the accepted commit; needs --delivery-mode hook")
 	fs.BoolVar(&ro.fullAccessBuilders, "full-access-builders", false, "run builder seats with NO sandbox: the full permissions of the host user, in the task's worktree (claude-code bypassPermissions, codex danger-full-access, devin auto-approve); read-only seats stay read-only; needs --repo or --projects-file")
 }
 
@@ -1000,6 +1007,8 @@ func (o *runnerOptions) validate(fs *flag.FlagSet) error {
 			return errors.New("--base-branch needs --repo (it is the base of the default repository)")
 		case o.fullAccessBuilders:
 			return errors.New("--full-access-builders needs --repo or --projects-file (the execution loop is opt-in)")
+		case o.deliveryMode != "" || o.deliveryHook != "":
+			return errors.New("--delivery-mode and --delivery-hook need --repo (the execution loop is opt-in)")
 		}
 		return nil
 	}
@@ -1011,6 +1020,14 @@ func (o *runnerOptions) validate(fs *flag.FlagSet) error {
 	}
 	if strings.HasPrefix(o.baseBranch, "-") {
 		return fmt.Errorf("--base-branch %q is not a ref", o.baseBranch)
+	}
+	if o.repo == "" && (o.deliveryMode != "" || o.deliveryHook != "") {
+		return errors.New("--delivery-mode and --delivery-hook need --repo (set a project's deliveryMode in --projects-file instead)")
+	}
+	if o.repo != "" {
+		if err := checkDeliveryFlags(o.deliveryMode, o.deliveryHook, o.baseBranch); err != nil {
+			return fmt.Errorf("--delivery-mode: %w", err)
+		}
 	}
 	for id, p := range o.projects {
 		if strings.TrimSpace(p.VerifyCmd) == "" && strings.TrimSpace(o.verifyCmd) == "" {
@@ -1035,6 +1052,10 @@ type projectsFileEntry struct {
 	RepoPath   string `json:"repoPath"`
 	BaseBranch string `json:"baseBranch"`
 	VerifyCmd  string `json:"verifyCmd"`
+	// DeliveryMode and DeliveryHook opt the project in to delivering an accepted
+	// commit (see runner.ProjectConfig).
+	DeliveryMode string `json:"deliveryMode"`
+	DeliveryHook string `json:"deliveryHook"`
 }
 
 // decodeProjectsFile reads the one JSON object of --projects-file token by
@@ -1073,8 +1094,33 @@ func decodeProjectsFile(raw []byte) (map[string]projectsFileEntry, error) {
 	return entries, nil
 }
 
+// checkDeliveryFlags rejects a delivery setting the runner would refuse to start
+// with, so a mistake is an error of the command line or the file, not of the daemon.
+func checkDeliveryFlags(mode, hook, baseBranch string) error {
+	switch mode {
+	case "":
+		if hook != "" {
+			return errors.New("a delivery hook needs delivery mode \"hook\"")
+		}
+	case runner.DeliveryRebaseMerge:
+		if hook != "" {
+			return errors.New("a delivery hook applies to delivery mode \"hook\" only")
+		}
+		if strings.TrimSpace(baseBranch) == "" {
+			return errors.New("delivery mode \"rebase-merge\" needs a base branch (it moves that branch)")
+		}
+	case runner.DeliveryHook:
+		if strings.TrimSpace(hook) == "" {
+			return errors.New("delivery mode \"hook\" needs a delivery hook command")
+		}
+	default:
+		return fmt.Errorf("unknown delivery mode %q (want %q or %q)", mode, runner.DeliveryRebaseMerge, runner.DeliveryHook)
+	}
+	return nil
+}
+
 // loadProjectsFile reads --projects-file: one JSON object mapping a project id
-// to {repoPath, baseBranch, verifyCmd}. It is strict (an unknown key or a
+// to {repoPath, baseBranch, verifyCmd, deliveryMode, deliveryHook}. It is strict (an unknown key or a
 // second document is an error, so a typo never silently drops a setting) and
 // makes every repoPath absolute.
 func loadProjectsFile(path string) (map[string]runner.ProjectConfig, error) {
@@ -1100,11 +1146,14 @@ func loadProjectsFile(path string) (map[string]runner.ProjectConfig, error) {
 		if strings.HasPrefix(e.BaseBranch, "-") {
 			return nil, fmt.Errorf("--projects-file %s: project %q has an invalid baseBranch %q", path, id, e.BaseBranch)
 		}
+		if err := checkDeliveryFlags(e.DeliveryMode, e.DeliveryHook, e.BaseBranch); err != nil {
+			return nil, fmt.Errorf("--projects-file %s: project %q: %w", path, id, err)
+		}
 		abs, err := filepath.Abs(e.RepoPath)
 		if err != nil {
 			return nil, err
 		}
-		out[id] = runner.ProjectConfig{RepoPath: abs, BaseBranch: e.BaseBranch, VerifyCmd: e.VerifyCmd}
+		out[id] = runner.ProjectConfig{RepoPath: abs, BaseBranch: e.BaseBranch, VerifyCmd: e.VerifyCmd, DeliveryMode: e.DeliveryMode, DeliveryHook: e.DeliveryHook}
 	}
 	return out, nil
 }

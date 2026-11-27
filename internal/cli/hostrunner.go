@@ -134,6 +134,7 @@ func runHostRunner(args []string, globals globalOptions, stdout, stderr io.Write
 	}
 	run, err := runner.New(runner.Config{
 		Core: client, Registry: reg, HostID: *hostID, Repo: ro.repo, BaseBranch: ro.baseBranch, Projects: ro.projects,
+		DeliveryMode: ro.deliveryMode, DeliveryHook: ro.deliveryHook,
 		UnrestrictedBuilders: ro.fullAccessBuilders, WorkspaceRoot: root, VerifyCmd: ro.verifyCmd, Interval: ro.interval, Log: stderr,
 	})
 	if err != nil {

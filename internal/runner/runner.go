@@ -15,9 +15,13 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -51,6 +55,25 @@ const (
 	maxBuildFailures = 6
 	stopWait         = 20 * time.Second
 	ioTimeout        = 10 * time.Second
+	// defaultSeatRetryMax is how many times a seat that failed for a transient
+	// reason (it would not start, timed out, or crashed) is started again before the
+	// task is parked as blocked.
+	defaultSeatRetryMax = 3
+	// maxSeatBackoff caps the wait between two attempts of a failing seat (unless
+	// the configured base is already longer).
+	maxSeatBackoff = 5 * time.Minute
+	// blockedExcerptRunes bounds the error excerpt a blocked escalation carries.
+	blockedExcerptRunes = 400
+)
+
+// Opt-in post-acceptance delivery modes of a project.
+const (
+	// DeliveryRebaseMerge rebases the accepted task branch onto the project's base
+	// branch, verifies it again, and fast-forwards the base branch to it.
+	DeliveryRebaseMerge = "rebase-merge"
+	// DeliveryHook rebases and verifies like DeliveryRebaseMerge, then hands the
+	// result to an operator-supplied command instead of moving the base branch.
+	DeliveryHook = "hook"
 )
 
 // ProjectConfig is where one project's code lives on this host and how its work
@@ -65,6 +88,16 @@ type ProjectConfig struct {
 	// VerifyCmd is the verification command the runner itself runs in a task's
 	// worktree ("" : Config.VerifyCmd).
 	VerifyCmd string
+	// DeliveryMode opts the project in to delivering an accepted task's commit
+	// before the task is marked done: "" (the default) delivers nothing and the
+	// task is completed exactly as before, DeliveryRebaseMerge or DeliveryHook. It
+	// is never inherited from Config: delivery is chosen per project.
+	DeliveryMode string
+	// DeliveryHook is the shell command (sh -c, run in the task's worktree) of
+	// DeliveryHook mode, and only of it. It sees WOLONG_TASK_ID, WOLONG_PROJECT_ID,
+	// WOLONG_BRANCH, WOLONG_BASE_BRANCH, WOLONG_COMMIT and WOLONG_LEASE_EPOCH. A
+	// restart can run it again for the same commit, so it must tolerate that.
+	DeliveryHook string
 }
 
 // Config configures a Runner.
@@ -95,6 +128,10 @@ type Config struct {
 	// worktree; a non-zero exit is a failed cycle. Required with Repo, and the
 	// default of every Projects entry that sets none.
 	VerifyCmd string
+	// DeliveryMode and DeliveryHook are the delivery settings of the default
+	// repository (see ProjectConfig). Projects entries set their own.
+	DeliveryMode string
+	DeliveryHook string
 	// UnrestrictedBuilders runs a builder seat with no path confinement at all:
 	// it asks its harness for an empty authority (the full permissions of the
 	// host user, inside the task's worktree as its working directory) instead of
@@ -110,6 +147,13 @@ type Config struct {
 	RemoteSeatTimeout time.Duration
 	// SeatTimeout bounds one seat session (0: 30 minutes).
 	SeatTimeout time.Duration
+	// SeatRetryMax is how many times a seat that failed for a transient reason
+	// (launch, timeout, crash) is retried, with exponential backoff, before the
+	// task is parked as blocked (0: 3, negative: no retry).
+	SeatRetryMax int
+	// SeatRetryBase is the first backoff before such a retry; it doubles on every
+	// further one (0: twice Interval).
+	SeatRetryBase time.Duration
 	// VerifyTimeout bounds one verification run (0: 10 minutes).
 	VerifyTimeout time.Duration
 	// Log receives one line per runner decision (nil: discarded).
@@ -172,7 +216,19 @@ type taskState struct {
 	reviewWaitCommit string
 	// buildWaiting is set while the builder waits for its Lead slot back.
 	buildWaiting bool
+	// seatFails counts the transient failures of each seat run since it last
+	// succeeded, by retry key (see seatFailed).
+	seatFails map[string]int
+	// blocked is a blocked escalation the runner owes Core: set when a retry budget
+	// ran out or a delivery could not be done, cleared once Core took it.
+	blocked *pendingBlock
+	// deliveryVerified is the commit the post-rebase verification passed on, so a
+	// retried delivery never delivers a rebased commit nobody verified.
+	deliveryVerified string
 }
+
+// pendingBlock is what a blocked escalation will say.
+type pendingBlock struct{ summary, excerpt string }
 
 // Runner is the execution loop of one host.
 type Runner struct {
@@ -235,6 +291,22 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.SeatTimeout <= 0 {
 		cfg.SeatTimeout = defaultSeatTimeout
 	}
+	switch {
+	case cfg.SeatRetryMax == 0:
+		cfg.SeatRetryMax = defaultSeatRetryMax
+	case cfg.SeatRetryMax < 0:
+		cfg.SeatRetryMax = 0
+	}
+	if cfg.SeatRetryBase <= 0 {
+		cfg.SeatRetryBase = 2 * cfg.Interval
+	}
+	if hasDefault {
+		if err := checkDelivery(cfg.DeliveryMode, cfg.DeliveryHook, cfg.BaseBranch); err != nil {
+			return nil, fmt.Errorf("runner: the default repository: %w", err)
+		}
+	} else if cfg.DeliveryMode != "" || cfg.DeliveryHook != "" {
+		return nil, errors.New("runner: a delivery mode needs the default source repository it applies to")
+	}
 	r := &Runner{
 		cfg:          cfg,
 		wt:           &WorktreeManager{Repo: cfg.Repo, Root: cfg.WorkspaceRoot, BaseBranch: cfg.BaseBranch, VerifyTimeout: cfg.VerifyTimeout},
@@ -250,7 +322,7 @@ func New(cfg Config) (*Runner, error) {
 		stopping:     map[string]bool{},
 	}
 	if hasDefault {
-		r.fallback = &project{wt: r.wt, verifyCmd: cfg.VerifyCmd}
+		r.fallback = &project{wt: r.wt, verifyCmd: cfg.VerifyCmd, deliveryMode: cfg.DeliveryMode, deliveryHook: cfg.DeliveryHook}
 	}
 	for id, pc := range cfg.Projects {
 		verify := strings.TrimSpace(pc.VerifyCmd)
@@ -267,9 +339,14 @@ func New(cfg Config) (*Runner, error) {
 		case strings.HasPrefix(pc.BaseBranch, "-"):
 			return nil, fmt.Errorf("runner: project %q has an invalid base branch %q", id, pc.BaseBranch)
 		}
+		if err := checkDelivery(pc.DeliveryMode, pc.DeliveryHook, pc.BaseBranch); err != nil {
+			return nil, fmt.Errorf("runner: project %q: %w", id, err)
+		}
 		r.projects[id] = &project{
-			wt:        &WorktreeManager{Repo: pc.RepoPath, Root: cfg.WorkspaceRoot, BaseBranch: pc.BaseBranch, VerifyTimeout: cfg.VerifyTimeout},
-			verifyCmd: verify,
+			wt:           &WorktreeManager{Repo: pc.RepoPath, Root: cfg.WorkspaceRoot, BaseBranch: pc.BaseBranch, VerifyTimeout: cfg.VerifyTimeout},
+			verifyCmd:    verify,
+			deliveryMode: pc.DeliveryMode,
+			deliveryHook: pc.DeliveryHook,
 		}
 	}
 	r.life, r.stopLife = context.WithCancel(context.Background())
@@ -280,6 +357,9 @@ func New(cfg Config) (*Runner, error) {
 type project struct {
 	wt        *WorktreeManager
 	verifyCmd string
+	// deliveryMode and deliveryHook are the opt-in delivery of an accepted commit.
+	deliveryMode string
+	deliveryHook string
 }
 
 // projectOf resolves a task's project: its own entry, else the default
@@ -481,6 +561,15 @@ func (r *Runner) cooldown(key string) {
 	r.mu.Unlock()
 }
 
+// cooldownFor holds the key off for d (never shortening a longer wait).
+func (r *Runner) cooldownFor(key string, d time.Duration) {
+	r.mu.Lock()
+	if until := time.Now().Add(d); until.After(r.cool[key]) {
+		r.cool[key] = until
+	}
+	r.mu.Unlock()
+}
+
 // start runs fn as a job unless a job with that key is already running.
 func (r *Runner) start(key, taskID string, kind jobKind, epoch int, fn func(ctx context.Context)) bool {
 	r.mu.Lock()
@@ -522,7 +611,7 @@ func (r *Runner) taskBusy(taskID string) bool {
 func (r *Runner) stateOf(taskID string, epoch int) *taskState {
 	st := r.state[taskID]
 	if st == nil || st.epoch != epoch {
-		st = &taskState{epoch: epoch, reviews: map[string]map[string]contract.ReviewVerdict{}}
+		st = &taskState{epoch: epoch, reviews: map[string]map[string]contract.ReviewVerdict{}, seatFails: map[string]int{}}
 		r.state[taskID] = st
 	}
 	return st
@@ -539,9 +628,13 @@ func (r *Runner) drive(ctx context.Context, t contract.RunnableTask) {
 	if pendingDefect != nil && pendingDefect.commit != t.CommitSHA {
 		pendingDefect = nil // a newer commit superseded what was reviewed
 	}
+	owed := st.blocked != nil
 	r.mu.Unlock()
 	epoch := t.LeaseEpoch
 	switch {
+	case owed:
+		// Core still has to be told this task is blocked: nothing else runs for it.
+		r.start("block:"+t.TaskID, t.TaskID, kindBuild, epoch, func(context.Context) { r.flushBlocked(t) })
 	case t.CommitSHA != "" && t.EvidenceFloorStatus == contract.FloorSatisfied:
 		r.start("complete:"+t.TaskID, t.TaskID, kindComplete, epoch, func(jctx context.Context) { r.complete(jctx, t) })
 	case t.CommitSHA != "" && pendingDefect == nil:
@@ -632,7 +725,9 @@ func (r *Runner) emitter(taskID, seatID string) func(kind, line string) {
 
 // runSeat launches a seat, tracks its process, streams its curated output and
 // returns its captured output once it ends. If ctx ends first the whole process
-// tree is stopped before it returns, and ctx.Err() is the error.
+// tree is stopped before it returns, and ctx.Err() is the error. What the seat
+// consumed is reported to Core once its session has ended (best effort: see
+// reportSeatUsage).
 func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec, epoch int) (string, error) {
 	spec.Model, spec.Thinking = route.Model, route.Thinking
 	spec.Timeout = r.cfg.SeatTimeout
@@ -640,6 +735,7 @@ func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec
 		"GIT_AUTHOR_NAME": "wolong " + spec.SeatID, "GIT_AUTHOR_EMAIL": "wolong@localhost",
 		"GIT_COMMITTER_NAME": "wolong " + spec.SeatID, "GIT_COMMITTER_EMAIL": "wolong@localhost",
 	}
+	started := time.Now()
 	seat, err := r.cfg.Registry.Launch(ctx, route.DriverID, spec)
 	if err != nil {
 		return "", &launchError{err}
@@ -649,6 +745,9 @@ func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec
 	}
 	untrack := r.track(spec.TaskID, epoch, spec.SeatID, seat.Session)
 	defer untrack()
+	// Deferred, so it runs once the session has ended on every path out (it is
+	// stopped below when ctx ended first) and before the seat is untracked.
+	defer r.reportSeatUsage(spec, route, epoch, seat.Session, started)
 	werr := follow(ctx, seat.Session, r.emitter(spec.TaskID, spec.SeatID))
 	if ctx.Err() != nil {
 		sctx, cancel := context.WithTimeout(context.Background(), stopWait)
@@ -659,10 +758,214 @@ func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec
 	return seat.Session.Output(), werr
 }
 
+// reportSeatUsage tells Core what one finished seat run consumed. A session that
+// can say (harness.UsageReporter) yields a "reported" figure, anything else an
+// "unavailable" one with no figures at all: an absent figure is never a zero.
+// Usage is a fact about work already done, so it is reported even when the seat
+// was stopped. It is best effort: a failure is logged and never fails or delays
+// the task, and the dedup key is the identity of this run, so a repeat of the
+// same report is recorded once.
+func (r *Runner) reportSeatUsage(spec harness.SeatSpec, route Route, epoch int, sess harness.Session, started time.Time) {
+	req := contract.RecordSeatUsageRequest{
+		TaskID: spec.TaskID, LeaseEpoch: epoch, SeatID: spec.SeatID, Role: spec.Role, DriverID: route.DriverID, Model: route.Model,
+		DedupKey:    seatUsageKey(r.cfg.HostID, spec.TaskID, spec.SeatID, epoch, sess.PID(), started),
+		UsageSource: contract.UsageUnavailable,
+		DurationMS:  max(time.Since(started).Milliseconds(), 0),
+	}
+	if ur, ok := sess.(harness.UsageReporter); ok {
+		if u := ur.Usage(); u.Reported {
+			req.UsageSource = contract.UsageReported
+			req.InputTokens, req.OutputTokens = max(u.InputTokens, 0), max(u.OutputTokens, 0)
+			req.CacheReadTokens, req.CacheWriteTokens = max(u.CacheReadTokens, 0), max(u.CacheWriteTokens, 0)
+			if c := u.CostUSD; c != nil && !math.IsNaN(*c) && !math.IsInf(*c, 0) && *c >= 0 {
+				cost := *c
+				req.CostUSD = &cost
+			}
+			if m := strings.TrimSpace(u.Model); m != "" {
+				req.Model = m // what the harness says it ran outranks what was asked for
+			}
+		}
+	}
+	c, cancel := context.WithTimeout(context.Background(), ioTimeout)
+	defer cancel()
+	if _, err := r.cfg.Core.RecordSeatUsage(c, req); err != nil {
+		r.logf("task %s seat %s: usage not recorded: %v", spec.TaskID, spec.SeatID, err)
+	}
+}
+
+// seatUsageKey is the identity of one seat run: the same run always has the same
+// key, two runs of one seat (another cycle, another commit) never share one. It is
+// hashed so it stays within Core's bound however long the ids are.
+func seatUsageKey(host, task, seat string, epoch, pid int, started time.Time) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d\x00%d", host, task, seat, epoch, pid, started.UnixNano())))
+	return "seat:" + hex.EncodeToString(sum[:])
+}
+
 type launchError struct{ err error }
 
 func (e *launchError) Error() string { return "launch: " + e.err.Error() }
 func (e *launchError) Unwrap() error { return e.err }
+
+// ---- transient seat failures ---------------------------------------------------
+
+// seatBackoff is the wait before the attempt-th retry (1-based) of a failing
+// seat: SeatRetryBase, doubled every time, capped.
+func (r *Runner) seatBackoff(attempt int) time.Duration {
+	base := r.cfg.SeatRetryBase
+	limit := max(maxSeatBackoff, base)
+	d := base
+	for i := 1; i < attempt && d < limit; i++ {
+		d *= 2
+	}
+	return min(d, limit)
+}
+
+// seatFailed accounts one transient failure of a seat (it would not start, timed
+// out, crashed, or its remote verdict never came): not a defect in the work, so it
+// never counts as a failed cycle and never records a review verdict. While the
+// retry budget lasts the task is held off for an exponentially growing backoff and
+// the seat is started again; once it is spent the task is queued to be parked as
+// blocked (see flushBlocked), with a concise excerpt of what went wrong. retryKey
+// names the seat run being retried.
+func (r *Runner) seatFailed(t contract.RunnableTask, retryKey, seatID, family, excerpt string) {
+	r.mu.Lock()
+	st := r.stateOf(t.TaskID, t.LeaseEpoch)
+	st.seatFails[retryKey]++
+	n := st.seatFails[retryKey]
+	r.mu.Unlock()
+	if n <= r.cfg.SeatRetryMax {
+		wait := r.seatBackoff(n)
+		r.say(t.TaskID, seatID, "seat_retry", fmt.Sprintf("%s: %s: retry %d of %d in %s", family, clip(excerpt, 160), n, r.cfg.SeatRetryMax, wait))
+		r.cooldownFor("task:"+t.TaskID, wait)
+		return
+	}
+	r.say(t.TaskID, seatID, "seat_failed", fmt.Sprintf("%s: %s: no retry left (%d attempts)", family, clip(excerpt, 160), n))
+	r.markBlocked(t, fmt.Sprintf("seat %s kept failing (%s) after %d attempts", seatID, family, n), excerpt)
+}
+
+// seatSucceeded forgets the failures of a seat run that has now worked.
+func (r *Runner) seatSucceeded(t contract.RunnableTask, retryKey string) {
+	r.mu.Lock()
+	delete(r.stateOf(t.TaskID, t.LeaseEpoch).seatFails, retryKey)
+	r.mu.Unlock()
+}
+
+// markBlocked records that the task must be parked as blocked; the first reason
+// of a lease epoch wins. flushBlocked sends it.
+func (r *Runner) markBlocked(t contract.RunnableTask, summary, excerpt string) {
+	r.mu.Lock()
+	if st := r.stateOf(t.TaskID, t.LeaseEpoch); st.blocked == nil {
+		st.blocked = &pendingBlock{summary: summary, excerpt: boundExcerpt(excerpt)}
+	}
+	r.mu.Unlock()
+}
+
+// flushBlocked parks the task as blocked if a reason was queued: a blocked
+// escalation (never a needs_decision), carrying the excerpt a human decides on.
+// A refusal because this runner no longer holds the task drops it; any other
+// failure keeps it queued, and the next poll sends it again before anything else
+// runs for the task.
+func (r *Runner) flushBlocked(t contract.RunnableTask) {
+	r.mu.Lock()
+	pb := r.stateOf(t.TaskID, t.LeaseEpoch).blocked
+	r.mu.Unlock()
+	if pb == nil {
+		return
+	}
+	c, cancel := bg()
+	defer cancel()
+	id, err := r.cfg.Core.EscalateBlocked(c, contract.EscalateBlockedRequest{TaskID: t.TaskID, LeaseEpoch: t.LeaseEpoch, Summary: pb.summary, ErrorExcerpt: pb.excerpt})
+	if err != nil {
+		if fenced(err) {
+			r.mu.Lock()
+			r.stateOf(t.TaskID, t.LeaseEpoch).blocked = nil
+			r.mu.Unlock()
+		}
+		r.abortOrCool(err, "blocked escalation of "+t.TaskID, "task:"+t.TaskID)
+		return
+	}
+	r.mu.Lock()
+	st := r.stateOf(t.TaskID, t.LeaseEpoch)
+	st.blocked, st.seatFails = nil, map[string]int{}
+	r.mu.Unlock()
+	r.say(t.TaskID, contract.LeadSeatID, "blocked", fmt.Sprintf("%s: task parked, decision %s needs a ruling", clip(pb.summary, 160), id))
+}
+
+var (
+	ansiSequence = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
+	// bearerToken and secretAssignment mask what a failing seat's output may echo
+	// of a credential before the excerpt leaves the host.
+	bearerToken      = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	secretAssignment = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|authorization|credential)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)`)
+	keyLikeToken     = regexp.MustCompile(`\b(?:sk|pk|ghp|gho|xox[a-z])-?[A-Za-z0-9_-]{16,}`)
+)
+
+// boundExcerpt makes text safe to send to Core as the evidence of a blocked
+// task: terminal escapes and control characters gone, credentials masked, one
+// line, at most blockedExcerptRunes runes.
+func boundExcerpt(s string) string {
+	s = ansiSequence.ReplaceAllString(strings.ToValidUTF8(s, "�"), "")
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	s = bearerToken.ReplaceAllString(s, "$1 [redacted]")
+	s = secretAssignment.ReplaceAllString(s, "$1$2[redacted]")
+	s = keyLikeToken.ReplaceAllString(s, "[redacted]")
+	return clip(s, blockedExcerptRunes)
+}
+
+// seatErrorExcerpt is the concise reason a seat failed: the error, then the last
+// lines of what the seat printed (a crashing harness says why there).
+func seatErrorExcerpt(err error, out string) string {
+	var parts []string
+	if err != nil {
+		parts = append(parts, clip(err.Error(), 200))
+	}
+	var tail []string
+	lines := strings.Split(out, "\n")
+	for i := len(lines) - 1; i >= 0 && len(tail) < 3; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			tail = append([]string{clip(l, 120)}, tail...)
+		}
+	}
+	if len(tail) > 0 {
+		parts = append(parts, "output: "+strings.Join(tail, " / "))
+	}
+	if len(parts) == 0 {
+		return "the seat failed without saying why"
+	}
+	return boundExcerpt(strings.Join(parts, " | "))
+}
+
+// checkDelivery validates one project's delivery settings.
+func checkDelivery(mode, hook, baseBranch string) error {
+	switch mode {
+	case "":
+		if strings.TrimSpace(hook) != "" {
+			return errors.New("a delivery hook needs delivery mode \"hook\"")
+		}
+	case DeliveryRebaseMerge:
+		if strings.TrimSpace(hook) != "" {
+			return errors.New("a delivery hook applies to delivery mode \"hook\" only")
+		}
+		if strings.TrimSpace(baseBranch) == "" {
+			return errors.New("delivery mode \"rebase-merge\" needs a base branch: it moves that branch")
+		}
+	case DeliveryHook:
+		if strings.TrimSpace(hook) == "" {
+			return errors.New("delivery mode \"hook\" needs a delivery hook command")
+		}
+	default:
+		return fmt.Errorf("unknown delivery mode %q (want \"\", %q or %q)", mode, DeliveryRebaseMerge, DeliveryHook)
+	}
+	return nil
+}
 
 func seatFamily(err error) string {
 	var le *launchError

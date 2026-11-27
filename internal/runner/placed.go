@@ -149,9 +149,9 @@ func placedRole(s contract.PlacedSeat) string {
 // released: Core accepts a verdict only from a host that still holds the seat.
 // It fails closed. A seat that cannot be run (the commit is not in this host's
 // repository, no repository for the project, a harness that cannot enforce
-// read-only) never yields a clean verdict: a reviewer records defects_found
-// saying why, so the home host's builder and the stuck-loop breaker see it, and a
-// scout records nothing but a failure line.
+// read-only, a seat that crashes or times out) never yields a clean verdict, and
+// is never reported as a defect of the commit either: it records NO verdict, says
+// why on the task's tail and gives its slot back, so the home host retries it.
 func (r *Runner) runPlaced(ctx context.Context, s contract.PlacedSeat) {
 	key := "placed:" + s.SlotID
 	say := r.emitter(s.TaskID, s.SeatID)
@@ -192,7 +192,13 @@ func (r *Runner) runPlaced(ctx context.Context, s contract.PlacedSeat) {
 			r.markRan(s.SlotID)
 			return
 		}
-		recordVerdict(contract.VerdictDefectsFound, "this host could not run the review: "+clip(why, 160))
+		// A seat this host could not run says nothing about the commit, so it records
+		// NO verdict (never defects_found, which would send the builder back to fix a
+		// defect nobody found): the slot is given back and the home host, which sees
+		// no verdict arrive, asks for the review again after a backoff and parks the
+		// task as blocked if that keeps failing.
+		say("seat_error", "this host could not run the review: "+clip(why, 160))
+		r.markRan(s.SlotID)
 	}
 
 	if ctx.Err() != nil {
@@ -255,6 +261,10 @@ func (r *Runner) runPlaced(ctx context.Context, s contract.PlacedSeat) {
 	if ctx.Err() != nil {
 		return
 	}
-	verdict, summary := parseVerdict(out, prompt, err)
+	if err != nil {
+		failClosed(fmt.Sprintf("%s: %s", seatFamily(err), seatErrorExcerpt(err, out)))
+		return
+	}
+	verdict, summary := parseVerdict(out, prompt, nil)
 	recordVerdict(verdict, summary)
 }

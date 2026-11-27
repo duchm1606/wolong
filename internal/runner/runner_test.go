@@ -204,18 +204,21 @@ func TestReviewFailsClosed(t *testing.T) {
 
 var errTest = os.ErrDeadlineExceeded
 
-// A reviewer that exits non-zero records defects_found, so the floor holds.
-func TestACrashedReviewerIsDefectsFound(t *testing.T) {
-	g := newRig(t)
+// A reviewer that crashes gave no answer about the commit: no verdict is
+// recorded (a defects_found would send the builder back to fix nothing), it is
+// retried, and a seat that keeps crashing parks the task as blocked. The
+// evidence floor is never met by it.
+func TestACrashedReviewerRecordsNoVerdict(t *testing.T) {
+	g := newRig(t, func(c *Config) { c.SeatRetryMax = 1; c.SeatRetryBase = 10 * time.Millisecond })
 	g.rule("risky", "*danger*", "builder_verifier")
 	g.checker.set("FIXTURE_REVIEW", "fail")
 	task := g.task("PAY-5", "danger zone change")
-	g.step(func() bool { return g.count(`SELECT COUNT(*) FROM task_reviews WHERE task_id=?`, task) > 0 })
-	if got := g.str(`SELECT verdict FROM task_reviews WHERE task_id=?`, task); got != "defects_found" {
-		t.Fatalf("verdict = %q", got)
+	g.step(func() bool { return g.status(task) == "parked_blocked" })
+	if got := g.count(`SELECT COUNT(*) FROM task_reviews WHERE task_id=?`, task); got != 0 {
+		t.Fatalf("%d verdict(s) recorded for a reviewer that crashed", got)
 	}
-	if g.status(task) == "done" {
-		t.Fatal("a crashed reviewer let the task through")
+	if n := len(g.checker.launched()); n != 2 {
+		t.Fatalf("reviewer launches = %d, want 2 (the first and its one retry)", n)
 	}
 }
 
