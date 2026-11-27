@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -207,32 +208,103 @@ func (t *tc) attachEvidence(taskID string, s contract.NormalizedSignal, kind str
 }
 
 // startGate is the deterministic write-lease gate. It reads only the
-// project's start policy, the signalKind, and whether the connector verified
-// the actor. It never reads untrustedPayload, so signal text cannot grant
-// authority. No policy row means nothing starts with write authority.
-func (t *tc) startGate(projectID string, s contract.NormalizedSignal) (bool, string, error) {
+// connection the signal arrived on (never the signal's own claim of where it
+// came from), the signalKind, and whether the connector verified the actor. It
+// never reads untrustedPayload, so signal text cannot grant authority.
+//
+// The effective start policies of the policy document decide first. A project
+// that has any rule there is governed by the document alone: the rule for the
+// exact connection wins, else the project-wide rule, and a connection no rule
+// covers starts nothing. Only a project with no rule in the document falls back
+// to the legacy per-project row. No rule and no row means nothing starts with
+// write authority.
+func (t *tc) startGate(conn connection, s contract.NormalizedSignal) (bool, string, error) {
+	rules, err := t.effectiveStartRules()
+	if err != nil {
+		return false, "", err
+	}
+	if startManaged(rules, conn.ProjectID) {
+		r, ok := effectiveStartRule(rules, conn.ProjectID, conn.ID)
+		if !ok {
+			return false, "no_start_policy", nil
+		}
+		return startVerdict(r.AutostartKinds, r.VerifiedRequired(), s)
+	}
 	var kinds string
 	var requireVerified int
-	err := t.tx.QueryRowContext(t.ctx, `SELECT autostart_kinds, require_verified FROM start_policies WHERE project_id=?`, projectID).Scan(&kinds, &requireVerified)
+	err = t.tx.QueryRowContext(t.ctx, `SELECT autostart_kinds, require_verified FROM start_policies WHERE project_id=?`, conn.ProjectID).Scan(&kinds, &requireVerified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, "no_start_policy", nil
 	}
 	if err != nil {
 		return false, "", err
 	}
-	allowed := false
+	var ks []contract.SignalKind
 	for _, k := range splitComma(kinds) {
-		if contract.SignalKind(k) == s.SignalKind {
+		ks = append(ks, contract.SignalKind(k))
+	}
+	return startVerdict(ks, requireVerified == 1, s)
+}
+
+// startVerdict applies one policy to a signal: the kind must be listed and, when
+// verification is required, the connector must have verified the actor.
+func startVerdict(kinds []contract.SignalKind, requireVerified bool, s contract.NormalizedSignal) (bool, string, error) {
+	allowed := false
+	for _, k := range kinds {
+		if k == s.SignalKind {
 			allowed = true
 		}
 	}
 	if !allowed {
 		return false, "signal_kind_not_autostart", nil
 	}
-	if requireVerified == 1 && !s.Actor.VerifiedByPlatform {
+	if requireVerified && !s.Actor.VerifiedByPlatform {
 		return false, "actor_not_verified", nil
 	}
 	return true, "policy_allows_autostart", nil
+}
+
+// effectiveStartRules reads the start policies of the policy document in force
+// (a queued change is not in force until its boundary).
+func (t *tc) effectiveStartRules() ([]contract.StartPolicyRule, error) {
+	_, body, err := t.configState(contract.ResourcePolicy, contract.DefaultConfigKey)
+	if err != nil || body == "" {
+		return nil, err
+	}
+	var doc contract.PolicyConfig
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		return nil, err
+	}
+	return doc.StartPolicies, nil
+}
+
+// startManaged reports whether the policy document has any rule for the project.
+func startManaged(rules []contract.StartPolicyRule, projectID string) bool {
+	for _, r := range rules {
+		if r.ProjectID == projectID {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveStartRule picks the rule that governs a connection of a project: the
+// rule naming that connection, else the project-wide one. A more specific rule
+// overrides the project-wide one even when it is narrower.
+func effectiveStartRule(rules []contract.StartPolicyRule, projectID, connectionID string) (contract.StartPolicyRule, bool) {
+	var wild contract.StartPolicyRule
+	haveWild := false
+	for _, r := range rules {
+		if r.ProjectID != projectID {
+			continue
+		}
+		if r.ConnectionID == "" {
+			wild, haveWild = r, true
+		} else if r.ConnectionID == connectionID {
+			return r, true
+		}
+	}
+	return wild, haveWild
 }
 
 func (t *tc) openTask(conn connection, s contract.NormalizedSignal, sys who, res *IngestResult) error {
@@ -240,7 +312,7 @@ func (t *tc) openTask(conn connection, s contract.NormalizedSignal, sys who, res
 	if err := t.promoteConfig(); err != nil {
 		return err
 	}
-	grant, reason, err := t.startGate(conn.ProjectID, s)
+	grant, reason, err := t.startGate(conn, s)
 	if err != nil {
 		return err
 	}

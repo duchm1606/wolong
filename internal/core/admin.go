@@ -282,6 +282,11 @@ func (t *tc) grantedProjects(principalID string) ([]string, error) {
 // SetStartPolicy sets which signalKinds may start work with a write lease
 // without a ruling. Loosening or tightening, it is human-only: the governed
 // never edits what governs it.
+//
+// It is the per-project fallback for a project the policy document (Config API
+// resource "policy", startPolicies) names no rule for. Once the document governs
+// a project this command is refused rather than silently ignored: the document
+// is then the one place its start policy is set.
 func (e *Engine) SetStartPolicy(ctx context.Context, c Caller, projectID string, autostart []contract.SignalKind, requireVerified bool) error {
 	ks := make([]string, 0, len(autostart))
 	for _, k := range autostart {
@@ -294,6 +299,13 @@ func (e *Engine) SetStartPolicy(ctx context.Context, c Caller, projectID string,
 		w, err := t.authorizeTier(c, projectID, "", contract.TierPolicyLoosen, "policy.start_gate")
 		if err != nil {
 			return err
+		}
+		rules, err := t.effectiveStartRules()
+		if err != nil {
+			return err
+		}
+		if startManaged(rules, projectID) {
+			return &Error{Kind: KindConflict, Code: "start_policy_config_managed", Message: fmt.Sprintf("project %s start policy is set by the policy config document; change it there", projectID)}
 		}
 		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO start_policies(project_id, autostart_kinds, require_verified, updated_by, updated_at) VALUES (?,?,?,?,?)
 			ON CONFLICT(project_id) DO UPDATE SET autostart_kinds=excluded.autostart_kinds, require_verified=excluded.require_verified, updated_by=excluded.updated_by, updated_at=excluded.updated_at`,

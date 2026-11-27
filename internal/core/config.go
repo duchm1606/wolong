@@ -84,6 +84,13 @@ type diff struct {
 	// bindTenants are the (connectorType, externalTenantId) pairs whose bindings
 	// change; the caller must hold policy_loosen in a project of a connection on each.
 	bindTenants [][2]string
+	// startDirs is the direction of the change to each project's start policies,
+	// computed by Core from the effective behaviour of the old and new rules.
+	// Every project named here needs authority of its own (startPolicyAuthority).
+	startDirs map[string]contract.ConfigDirection
+	// floor is the direction a queued change was accepted at; at promotion it
+	// bars the live state moving from lowering the authority a project needs.
+	floor contract.ConfigDirection
 }
 
 // touchesBindings reports whether the change creates, re-points or removes an
@@ -481,6 +488,11 @@ func (t *tc) configAuthority(principalID, project string, d *diff) (code, msg st
 	if d.touchesBindings() {
 		return t.bindingsAuthority(p, d)
 	}
+	if len(d.startDirs) > 0 {
+		if code, msg, err := t.startPolicyAuthority(p, d); err != nil || code != "" {
+			return code, msg, err
+		}
+	}
 	if d.dir == contract.DirectionTighten {
 		return "", "", nil
 	}
@@ -576,6 +588,47 @@ func (t *tc) bindingsAuthority(p principal, d *diff) (code, msg string, err erro
 	return "", "", nil
 }
 
+// startPolicyAuthority checks every project whose start policies the change
+// touches, one by one, so authority in one project never carries to another. A
+// change that loosens or moves a project's rules is human-only and needs
+// policy_loosen in that project; one that only tightens needs some grant in it
+// (a service principal may tighten). The caller never names the direction: it
+// is the one Core computed, raised to the queued floor at a promotion.
+func (t *tc) startPolicyAuthority(p principal, d *diff) (code, msg string, err error) {
+	projects := make([]string, 0, len(d.startDirs))
+	for pr := range d.startDirs {
+		projects = append(projects, pr)
+	}
+	sort.Strings(projects)
+	for _, pr := range projects {
+		dir := d.startDirs[pr]
+		if dirRank[d.floor] > dirRank[dir] {
+			dir = d.floor
+		}
+		if dir == contract.DirectionTighten {
+			n, err := t.countGrants(p.ID, pr)
+			if err != nil {
+				return "", "", err
+			}
+			if n == 0 {
+				return "no_authority", fmt.Sprintf("principal has no authority in project %s", pr), nil
+			}
+			continue
+		}
+		if p.Kind != contract.PrincipalHuman {
+			return "human_principal_required", fmt.Sprintf("a %s start-policy change requires a human principal; caller is %s", dir, p.Kind), nil
+		}
+		ok, err := t.grants(p.ID, pr, contract.TierPolicyLoosen)
+		if err != nil {
+			return "", "", err
+		}
+		if !ok {
+			return "no_authority", fmt.Sprintf("principal has no policy_loosen authority in project %s", pr), nil
+		}
+	}
+	return "", "", nil
+}
+
 // supersedePending discards every queued change of (res, key) because another
 // command has just mutated the same live state out of band, and records one
 // immutable config.superseded event naming the dropped revisions. Without this
@@ -621,6 +674,22 @@ func (t *tc) validateConfig(res contract.ConfigResource, key string, decoded any
 			}
 			if n == 0 {
 				return invalid("unknown_host", "host %q is not registered", q.HostID)
+			}
+		}
+		for _, r := range v.StartPolicies {
+			if r.ConnectionID == "" {
+				continue
+			}
+			var project string
+			err := t.tx.QueryRowContext(t.ctx, `SELECT project_id FROM connections WHERE connection_id=?`, r.ConnectionID).Scan(&project)
+			if errors.Is(err, sql.ErrNoRows) {
+				return invalid("unknown_connection", "start policy for project %s names connection %q, which is not bound", r.ProjectID, r.ConnectionID)
+			}
+			if err != nil {
+				return err
+			}
+			if project != r.ProjectID {
+				return invalid("connection_project_mismatch", "start policy for project %s names connection %q, which belongs to project %s", r.ProjectID, r.ConnectionID, project)
 			}
 		}
 		for _, r := range v.BlastRadiusRules {
@@ -798,7 +867,111 @@ func (t *tc) classifyPolicy(d *diff, prev, next contract.PolicyConfig) error {
 			d.raise(contract.DirectionLoosen, "blast-radius rule %s removed", r.RuleID)
 		}
 	}
+	classifyStartPolicies(d, prev.StartPolicies, next.StartPolicies)
 	return nil
+}
+
+// startLevel ranks what a rule set lets a signal of kind do on one connection of
+// a project: 0 nothing, 1 autostart when verified, 2 autostart even unverified.
+func startLevel(rules []contract.StartPolicyRule, project, conn string, kind contract.SignalKind) int {
+	r, ok := effectiveStartRule(rules, project, conn)
+	if !ok || !r.Covers(project, conn, kind) {
+		return 0
+	}
+	if r.VerifiedRequired() {
+		return 1
+	}
+	return 2
+}
+
+// startSignature is a rule reduced to what it grants, so two spellings of the
+// same rule compare equal.
+func startSignature(r contract.StartPolicyRule) string {
+	ks := make([]string, len(r.AutostartKinds))
+	for i, k := range r.AutostartKinds {
+		ks[i] = string(k)
+	}
+	sort.Strings(ks)
+	return fmt.Sprintf("%v/%v", ks, r.VerifiedRequired())
+}
+
+// classifyStartPolicies classifies a start-policy change by what it does to
+// behaviour, never by what the caller says. For each project whose rules differ
+// it compares, for every connection either document names (and one it does not)
+// and every kind either lists, what may autostart. More allowed, or verification
+// dropped, is a loosen; less allowed, or verification added, is a tighten; a mix
+// is a loosen. A rule added (or a connection widened) that changes no behaviour
+// is still a loosen, and anything the comparison cannot rank fails closed as one.
+// Removing a narrower rule that overrode a project-wide one therefore loosens.
+func classifyStartPolicies(d *diff, prev, next []contract.StartPolicyRule) {
+	scopes := func(rules []contract.StartPolicyRule) map[string]map[string]string {
+		out := map[string]map[string]string{}
+		for _, r := range rules {
+			if out[r.ProjectID] == nil {
+				out[r.ProjectID] = map[string]string{}
+			}
+			out[r.ProjectID][r.ConnectionID] = startSignature(r)
+		}
+		return out
+	}
+	po, pn := scopes(prev), scopes(next)
+	projects := map[string]bool{}
+	for pr := range po {
+		projects[pr] = true
+	}
+	for pr := range pn {
+		projects[pr] = true
+	}
+	names := make([]string, 0, len(projects))
+	for pr := range projects {
+		names = append(names, pr)
+	}
+	sort.Strings(names)
+	for _, pr := range names {
+		if reflect.DeepEqual(po[pr], pn[pr]) {
+			continue
+		}
+		conns := map[string]bool{"": true}
+		kinds := map[contract.SignalKind]bool{}
+		added := false
+		for _, rules := range [][]contract.StartPolicyRule{prev, next} {
+			for _, r := range rules {
+				if r.ProjectID != pr {
+					continue
+				}
+				conns[r.ConnectionID] = true
+				for _, k := range r.AutostartKinds {
+					kinds[k] = true
+				}
+			}
+		}
+		for sc := range pn[pr] {
+			if _, had := po[pr][sc]; !had {
+				added = true
+			}
+		}
+		more, less := false, false
+		for c := range conns {
+			for k := range kinds {
+				o, n := startLevel(prev, pr, c, k), startLevel(next, pr, c, k)
+				more, less = more || n > o, less || n < o
+			}
+		}
+		dir := contract.DirectionLoosen
+		note := "start policy loosened"
+		switch {
+		case more:
+		case less:
+			dir, note = contract.DirectionTighten, "start policy tightened"
+		case !added:
+			dir, note = contract.DirectionTighten, "start policy rule removed"
+		}
+		if d.startDirs == nil {
+			d.startDirs = map[string]contract.ConfigDirection{}
+		}
+		d.startDirs[pr] = dir
+		d.raise(dir, "%s for project %s", note, pr)
+	}
 }
 
 // liveConnectionConfig reads the settings the connection is running with.
@@ -936,7 +1109,7 @@ func (t *tc) applyConfig(res contract.ConfigResource, key string, decoded any, b
 				return err
 			}
 		}
-		return nil
+		return t.retireLegacyStartPolicies(v)
 	case contract.ConnectionConfigPayload:
 		_, err := t.tx.ExecContext(t.ctx, `UPDATE connections SET enabled=?, primary_decision_channel=?, mirror_decision_status=?, target_channel_id=?, target_thread_id=?,
 			rate_limit_rpm=?, rate_burst=?, cb_consecutive_failures=?, cb_cooldown_sec=? WHERE connection_id=?`,
@@ -976,6 +1149,30 @@ func (t *tc) applyConfig(res contract.ConfigResource, key string, decoded any, b
 		return nil
 	}
 	return invalid("unknown_config_resource", "unknown config resource %q", res)
+}
+
+// retireLegacyStartPolicies makes the policy document the only source of start
+// policy for every project it names now or named in the document it replaces: the
+// legacy per-project row of such a project is deleted, so dropping the last rule
+// of a project leaves it closed rather than reopening on a stale row. It runs
+// before the new document is stored, so the one in force is still the old one.
+func (t *tc) retireLegacyStartPolicies(next contract.PolicyConfig) error {
+	old, err := t.effectiveStartRules()
+	if err != nil {
+		return err
+	}
+	projects := map[string]bool{}
+	for _, rules := range [][]contract.StartPolicyRule{old, next.StartPolicies} {
+		for _, r := range rules {
+			projects[r.ProjectID] = true
+		}
+	}
+	for pr := range projects {
+		if _, err := t.tx.ExecContext(t.ctx, `DELETE FROM start_policies WHERE project_id=?`, pr); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ---- boundary promotion -----------------------------------------------------
@@ -1063,6 +1260,7 @@ func (t *tc) promoteOne(p pendingRow) error {
 	if q := contract.ConfigDirection(p.dir); dirRank[q] > dirRank[d.dir] {
 		d.dir = q // the queued direction is a floor: the live state moving cannot lower the bar
 	}
+	d.floor = contract.ConfigDirection(p.dir)
 	code, msg, err := t.configAuthority(p.owner, project, d)
 	if err != nil {
 		return err
