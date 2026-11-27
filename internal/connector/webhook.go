@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -118,8 +119,9 @@ type WebhookIngressConfig struct {
 
 	// MaxBodyBytes bounds the raw request body; larger bodies are rejected with 413.
 	MaxBodyBytes int64
-	// AckBudget bounds verification, normalization and durable queue persistence
-	// before the 202 answer. It deliberately does not include any Core call.
+	// AckBudget bounds the request body read, verification, normalization and
+	// durable queue persistence before the 202 answer. It deliberately does not
+	// include any Core call.
 	AckBudget time.Duration
 	// DrainInterval is the idle wait between drain attempts.
 	DrainInterval time.Duration
@@ -131,8 +133,8 @@ type WebhookIngressConfig struct {
 	// single DrainOnce. The record stays durable after they are exhausted.
 	MaxForwardAttempts int
 	// RetryBackoff is the initial delay between forwarding attempts and after a
-	// failed drain; it doubles up to MaxRetryBackoff. Retrying never stops
-	// permanently because a record may be removed only after Core accepts it.
+	// failed drain; it doubles up to MaxRetryBackoff. Transient failures retry
+	// indefinitely; permanent Core refusals are quarantined instead of retried.
 	RetryBackoff    time.Duration
 	MaxRetryBackoff time.Duration
 	// Logf receives operational messages; default discards.
@@ -197,7 +199,12 @@ func (wi *WebhookIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), wi.cfg.AckBudget)
+	ackDeadline := time.Now().Add(wi.cfg.AckBudget)
+	// Real server connections enforce the same deadline while the body is read.
+	// ResponseRecorder and other non-connection writers do not support this, so
+	// the context-bounded read below remains the portable enforcement path.
+	_ = http.NewResponseController(w).SetReadDeadline(ackDeadline)
+	ctx, cancel := context.WithDeadline(r.Context(), ackDeadline)
 	defer cancel()
 	r = r.WithContext(ctx)
 
@@ -205,9 +212,9 @@ func (wi *WebhookIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeWebhookError(w, http.StatusRequestEntityTooLarge, "body_too_large")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, wi.cfg.MaxBodyBytes+1))
+	body, err := readWebhookBody(ctx, r.Body, wi.cfg.MaxBodyBytes)
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || isWebhookTimeout(err) {
 			writeWebhookError(w, http.StatusServiceUnavailable, "ack_budget_exceeded")
 		} else {
 			writeWebhookError(w, http.StatusBadRequest, "body_read_failed")
@@ -267,6 +274,44 @@ func (wi *WebhookIngress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted"})
 }
 
+type webhookBodyReadResult struct {
+	body []byte
+	err  error
+}
+
+// readWebhookBody enforces ctx even for bodies that are not backed by a
+// network connection and therefore have no read deadline of their own. The
+// read itself runs in one goroutine because Go cannot preempt an arbitrary
+// io.Reader; cancellation closes the body so well-behaved readers unblock and
+// the goroutine can exit. A reader that ignores Close cannot be killed by any
+// Go implementation, but ServeHTTP still returns inside the ack budget.
+func readWebhookBody(ctx context.Context, body io.ReadCloser, limit int64) ([]byte, error) {
+	if body == nil {
+		return nil, nil
+	}
+	result := make(chan webhookBodyReadResult, 1)
+	go func() {
+		raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+		result <- webhookBodyReadResult{body: raw, err: err}
+	}()
+	stop := context.AfterFunc(ctx, func() { _ = body.Close() })
+	defer stop()
+	select {
+	case res := <-result:
+		return res.body, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func isWebhookTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
 func verifyWebhook(v WebhookVerifier, r *http.Request, body []byte) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -294,36 +339,70 @@ func writeWebhookError(w http.ResponseWriter, status int, code string) {
 }
 
 // DrainOnce forwards one oldest-first batch to Core. A record is acknowledged
-// only after PostSignal returns successfully (HTTP 2xx). The first forwarding
-// or acknowledgement failure stops the batch and leaves that record and every
+// only after PostSignal returns successfully (HTTP 2xx). A permanent Core
+// refusal (HTTP 4xx other than 408 or 429) is quarantined with its reason and
+// does not block later records. The first transient forwarding or
+// acknowledgement failure stops the batch and leaves that record and every
 // record behind it queued, preserving order and at-least-once delivery. It
 // returns the number of records acknowledged before any failure.
 func (wi *WebhookIngress) DrainOnce(ctx context.Context) (int, error) {
+	outcome, err := wi.drainOnce(ctx)
+	return outcome.acked, err
+}
+
+type webhookDrainOutcome struct {
+	acked       int
+	quarantined int
+}
+
+func (wi *WebhookIngress) drainOnce(ctx context.Context) (webhookDrainOutcome, error) {
+	var outcome webhookDrainOutcome
 	records, err := wi.cfg.Queue.List(ctx, wi.cfg.DrainBatchSize)
 	if err != nil {
-		return 0, fmt.Errorf("list webhook ingest queue: %w", err)
+		return outcome, fmt.Errorf("list webhook ingest queue: %w", err)
 	}
-	acked := 0
 	for _, rec := range records {
 		if err := ctx.Err(); err != nil {
-			return acked, err
+			return outcome, err
 		}
 		if err := validateWebhookSignal(rec.Signal); err != nil {
-			return acked, fmt.Errorf("queued webhook record %s is invalid: %w", rec.ID, err)
+			return outcome, fmt.Errorf("queued webhook record %s is invalid: %w", rec.ID, err)
 		}
 		if err := wi.postWebhookSignal(ctx, rec); err != nil {
-			return acked, fmt.Errorf("forward webhook record %s: %w", rec.ID, err)
+			if isPermanentWebhookCoreRefusal(err) {
+				reason := fmt.Sprintf("permanent Core refusal: %v", err)
+				if qerr := wi.cfg.Queue.Quarantine(ctx, rec.ID, reason); qerr != nil {
+					return outcome, fmt.Errorf("quarantine webhook record %s after permanent Core refusal: %w", rec.ID, qerr)
+				}
+				wi.cfg.Logf("webhook record %s quarantined after permanent Core refusal: %v", rec.ID, err)
+				outcome.quarantined++
+				continue
+			}
+			return outcome, fmt.Errorf("forward webhook record %s: %w", rec.ID, err)
 		}
 		if err := wi.cfg.Queue.Ack(ctx, rec.ID); err != nil {
-			return acked, fmt.Errorf("acknowledge webhook record %s after Core acceptance: %w", rec.ID, err)
+			return outcome, fmt.Errorf("acknowledge webhook record %s after Core acceptance: %w", rec.ID, err)
 		}
-		acked++
+		outcome.acked++
 	}
-	return acked, nil
+	return outcome, nil
+}
+
+// isPermanentWebhookCoreRefusal separates configuration and contract rejections
+// from transient pressure. HTTP 408 and 429 remain retryable because they are
+// explicitly transient overload/timeout signals; every other 4xx means this
+// exact signal can never be accepted unchanged.
+func isPermanentWebhookCoreRefusal(err error) bool {
+	var he *HTTPError
+	if !errors.As(err, &he) {
+		return false
+	}
+	return he.Status >= 400 && he.Status <= 499 && he.Status != http.StatusRequestTimeout && he.Status != http.StatusTooManyRequests
 }
 
 // postWebhookSignal makes a bounded number of immediate forwarding attempts
-// for one record, with capped exponential backoff between them. Any error
+// for one record, with capped exponential backoff between them. A permanent
+// Core refusal is returned after its first response. Any transient error
 // leaves the record queued; Run or a later DrainOnce may try again after the
 // outer backoff.
 func (wi *WebhookIngress) postWebhookSignal(ctx context.Context, rec WebhookIngestRecord) error {
@@ -348,6 +427,9 @@ func (wi *WebhookIngress) postWebhookSignal(ctx context.Context, rec WebhookInge
 		if err == nil {
 			return nil
 		}
+		if isPermanentWebhookCoreRefusal(err) {
+			return err
+		}
 		if ctx.Err() != nil {
 			return err
 		}
@@ -356,23 +438,24 @@ func (wi *WebhookIngress) postWebhookSignal(ctx context.Context, rec WebhookInge
 }
 
 // Run drains until ctx ends. Successful batches are followed immediately so a
-// backlog is cleared; idle periods wait DrainInterval. Failures use exponential
-// backoff capped at MaxRetryBackoff. There is no permanent retry give-up: the
-// durable contract forbids dropping a record before Core accepts it.
+// backlog is cleared; idle periods wait DrainInterval. Transient failures use
+// exponential backoff capped at MaxRetryBackoff. There is no transient retry
+// give-up: records leave the active queue only after Core accepts them or a
+// permanent Core refusal has been durably quarantined.
 func (wi *WebhookIngress) Run(ctx context.Context) {
 	errWait := wi.cfg.RetryBackoff
 	for ctx.Err() == nil {
-		acked, err := wi.DrainOnce(ctx)
+		outcome, err := wi.drainOnce(ctx)
 		switch {
 		case ctx.Err() != nil:
 			return
 		case err != nil:
-			wi.cfg.Logf("webhook drain failed after %d acknowledgements: %v (retrying in %s)", acked, err, errWait)
+			wi.cfg.Logf("webhook drain failed after %d acknowledgements: %v (retrying in %s)", outcome.acked, err, errWait)
 			sleep(ctx, errWait)
 			if errWait *= 2; errWait > wi.cfg.MaxRetryBackoff {
 				errWait = wi.cfg.MaxRetryBackoff
 			}
-		case acked > 0:
+		case outcome.acked > 0 || outcome.quarantined > 0:
 			errWait = wi.cfg.RetryBackoff
 		default:
 			errWait = wi.cfg.RetryBackoff

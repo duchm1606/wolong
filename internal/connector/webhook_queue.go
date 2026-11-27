@@ -32,12 +32,27 @@ type WebhookIngestRecord struct {
 // and forwarding to Core. Enqueue must make its record durable before it
 // returns successfully. Ack removes a record only after Core has accepted the
 // signal; implementations must treat a missing record as already acknowledged.
+// Quarantine durably removes a record from the active queue while preserving it
+// with the refusal reason for operator inspection; it must be idempotent so a
+// crash between the durable quarantine write and active-record removal can be
+// retried safely.
 type WebhookIngestQueue interface {
 	Enqueue(ctx context.Context, sig contract.NormalizedSignal) (WebhookIngestRecord, error)
 	// List returns unacknowledged records, oldest first. A limit <= 0 means no limit.
 	List(ctx context.Context, limit int) ([]WebhookIngestRecord, error)
 	Ack(ctx context.Context, id string) error
+	Quarantine(ctx context.Context, id, reason string) error
 	Close() error
+}
+
+// WebhookQuarantinedRecord is the durable inspection envelope written for a
+// permanently refused ingest record. Record preserves the original queued JSON
+// exactly as it appeared in the active queue.
+type WebhookQuarantinedRecord struct {
+	ID            string          `json:"id"`
+	Record        json.RawMessage `json:"record"`
+	QuarantinedAt time.Time       `json:"quarantinedAt"`
+	Reason        string          `json:"reason"`
 }
 
 // WebhookSignalDedupKey is the exact idempotency identity Core applies to a
@@ -50,15 +65,20 @@ func WebhookSignalDedupKey(sig contract.NormalizedSignal) string {
 var errWebhookQueueClosed = errors.New("connector: webhook ingest queue is closed")
 
 const (
-	ingestRecordSuffix = ".json"
-	ingestTempPrefix   = ".ingest-tmp-"
+	ingestRecordSuffix  = ".json"
+	ingestTempPrefix    = ".ingest-tmp-"
+	ingestQuarantineDir = "quarantine"
 )
 
 // FileIngestQueue is a WebhookIngestQueue backed by one fsync'd file per
 // record in a dedicated local directory. Each enqueue writes a temporary file,
 // fsyncs it, atomically renames it into place, and fsyncs the directory before
-// returning. Ack removes the record file and fsyncs the directory. Reopening
-// the directory recovers every unacknowledged record.
+// returning. Ack removes the record file and fsyncs the directory. Quarantine
+// first commits an inspection envelope under quarantine/ with the same
+// temp-file, fsync, atomic-rename and directory-fsync discipline, then removes
+// the active file and fsyncs the queue directory; a crash can leave a copy in
+// both places but never in neither. Reopening the directory recovers every
+// unacknowledged active record.
 //
 // The queue is safe for concurrent goroutines in one process. It does not
 // implement cross-process exclusion: exactly one process may own a queue
@@ -89,17 +109,46 @@ func OpenFileIngestQueue(dir string) (*FileIngestQueue, error) {
 		return nil, fmt.Errorf("connector: ingest queue path %q is not a directory", dir)
 	}
 
+	seq, err := recoverIngestDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	q := &FileIngestQueue{dir: dir, seq: seq}
+
+	quarantineDir := filepath.Join(dir, ingestQuarantineDir)
+	qst, err := os.Stat(quarantineDir)
+	switch {
+	case err == nil && !qst.IsDir():
+		return nil, fmt.Errorf("connector: ingest quarantine path %q is not a directory", quarantineDir)
+	case err == nil:
+		qseq, err := recoverIngestDir(quarantineDir)
+		if err != nil {
+			return nil, err
+		}
+		if qseq > q.seq {
+			q.seq = qseq
+		}
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("connector: stat ingest quarantine directory: %w", err)
+	}
+	return q, nil
+}
+
+func recoverIngestDir(dir string) (uint64, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("connector: scan ingest queue directory: %w", err)
+		return 0, fmt.Errorf("connector: scan ingest queue directory %q: %w", dir, err)
 	}
-	q := &FileIngestQueue{dir: dir}
+	var seq uint64
 	removedTemp := false
 	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
 		name := entry.Name()
 		if strings.HasPrefix(name, ingestTempPrefix) {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("connector: remove incomplete ingest write %q: %w", name, err)
+				return 0, fmt.Errorf("connector: remove incomplete ingest write %q: %w", name, err)
 			}
 			removedTemp = true
 			continue
@@ -109,16 +158,16 @@ func OpenFileIngestQueue(dir string) (*FileIngestQueue, error) {
 			continue
 		}
 		n, err := strconv.ParseUint(id[:20], 10, 64)
-		if err == nil && n > q.seq {
-			q.seq = n
+		if err == nil && n > seq {
+			seq = n
 		}
 	}
 	if removedTemp {
 		if err := syncIngestDir(dir); err != nil {
-			return nil, fmt.Errorf("connector: fsync ingest queue cleanup: %w", err)
+			return 0, fmt.Errorf("connector: fsync ingest queue cleanup: %w", err)
 		}
 	}
-	return q, nil
+	return seq, nil
 }
 
 func ingestRecordIDFromFilename(name string) (string, bool) {
@@ -259,14 +308,19 @@ func (q *FileIngestQueue) List(ctx context.Context, limit int) ([]WebhookIngestR
 // error; an id not shaped like a queue id is rejected so a path can never be
 // smuggled into the queue directory.
 func (q *FileIngestQueue) Ack(ctx context.Context, id string) error {
-	if err := q.checkOpen(); err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !validIngestRecordID(id) {
 		return fmt.Errorf("connector: invalid ingest record id %q", id)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return errWebhookQueueClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	path := filepath.Join(q.dir, id+ingestRecordSuffix)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -274,6 +328,78 @@ func (q *FileIngestQueue) Ack(ctx context.Context, id string) error {
 	}
 	if err := syncIngestDir(q.dir); err != nil {
 		return fmt.Errorf("connector: fsync acknowledged ingest record %q: %w", id, err)
+	}
+	return nil
+}
+
+// Quarantine durably moves id out of the active queue while preserving the
+// original record and refusal reason under quarantine/. It is idempotent: a
+// missing active record means an earlier quarantine already completed (or the
+// record is otherwise gone), so there is nothing active left to remove.
+func (q *FileIngestQueue) Quarantine(ctx context.Context, id, reason string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !validIngestRecordID(id) {
+		return fmt.Errorf("connector: invalid ingest record id %q", id)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return errWebhookQueueClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	name := id + ingestRecordSuffix
+	activePath := filepath.Join(q.dir, name)
+	raw, err := os.ReadFile(activePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("connector: read ingest record %q for quarantine: %w", id, err)
+	}
+	var original json.RawMessage
+	if err := json.Unmarshal(raw, &original); err != nil {
+		return fmt.Errorf("connector: ingest record %q cannot be quarantined as JSON: %w", id, err)
+	}
+	envelope, err := json.Marshal(WebhookQuarantinedRecord{
+		ID:            id,
+		Record:        original,
+		QuarantinedAt: time.Now().UTC(),
+		Reason:        reason,
+	})
+	if err != nil {
+		return fmt.Errorf("connector: encode quarantined ingest record %q: %w", id, err)
+	}
+
+	quarantineDir := filepath.Join(q.dir, ingestQuarantineDir)
+	createdDir := false
+	if st, err := os.Stat(quarantineDir); errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(quarantineDir, 0o700); err != nil {
+			return fmt.Errorf("connector: create ingest quarantine directory: %w", err)
+		}
+		createdDir = true
+	} else if err != nil {
+		return fmt.Errorf("connector: stat ingest quarantine directory: %w", err)
+	} else if !st.IsDir() {
+		return fmt.Errorf("connector: ingest quarantine path %q is not a directory", quarantineDir)
+	}
+	if createdDir {
+		if err := syncIngestDir(q.dir); err != nil {
+			return fmt.Errorf("connector: fsync ingest quarantine directory creation: %w", err)
+		}
+	}
+	if err := writeIngestFileDurably(quarantineDir, name, envelope); err != nil {
+		return fmt.Errorf("connector: write quarantined ingest record %q: %w", id, err)
+	}
+	if err := os.Remove(activePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("connector: remove active ingest record %q after quarantine: %w", id, err)
+	}
+	if err := syncIngestDir(q.dir); err != nil {
+		return fmt.Errorf("connector: fsync ingest queue after quarantine %q: %w", id, err)
 	}
 	return nil
 }

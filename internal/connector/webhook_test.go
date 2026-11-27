@@ -8,10 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,13 +70,18 @@ func normalizeTestWebhook(ctx context.Context, _ *http.Request, body []byte) (co
 
 func newTestWebhookIngress(t *testing.T, q connector.WebhookIngestQueue, cl *connector.Client, maxBody int64) *connector.WebhookIngress {
 	t.Helper()
+	return newTestWebhookIngressWithAckBudget(t, q, cl, maxBody, 500*time.Millisecond)
+}
+
+func newTestWebhookIngressWithAckBudget(t *testing.T, q connector.WebhookIngestQueue, cl *connector.Client, maxBody int64, ackBudget time.Duration) *connector.WebhookIngress {
+	t.Helper()
 	wi, err := connector.NewWebhookIngress(connector.WebhookIngressConfig{
 		Verifier:        connector.NewHMACSHA256Verifier(webhookSecret, webhookSigHeader),
 		Normalizer:      connector.WebhookNormalizerFunc(normalizeTestWebhook),
 		Queue:           q,
 		Client:          cl,
 		MaxBodyBytes:    maxBody,
-		AckBudget:       500 * time.Millisecond,
+		AckBudget:       ackBudget,
 		DrainInterval:   10 * time.Millisecond,
 		DrainBatchSize:  10,
 		ForwardTimeout:  250 * time.Millisecond,
@@ -115,7 +122,27 @@ func queueEntryNames(t *testing.T, dir string) []string {
 	}
 	var names []string
 	for _, entry := range entries {
-		names = append(names, entry.Name())
+		if !entry.IsDir() {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
+}
+
+func quarantineEntryNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, "quarantine"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			names = append(names, entry.Name())
+		}
 	}
 	return names
 }
@@ -123,6 +150,7 @@ func queueEntryNames(t *testing.T, dir string) []string {
 type webhookCore struct {
 	mu               sync.Mutex
 	status           int
+	statusBySource   map[string]int
 	failuresBeforeOK int
 	attempts         []contract.NormalizedSignal
 	accepted         []contract.NormalizedSignal
@@ -133,7 +161,7 @@ type webhookCore struct {
 
 func newWebhookCore(t *testing.T) (*webhookCore, *connector.Client) {
 	t.Helper()
-	core := &webhookCore{seen: map[string]bool{}}
+	core := &webhookCore{statusBySource: map[string]int{}, seen: map[string]bool{}}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/ingress/signals" {
 			http.Error(w, "not found", http.StatusNotFound)
@@ -155,6 +183,9 @@ func newWebhookCore(t *testing.T) (*webhookCore, *connector.Client) {
 			core.failuresBeforeOK--
 			st = http.StatusServiceUnavailable
 		}
+		if override, ok := core.statusBySource[sig.SourceEventID]; ok {
+			st = override
+		}
 		if st >= 200 && st <= 299 {
 			core.accepted = append(core.accepted, sig)
 			key := sig.ConnectionID + "\x00" + sig.SourceEventID
@@ -174,6 +205,12 @@ func newWebhookCore(t *testing.T) (*webhookCore, *connector.Client) {
 func (c *webhookCore) setStatus(status int) {
 	c.mu.Lock()
 	c.status = status
+	c.mu.Unlock()
+}
+
+func (c *webhookCore) setStatusForSource(sourceEventID string, status int) {
+	c.mu.Lock()
+	c.statusBySource[sourceEventID] = status
 	c.mu.Unlock()
 }
 
@@ -337,6 +374,64 @@ func TestWebhookAcceptedIntoDurableQueueWithoutContactingCore(t *testing.T) {
 	}
 }
 
+type closeSignalingBody struct {
+	*io.PipeReader
+	readDone chan struct{}
+	once     sync.Once
+}
+
+func (b *closeSignalingBody) Read(p []byte) (int, error) {
+	n, err := b.PipeReader.Read(p)
+	if err != nil {
+		b.once.Do(func() { close(b.readDone) })
+	}
+	return n, err
+}
+
+func TestWebhookAckBudgetBoundsBlockedBodyRead(t *testing.T) {
+	dir := t.TempDir()
+	q := openWebhookQueue(t, dir)
+	_, cl := newWebhookCore(t)
+	wi := newTestWebhookIngressWithAckBudget(t, q, cl, 0, 100*time.Millisecond)
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	body := &closeSignalingBody{PipeReader: pr, readDone: make(chan struct{})}
+	req := httptest.NewRequest(http.MethodPost, "/webhook", body)
+	req.Body = body
+	req.Header.Set(webhookSigHeader, "sha256="+strings.Repeat("0", 64))
+	recorder := httptest.NewRecorder()
+
+	done := make(chan time.Duration, 1)
+	started := time.Now()
+	go func() {
+		wi.ServeHTTP(recorder, req)
+		done <- time.Since(started)
+	}()
+	var elapsed time.Duration
+	select {
+	case elapsed = <-done:
+	case <-time.After(300 * time.Millisecond):
+		_ = body.Close()
+		_ = pw.Close()
+		t.Fatalf("blocked body held ServeHTTP past 300ms with a 100ms ack budget")
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("blocked body answered after %s, not promptly within the 100ms ack budget", elapsed)
+	}
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("blocked body status=%d, want 503", recorder.Code)
+	}
+	if names := queueEntryNames(t, dir); len(names) != 0 {
+		t.Fatalf("blocked body persisted partial queue files %v", names)
+	}
+	select {
+	case <-body.readDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("request body reader did not exit after the ack budget expired")
+	}
+}
+
 type failingWebhookQueue struct {
 	calls atomic.Int32
 }
@@ -349,7 +444,10 @@ func (q *failingWebhookQueue) List(context.Context, int) ([]connector.WebhookIng
 	return nil, nil
 }
 func (q *failingWebhookQueue) Ack(context.Context, string) error { return nil }
-func (q *failingWebhookQueue) Close() error                      { return nil }
+func (q *failingWebhookQueue) Quarantine(context.Context, string, string) error {
+	return nil
+}
+func (q *failingWebhookQueue) Close() error { return nil }
 
 func TestWebhookPersistenceFailureReturns503(t *testing.T) {
 	q := &failingWebhookQueue{}
@@ -501,6 +599,183 @@ func TestWebhookDrainOnceRetriesTransientFailureWithinBound(t *testing.T) {
 	if names := queueEntryNames(t, dir); len(names) != 1 {
 		t.Fatalf("record removed after an unaccepted bounded retry: %v", names)
 	}
+}
+
+func TestWebhookDrainOnceQuarantinesPermanentCoreRefusalAndContinues(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			dir := t.TempDir()
+			q := openWebhookQueue(t, dir)
+			core, cl := newWebhookCore(t)
+			wi := newTestWebhookIngress(t, q, cl, 0)
+
+			first, err := q.Enqueue(context.Background(), webhookSignal("e-permanent"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.Enqueue(context.Background(), webhookSignal("e-healthy")); err != nil {
+				t.Fatal(err)
+			}
+			core.setStatusForSource("e-permanent", status)
+
+			acked, err := wi.DrainOnce(context.Background())
+			if err != nil {
+				t.Fatalf("permanent refusal wedged the drain: acked=%d err=%v", acked, err)
+			}
+			if acked != 1 {
+				t.Fatalf("acked=%d, want only the healthy record acknowledged", acked)
+			}
+			if attempts, accepted, _ := core.counts(); attempts != 2 || accepted != 1 {
+				t.Fatalf("attempts=%d accepted=%d, want one permanent refusal and one healthy acceptance", attempts, accepted)
+			}
+			accepted := core.acceptedSignals()
+			if len(accepted) != 1 || accepted[0].SourceEventID != "e-healthy" {
+				t.Fatalf("accepted signals after permanent refusal: %+v", accepted)
+			}
+			if names := queueEntryNames(t, dir); len(names) != 0 {
+				t.Fatalf("active queue still contains files after drain: %v", names)
+			}
+
+			quarantined := quarantineEntryNames(t, dir)
+			if len(quarantined) != 1 {
+				t.Fatalf("quarantine files=%v, want exactly one preserved record", quarantined)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "quarantine", quarantined[0]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(raw)
+			for _, want := range []string{first.ID, "e-permanent", fmt.Sprintf("HTTP %d", status)} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("quarantine evidence missing %q: %s", want, text)
+				}
+			}
+
+			if err := q.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened := openWebhookQueue(t, dir)
+			records, err := reopened.List(context.Background(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(records) != 0 {
+				t.Fatalf("quarantined record re-entered the active queue after reopen: %+v", records)
+			}
+			if names := quarantineEntryNames(t, dir); len(names) != 1 {
+				t.Fatalf("quarantine evidence did not survive reopen: %v", names)
+			}
+		})
+	}
+}
+
+func TestWebhookRunQuarantinesPermanentRefusalAndContinues(t *testing.T) {
+	dir := t.TempDir()
+	q := openWebhookQueue(t, dir)
+	core, cl := newWebhookCore(t)
+	wi := newTestWebhookIngress(t, q, cl, 0)
+	if _, err := q.Enqueue(context.Background(), webhookSignal("e-run-permanent")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Enqueue(context.Background(), webhookSignal("e-run-healthy")); err != nil {
+		t.Fatal(err)
+	}
+	core.setStatusForSource("e-run-permanent", http.StatusBadRequest)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wi.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("Run did not stop after cancellation")
+		}
+	}()
+
+	waitForWebhookCondition(t, 2*time.Second, "Run to quarantine the permanent refusal and drain the healthy record", func() bool {
+		_, accepted, _ := core.counts()
+		return accepted == 1 && len(queueEntryNames(t, dir)) == 0 && len(quarantineEntryNames(t, dir)) == 1
+	})
+	accepted := core.acceptedSignals()
+	if len(accepted) != 1 || accepted[0].SourceEventID != "e-run-healthy" {
+		t.Fatalf("Run accepted signals: %+v", accepted)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWebhookDrainOnceKeepsTransientFailuresActiveAndOutOfQuarantine(t *testing.T) {
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			dir := t.TempDir()
+			q := openWebhookQueue(t, dir)
+			core, cl := newWebhookCore(t)
+			core.setStatus(status)
+			wi := newTestWebhookIngress(t, q, cl, 0)
+			rec, err := q.Enqueue(context.Background(), webhookSignal("e-transient"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			acked, err := wi.DrainOnce(context.Background())
+			if err == nil || acked != 0 {
+				t.Fatalf("transient failure unexpectedly succeeded: acked=%d err=%v", acked, err)
+			}
+			if attempts, _, _ := core.counts(); attempts != 3 {
+				t.Fatalf("transient failure attempts=%d, want the configured immediate retry bound of 3", attempts)
+			}
+			records, err := q.List(context.Background(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(records) != 1 || records[0].ID != rec.ID {
+				t.Fatalf("transient record did not remain active: %+v", records)
+			}
+			if names := quarantineEntryNames(t, dir); len(names) != 0 {
+				t.Fatalf("transient failure was quarantined: %v", names)
+			}
+		})
+	}
+
+	t.Run("network_error", func(t *testing.T) {
+		dir := t.TempDir()
+		q := openWebhookQueue(t, dir)
+		var calls atomic.Int32
+		cl := connector.NewClient("http://core.invalid", webhookAuthToken, &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return nil, errors.New("forced network failure")
+		})})
+		wi := newTestWebhookIngress(t, q, cl, 0)
+		rec, err := q.Enqueue(context.Background(), webhookSignal("e-network"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		acked, err := wi.DrainOnce(context.Background())
+		if err == nil || acked != 0 {
+			t.Fatalf("network failure unexpectedly succeeded: acked=%d err=%v", acked, err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("network failure attempts=%d, want the configured immediate retry bound of 3", calls.Load())
+		}
+		records, err := q.List(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != 1 || records[0].ID != rec.ID {
+			t.Fatalf("network-failed record did not remain active: %+v", records)
+		}
+		if names := quarantineEntryNames(t, dir); len(names) != 0 {
+			t.Fatalf("network failure was quarantined: %v", names)
+		}
+	})
 }
 
 func TestWebhookDuplicateDeliveriesPreserveDedupKeyAndDrainWithoutFileLeaks(t *testing.T) {
