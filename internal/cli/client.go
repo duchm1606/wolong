@@ -139,6 +139,29 @@ func (c *apiClient) fetchView(ctx context.Context) (viewpkg.Doc, []byte, error) 
 	return doc, raw, nil
 }
 
+func (c *apiClient) fetchStats(ctx context.Context, q contract.StatsQuery) (contract.StatsResponse, []byte, error) {
+	var stats contract.StatsResponse
+	path := "/v1/stats"
+	values := url.Values{}
+	if q.ProjectID != "" {
+		values.Set("project", q.ProjectID)
+	}
+	if q.Since != 0 {
+		values.Set("since", fmt.Sprint(q.Since))
+	}
+	if q.Until != 0 {
+		values.Set("until", fmt.Sprint(q.Until))
+	}
+	if len(values) > 0 {
+		path += "?" + values.Encode()
+	}
+	raw, err := c.getJSON(ctx, path, &stats)
+	if err != nil {
+		return stats, nil, err
+	}
+	return stats, raw, nil
+}
+
 func (c *apiClient) putJSON(ctx context.Context, path string, body, out any) error {
 	status, raw, err := c.do(ctx, http.MethodPut, path, body)
 	if err != nil {

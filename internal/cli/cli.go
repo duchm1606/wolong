@@ -47,6 +47,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runWorker(args, globals, stdout, stderr)
 	case "ps":
 		return runPS(args, globals, stdout, stderr)
+	case "stats":
+		return runStats(args, globals, stdout, stderr)
 	case "top":
 		return runTop(args, globals, stdout, stderr)
 	case "tail":
@@ -122,6 +124,8 @@ Commands:
                                          never WOLONG_TOKEN); the repository must contain the commits to review
   worker --connection ID [--connection ID ...] [--adapter fake] [--fake-script LIST] [--poll-interval D] [--claim-ttl D] [--attempt-timeout D]
   ps [--json|--view]
+  stats [--project ID] [--since UNIX_MS] [--until UNIX_MS] [--json]
+                                         pilot usage, decision, review and operational telemetry
   top [--once]                           live ViewDoc dashboard driven by view_changed SSE
   tail <taskId|taskId/seatId> [--seat ID] [-f|--follow] [--json]
   config get <routing|policy|connections|identity-bindings> [--key ID]

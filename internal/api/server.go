@@ -2,8 +2,8 @@
 // ingress API and host API. The three surfaces use pairwise-disjoint
 // credentials. Operator tokens map to ledger principals (the principal kind is
 // always loaded by Core from the ledger, never trusted from a client) and are
-// accepted only on /v1/view (and /v1/view/events), /v1/decisions/*, /v1/tasks/*,
-// /v1/hosts/{id}/commands and /v1/config/*. Connector tokens are bound to the connectionIds they may
+// accepted only on /v1/view (and /v1/view/events), /v1/stats, /v1/decisions/*,
+// /v1/tasks/*, /v1/hosts/{id}/commands and /v1/config/*. Connector tokens are bound to the connectionIds they may
 // speak for and are accepted only on /v1/ingress/* and /v1/outbound/*. Host
 // tokens are bound to the hostIds they may speak for and are accepted only on
 // /v1/hosts/{id}/{heartbeat,stop-confirmations,checkpoints}. No kind of token is
@@ -17,6 +17,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -143,6 +144,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("GET /v1/view", s.operatorOnly(s.handleView))
 	mux.HandleFunc("GET /v1/view/events", s.operatorOnly(s.handleViewEvents))
+	mux.HandleFunc("GET /v1/stats", s.operatorOnly(s.handleStats))
 	mux.HandleFunc("POST /v1/decisions/{decisionId}/resolve", s.operatorOnly(s.handleResolve))
 	mux.HandleFunc("POST /v1/decisions/{decisionId}/amend", s.operatorOnly(s.handleAmend))
 	mux.HandleFunc("POST /v1/ingress/signals", s.connectorOnly(s.handleIngressSignal))
@@ -442,6 +444,45 @@ func (s *Server) handleView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, doc)
+}
+
+// ---- Stats -----------------------------------------------------------------
+
+func parseStatsQuery(r *http.Request) (contract.StatsQuery, string) {
+	values := r.URL.Query()
+	q := contract.StatsQuery{ProjectID: values.Get("project")}
+	for name, dst := range map[string]*int64{"since": &q.Since, "until": &q.Until} {
+		raw, present := values[name]
+		if !present {
+			continue
+		}
+		if len(raw) != 1 {
+			return q, "query parameter " + name + " must be given at most once"
+		}
+		n, err := strconv.ParseInt(raw[0], 10, 64)
+		if err != nil || n < 0 {
+			return q, "query parameter " + name + " must be a non-negative integer Unix millisecond value"
+		}
+		*dst = n
+	}
+	if q.Since > 0 && q.Until > 0 && q.Until <= q.Since {
+		return q, "query parameter until must be after since when both are set"
+	}
+	return q, ""
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	q, invalid := parseStatsQuery(r)
+	if invalid != "" {
+		writeError(w, http.StatusBadRequest, "invalid", "bad_stats_query", invalid, nil)
+		return
+	}
+	stats, err := s.engine.Stats(r.Context(), q)
+	if err != nil {
+		writeCoreError(w, err, nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 // ---- Decisions -------------------------------------------------------------
