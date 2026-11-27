@@ -251,3 +251,262 @@ The built-in `wolong` CLI talks directly to Core's HTTP Operator API using an in
 | `wolong decide <decisionId> --choice <id>` | Resolve an open decision from terminal (routine or high-authority break-glass) | `human` Principal AuthZ |
 | `wolong stop <task>` / `wolong drain <host>` | Request graceful stop / host drain (displays `stop_requested` until host confirms) | `human` Operator |
 | `wolong host declare-dead <host> --reason "..."` | Break-glass lease revocation on an unreachable host (`lease_revoked_unconfirmed`) | `human` Operator (audited) |
+
+---
+
+## 8. Implemented Operator Telemetry: `GET /v1/stats` and `wolong stats` (M9)
+
+> **Implementation note (M7–M9):** Sections 8–10 describe contracts implemented by the Go control plane. They are additive to the normative ViewDoc rules above and never relax their authority, evidence, or stop-state invariants.
+
+### 8.1 HTTP Query Contract
+
+`GET /v1/stats` is **Operator-only** (a connector or host credential receives `403 wrong_credential_type`). It accepts these optional query parameters:
+
+| Query parameter | Wire type | Meaning |
+|---|---|---|
+| `project` | project id string | Restrict all counts to one project; omitted means every project |
+| `since` | non-negative integer Unix milliseconds | Inclusive window start; `0` or omitted means the beginning |
+| `until` | non-negative integer Unix milliseconds | Exclusive window end; `0` or omitted means now |
+
+When both are non-zero, `until` must be greater than `since`; malformed values receive `400 bad_stats_query`. Usage is windowed by when it was recorded, tasks by creation time, decisions by opening time, review verdicts by recording time, and ledger events by event time.
+
+The response is the implemented `StatsResponse` shape:
+
+```json
+{
+  "generatedAt": 1795434482000,
+  "query": { "projectId": "proj_core_app", "since": 1795430000000, "until": 1795434482000 },
+  "usage": {
+    "records": 5,
+    "unavailableRecords": 1,
+    "inputTokens": 3400,
+    "outputTokens": 1450,
+    "cacheReadTokens": 200,
+    "cacheWriteTokens": 100,
+    "costRecords": 3,
+    "costUsd": 0.65,
+    "durationMs": 7500
+  },
+  "byProject": [],
+  "byHost": [],
+  "byDriverModel": [],
+  "decisions": {
+    "opened": 2,
+    "closed": 1,
+    "open": 1,
+    "turnaround": { "count": 1, "meanMs": 60000, "p50Ms": 60000, "maxMs": 60000 }
+  },
+  "reviews": { "reviewedTasks": 2, "firstPassTasks": 1, "remediatedTasks": 1, "firstPassRate": 0.5 },
+  "stuckLoops": 0,
+  "blocked": 1,
+  "tasks": {
+    "total": 3,
+    "byStatus": { "done": 1, "parked_blocked": 1, "active": 1 },
+    "completed": 1,
+    "completionTime": { "count": 1, "meanMs": 300000, "p50Ms": 300000, "maxMs": 300000 }
+  }
+}
+```
+
+Usage semantics are deliberately conservative: a run whose harness did not report usage increments `unavailableRecords` and contributes no numeric totals; a reported run with unknown cost is absent from `costRecords` and `costUsd`. Unknown cost is never rendered as free. `byProject`, `byHost`, and `byDriverModel` embed the same usage totals under their respective grouping keys. Decision turnaround counts only decisions closed by a human. Review statistics count a task as first-pass only when no `defects_found` verdict was recorded for it.
+
+### 8.2 CLI Contract
+
+The implemented command is:
+
+```text
+wolong stats [--project ID] [--since UNIX_MS] [--until UNIX_MS] [--json]
+```
+
+The CLI applies the same non-negative timestamp and `until > since` validation before calling `GET /v1/stats`. Without `--json`, it renders grouped usage, decision, review, and operational-health sections. With `--json`, it prints the raw `StatsResponse` JSON exactly as received. The command accepts no positional arguments and uses an Operator API token.
+
+---
+
+## 9. Implemented Config API Start-Gate Contract (M9)
+
+### 9.1 `policy.startPolicies` Schema
+
+The `policy` resource payload is the implemented `PolicyConfig` shape. Its optional `startPolicies` array says which signal kinds may start work unattended in one project, optionally narrowed to one connection:
+
+```json
+{
+  "hostQuotas": [],
+  "blastRadiusRules": [],
+  "startPolicies": [
+    {
+      "projectId": "proj_core_app",
+      "connectionId": "conn_github_core_app",
+      "autostartKinds": ["work_requested", "work_updated"],
+      "requireVerified": true
+    }
+  ]
+}
+```
+
+Field rules enforced by the implementation:
+
+- `projectId` is required.
+- `connectionId` is optional; empty means the project-wide rule. When present, the connection must already be bound and must belong to `projectId`.
+- `autostartKinds` is required and non-empty. Entries come from the closed signal-kind set: `work_requested`, `work_updated`, `check_failed`, `check_passed`, `work_closed`. Duplicates are rejected.
+- `requireVerified` is optional and fail-closed: when omitted it defaults to `true`. Only an explicit `false` lets an unverified actor autostart.
+- At most one rule may exist for the same `(projectId, connectionId)` scope. A connection-specific rule overrides the project-wide rule for that connection, even when it is narrower.
+
+### 9.2 Directional Authority and Next-Boundary Promotion
+
+A policy write uses the existing versioned Config API:
+
+```http
+PUT /v1/config/policy
+```
+
+```json
+{
+  "expectedConfigRev": 0,
+  "config": {
+    "hostQuotas": [],
+    "blastRadiusRules": [],
+    "startPolicies": []
+  },
+  "reason": "document the initial start policy"
+}
+```
+
+Core, never the caller, classifies the diff as `tighten`, `lateral`, or `loosen`. For every project whose start policy is touched:
+
+- a pure tightening requires authority in that project and may be performed by a service principal;
+- a lateral or loosening change requires a `human` principal holding `policy_loosen` in that same project; authority in one project never covers another;
+- mixed or unrankable behavior is classified as `loosen` when it may widen what may autostart.
+
+The response names `configRev`, `direction`, and `status`. A `tighten` is `"effective"` immediately. A `lateral` or `loosen` is `"accepted_next_boundary"`: validated and persisted, but not in force until the next natural boundary — opening a task, admitting a seat, or placing a task. At promotion Core revalidates the document against live state and re-checks the proposer's current authority; an invalid or unauthorized queued change is discarded with a recorded denial. Promotion is not retroactive: a task already opened keeps the authority and lease state it opened with.
+
+The CLI form is:
+
+```text
+wolong config get policy
+wolong config put policy --expected-rev N (--file PATH | --json JSON) [--reason TEXT]
+```
+
+`config get` prints `configRev`, `effectiveRev`, the effective payload, and every pending change. `config put` requires the latest accepted revision as `--expected-rev` (`0` for initial creation); a stale value is rejected as `409 Conflict`.
+
+### 9.3 Runtime Start-Gate Evaluation
+
+For a brand-new task, the deterministic start gate reads only the bound connection's project, the signal's `signalKind`, and `actor.verifiedByPlatform`. It never reads `untrustedPayload`, so text or metadata in the signal cannot grant authority.
+
+When the effective policy document governs the project (at least one `startPolicies` entry names it), that document alone decides: the connection-specific rule wins, else the project-wide rule, else nothing autostarts. Only a project with no rule in the document falls back to the legacy per-project row; when neither exists the result is `no_start_policy`. The other refusal reasons are `signal_kind_not_autostart` and `actor_not_verified`; success is `policy_allows_autostart`.
+
+A granted signal creates a task with write authority at lease epoch `1` and queues it for placement. A refused signal creates a read-only task at lease epoch `0`, parked as `parked_needs_decision`, and opens a `policy_loosen` start-gate decision whose choices are `grant_write` and `keep_read_only`. This start-gate decision is distinct from the M9 blocked escalation described below.
+
+---
+
+## 10. Implemented Host Runner Surface and Execution Loop (M7–M9)
+
+### 10.1 `wolong host-runner` and `--projects-file`
+
+`wolong host-runner` (alias `wolong runner`) runs exactly one host as its own process, potentially on another machine:
+
+```text
+wolong host-runner [--api URL] --host-id ID [--host-token TOKEN] --workspace-root DIR
+    [--repo DIR --verify-cmd CMD [--base-branch REF]] [--projects-file PATH]
+    [--runner-interval D] [--heartbeat-interval D] [--full-access-builders]
+    [--claude-bin PATH] [--codex-bin PATH] [--devin-bin PATH] [--harness-timeout D] ...
+```
+
+It authenticates only with the host credential (`--host-token` or `WOLONG_HOST_TOKEN`, never `WOLONG_TOKEN`) bound to `--host-id`, requires at least one live harness driver (`--claude-bin`, `--codex-bin`, or `--devin-bin`), and requires work configuration through `--repo` or `--projects-file`. `--repo` and `--projects-file` may be combined: file entries describe their own projects, `--repo` is the fallback repository for unlisted projects, and `--verify-cmd` is the default verification command for entries that omit `verifyCmd`. The operator first registers the remote host with `wolong host register`; the first authenticated heartbeat advertises the runner's real harness capabilities and makes it placeable.
+
+`--projects-file` is one strict JSON object mapping project ids to entries shaped as:
+
+```json
+{
+  "proj_core_app": {
+    "repoPath": "/srv/repos/core-app",
+    "baseBranch": "main",
+    "verifyCmd": "go test ./...",
+    "deliveryMode": "rebase-merge"
+  },
+  "proj_hooked_app": {
+    "repoPath": "/srv/repos/hooked-app",
+    "verifyCmd": "make verify",
+    "deliveryMode": "hook",
+    "deliveryHook": "./scripts/publish.sh"
+  }
+}
+```
+
+The file rejects unknown keys, duplicate project ids, trailing documents, an empty project id, and an empty `repoPath`. `baseBranch` and `verifyCmd` are optional per entry, but an entry without `verifyCmd` needs a default `--verify-cmd`. `deliveryMode` is opt-in and never inherited by project entries:
+
+| `deliveryMode` | Implemented behavior |
+|---|---|
+| omitted or `""` | Deliver nothing; completion is recorded exactly as before |
+| `"rebase-merge"` | Rebase the accepted commit onto the current base tip, verify the rebased commit again, then fast-forward `baseBranch` under the repository delivery lock; requires a base branch |
+| `"hook"` | Rebase onto the configured base tip (or the source repository's current HEAD when no base branch is configured), verify, then run `deliveryHook` with `sh -c` in the task worktree |
+
+`deliveryHook` is valid only with `"hook"` and receives `WOLONG_TASK_ID`, `WOLONG_PROJECT_ID`, `WOLONG_BRANCH`, `WOLONG_BASE_BRANCH`, `WOLONG_COMMIT`, and `WOLONG_LEASE_EPOCH`. A rebase conflict, post-rebase verification failure, missing worktree, dirty worktree, or hook failure is a blocked escalation rather than a silent completion.
+
+### 10.2 Host API Authentication and Routes
+
+Every `/v1/hosts/{hostId}/...` runner route requires a host credential bound to the exact `hostId` in the path. Operator and connector credentials receive `403 wrong_credential_type`; a host credential bound to another host receives `403 host_not_bound`. Core then fences lease-holder writes by home host and exact lease epoch, and read-only seat writes by the host holding the active seat. Errors use the common envelope:
+
+```json
+{
+  "error": { "kind": "conflict", "code": "fence_stale_epoch", "message": "..." }
+}
+```
+
+The implemented host-runner surface is:
+
+| Method and route | Request / response contract |
+|---|---|
+| `POST /v1/hosts/{hostId}/heartbeat` | `HostHeartbeat` (`harnesses`, `capabilities`, `heldLeases`) → `HostHeartbeatAck` (`accepted`, `serverTime`, `resumed`, `fenced`, `stopRequested`) |
+| `POST /v1/hosts/{hostId}/stop-confirmations` | `StopConfirmation` (`taskId`, `leaseEpoch`) → `recorded`, `taskId`, and `stopState` `host_confirmed_stopped` |
+| `POST /v1/hosts/{hostId}/checkpoints` | `CheckpointReport` (`taskId`, `leaseEpoch`, `wipBranch`, `nativeSessionId`, `workspacePath`, optional `detail`) → `checkpointId` |
+| `GET /v1/hosts/{hostId}/runnable` | → `tasks`: runnable write tasks and read-only scouts for this host |
+| `GET /v1/hosts/{hostId}/seats` | → `seats`: read-only seats Core placed on this host |
+| `POST /v1/hosts/{hostId}/seats/dispatch` | `SeatDispatchRequest` (`taskId`, `seatId`, `driverId`, `snapshotRef`, optional routing/review/fencing metadata) → `SeatSlot` |
+| `POST /v1/hosts/{hostId}/seats/release-read-only` | → count of released read-only slots |
+| `POST /v1/hosts/{hostId}/seats/{slotId}/release` | → release one slot by id |
+| `POST /v1/hosts/{hostId}/tasks/{taskId}/seats/{seatId}/release` | → release one task seat by seat id |
+| `POST /v1/hosts/{hostId}/seats/admit` | `SeatAdmitRequest` (`taskId`, `driverId`, `authority`) → `admitted` |
+| `POST /v1/hosts/{hostId}/lead/acquire` | `LeadAcquireRequest` (`taskId`, `leaseEpoch`) → acknowledgement |
+| `POST /v1/hosts/{hostId}/activity` | `SeatActivityRequest` (`taskId`, `seatId`, `kind`, `summary`) → acknowledgement |
+| `POST /v1/hosts/{hostId}/facts` | `CompletionFactsRequest` (`taskId`, `leaseEpoch`, `facts`) → `BlastRadiusEvaluation` |
+| `POST /v1/hosts/{hostId}/failures` | `CycleFailureRequest` (`taskId`, `leaseEpoch`, `phase`, `familyKey`, `summary`) → `escalated`, optional `decisionId` |
+| `POST /v1/hosts/{hostId}/escalations` | `EscalationRequest` (`taskId`, `leaseEpoch`, `attempts`, `summary`) → `decisionId` |
+| `POST /v1/hosts/{hostId}/complete` | `CompleteTaskRequest` (`taskId`, `leaseEpoch`, optional `delivery`) → acknowledgement |
+| `POST /v1/hosts/{hostId}/blocked` | `EscalateBlockedRequest` (`taskId`, `leaseEpoch`, `summary`, `errorExcerpt`) → `decisionId` |
+| `POST /v1/hosts/{hostId}/usage` | `RecordSeatUsageRequest` (`taskId`, `leaseEpoch`, `seatId`, `dedupKey`, token/cost/duration fields, `usageSource`) → `recorded`, optional `duplicate` |
+| `POST /v1/hosts/{hostId}/reviews` | `ReviewVerdictRequest` (`taskId`, `leaseEpoch`, `commitSha`, `seatId`, `driverId`, `model`, `verdict`, `summary`) → acknowledgement |
+| `GET /v1/hosts/{hostId}/tasks/{taskId}/reviews?epoch=N&commit=SHA` | → recorded review verdicts, readable by the task's home host only; `epoch` must be a positive integer lease epoch and `commit` must be non-empty |
+| `POST /v1/hosts/{hostId}/assumptions` | `AssumptionInput` (`taskId`, `leaseEpoch`, `dedupKey`, `text`) → `Assumption` |
+| `POST /v1/hosts/{hostId}/decisions` | `HostDecisionInput` (`taskId`, `leaseEpoch`, `dedupKey`, `summary`, `evidence`, `choices`, `defaultChoiceId`, `costOfWaiting`) → `decisionId`, `revision`, `status` |
+| `GET /v1/hosts/{hostId}/routing` | → effective `RoutingConfig` |
+| `GET /v1/hosts/{hostId}/policy` | → effective `PolicyConfig` |
+
+Seat usage reports are append-only and idempotent on `dedupKey`: a repeat answers `recorded:false` with `duplicate:true` instead of an error. `costUsd` is nullable because unknown cost is not zero cost.
+
+Operator registration is the separate human-only `POST /v1/hosts` route with `hostId`, `label`, `quotaLimit`, and `openTasksLimit`. A registered remote host starts partitioned and unplaceable until its runner's first heartbeat.
+
+### 10.3 Funnel and Remote-Seat Highlights (M7–M8)
+
+The Scout Ambiguity Funnel distinguishes internal technical assumptions from human decisions:
+
+- `POST /v1/hosts/{hostId}/assumptions` records one bounded, untrusted assumption. `leaseEpoch` is `0` for a read-only scout and the exact write epoch for a builder; `dedupKey` makes retries idempotent per `(task, leaseEpoch)`.
+- `POST /v1/hosts/{hostId}/decisions` opens a structured `needs_decision` and parks the task until a human rules. Core forces the authority tier to `routine` and purpose to `generic`; untrusted seat output cannot request authority or masquerade as a start-gate/policy decision.
+- A replayed decision `dedupKey` returns the original decision without changing it. Closed rulings (newest bounded set, oldest first) and still-open assumptions are carried in `RunnableTask.rulings` and `RunnableTask.assumptions` when a builder resumes.
+- Runnable work is explicitly typed: `kind: "scout"` is a read-only task awaiting its start-gate ruling, while `kind: "write"` is active write work held at a lease epoch.
+
+The remote-seat execution contract keeps independent review reproducible and fenced:
+
+- `SeatDispatchRequest.snapshotRef` pins the exact commit/tree the seat reviews; optional `leaseEpoch` fencing refuses a review dispatch for a lease that has already moved on.
+- `PlacedSeat` carries the task identity, home host, seat id, driver/model/thinking, lease epoch, snapshot, branch, changed files, and base commit needed by the receiving runner. Title and body remain untrusted data.
+- `POST /reviews` is accepted only from the host holding the active read-only `(taskId, seatId)` seat pinned to that `commitSha` and lease epoch. A crashed seat records no verdict and therefore never satisfies the evidence floor.
+- Read-only slots are explicitly released, and review seats run against detached checkouts/snapshots rather than the builder's mutable worktree.
+
+### 10.4 Transient Seat Failure and Blocked Escalation (M9)
+
+A transient seat failure — launch failure (`seat_launch`), harness crash/error (`seat_error`), timeout (`seat_timeout`), or a missing remote verdict — is not evidence of a defect in the work. It does not count as a failed execution cycle and records no review verdict.
+
+While retry budget remains, the runner holds the task off with exponential backoff: by default up to `3` retries, the first wait is twice the runner poll interval (the default poll interval is `2s`), the wait doubles per retry, and the default cap is `5m`. A successful seat clears its retry count.
+
+When the budget is exhausted, the runner calls `POST /v1/hosts/{hostId}/blocked` with a concise `errorExcerpt`. Before leaving the host, the excerpt is stripped of terminal escapes/control characters, credential-shaped strings are redacted, newlines are flattened, and the result is bounded to `400` runes; it includes the error and up to the last three non-empty output lines when available.
+
+Core requires a non-empty `errorExcerpt`, fences the request to the home host and exact lease epoch, releases the task's compute, opens escalation kind `blocked` (never `needs_decision`) with choices `retry_fresh` and `abort_task`, and parks the task as `parked_blocked`. A `retry_fresh` ruling resumes the task; `abort_task` ends it through the normal task-abort path.

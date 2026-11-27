@@ -345,3 +345,29 @@ Tài khoản chưa liên kết chỉ có thể cung cấp thông tin tham khảo
   1. Restart/deploy của Shared Worker Pool làm trễ inbound vượt cửa sổ retry của nhà cung cấp.
   2. Burst hay `429` từ một connection làm trễ SLO của connection khác dù đã tách hàng đợi.
   3. Cần scale nhiều replica độc lập hoặc cô lập credential ở mức process (vd: miền bảo mật khác / tổ chức thứ hai).
+
+---
+
+## 8. Khối xây dựng HTTP Webhook Ingress bền, đã triển khai (M9)
+
+### 8.1 Ranh giới từ Xác minh tới Ack bền
+
+`internal/connector` hiện có một khối xây dựng HTTP webhook ingress độc lập vendor. Một connector lắp nó từ bốn phần hẹp: `WebhookVerifier` (xác thực đúng raw body), `WebhookNormalizer` (dịch payload đã xác minh thành `NormalizedSignal` chuẩn), `WebhookIngestQueue` bền, và connector `Client` chỉ được drainer bất đồng bộ dùng. `NewHMACSHA256Verifier` là helper trung lập vendor đi kèm cho sơ đồ HMAC-SHA256 phổ biến; nó nhận hex thường hoặc hoa với prefix `sha256=` tùy chọn không phân biệt hoa thường, và so chữ ký trong thời gian hằng.
+
+`WebhookIngress.ServeHTTP` cố ý tách khỏi Core. Với một `POST`, nó:
+
+1. giới hạn raw body (mặc định `1 MiB`) và tổng công việc trong ngân sách ack (mặc định `2s`);
+2. xác minh chữ ký trên đúng byte body;
+3. normalize và validate hình dạng `NormalizedSignal` chuẩn;
+4. enqueue tín hiệu một cách bền; và
+5. chỉ sau đó trả HTTP `202` với `{"status":"accepted"}`.
+
+Đường ack không bao giờ gọi Core. Input bị từ chối không bao giờ được persist: thiếu chữ ký là `401`, chữ ký sai là `403`, body quá lớn là `413`, input sau normalize malformed là `400`, còn vượt ngân sách ack hoặc lỗi persistence bền là `503`. Nếu cancellation xảy ra sau khi record đã fsync, handler vẫn có thể trả `503`; record đã an toàn sẽ được giao sau và retry của provider được Core khử trùng.
+
+### 8.2 Hàng đợi bền và Drainer bất đồng bộ
+
+`FileIngestQueue` là implementation hàng đợi bền đi kèm: một file JSON cho mỗi record trong một thư mục cục bộ riêng. Mỗi enqueue ghi file tạm, fsync nội dung, rename nguyên tử vào vị trí cuối, rồi fsync thư mục trước khi trả về. Acknowledgement xóa file record và fsync thư mục. Mở lại queue sẽ khôi phục mọi record chưa acknowledge và loại các ghi tạm chưa hoàn chỉnh. Queue an toàn cho nhiều goroutine trong một process; đúng một process được sở hữu một thư mục queue tại một thời điểm.
+
+`WebhookIngress.Run` / `DrainOnce` là phần duy nhất nói chuyện với Core. Nó đọc record chưa acknowledge theo thứ tự cũ trước (batch mặc định `100`) và post từng signal tới `POST /v1/ingress/signals` qua connector client. Một record chỉ được acknowledge sau khi Core trả thành công, nhờ đó giữ thứ tự và giao at-least-once; lỗi forwarding để record đó và mọi record sau nó vẫn trong hàng. Một lượt drain thực hiện tối đa `3` lần thử forwarding liên tiếp cho một record (timeout mỗi lần mặc định `10s`), còn drain lỗi retry theo backoff mũ (mặc định ban đầu `200ms`, cap `5s`) và không bao giờ vĩnh viễn bỏ record. Ingress ledger của Core khử trùng retry trên `(connectionId, sourceEventId)`.
+
+Đây là khối xây dựng cho implementation connector, không phải vendor logic nằm trong Core: `wolong serve` vẫn chỉ expose ingress API chuẩn, còn connector của từng vendor tự cung cấp verifier chữ ký và normalizer quanh ranh giới bền này. Core tiếp tục không biết gì về header webhook riêng của vendor, hình dạng payload, credential hay quy tắc retry riêng.

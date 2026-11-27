@@ -345,3 +345,29 @@ An unlinked external account may supply untrusted informational context, never c
   1. Shared worker-pool restarts/deploys cause inbound latency to breach an upstream provider's retry window.
   2. Burst traffic or `429` backpressure on one connection degrades SLOs of another connection despite per-connection queues.
   3. Horizontal multi-replica scaling or process-level credential isolation (e.g., distinct security domain / second organization) is required.
+
+---
+
+## 8. Implemented Durable HTTP Webhook Ingress Building Block (M9)
+
+### 8.1 Verification-to-Durable-Ack Boundary
+
+`internal/connector` now contains a vendor-agnostic HTTP webhook ingress building block. A connector composes it from four narrow parts: a `WebhookVerifier` (authenticates the exact raw body), a `WebhookNormalizer` (translates that verified payload into canonical `NormalizedSignal`), a durable `WebhookIngestQueue`, and a connector `Client` used only by the asynchronous drainer. `NewHMACSHA256Verifier` is the included vendor-neutral helper for the common HMAC-SHA256 scheme; it accepts lowercase or uppercase hex with an optional case-insensitive `sha256=` prefix and compares signatures in constant time.
+
+`WebhookIngress.ServeHTTP` is deliberately decoupled from Core. For a `POST` it:
+
+1. bounds the raw body (default `1 MiB`) and the total ack work (default `2s`);
+2. verifies the signature over the exact body bytes;
+3. normalizes and validates the canonical `NormalizedSignal` shape;
+4. durably enqueues the signal; and
+5. only then returns HTTP `202` with `{"status":"accepted"}`.
+
+The ack path never calls Core. Rejected input is never persisted: a missing signature is `401`, an invalid signature is `403`, an oversized body is `413`, malformed normalized input is `400`, and ack-budget or durable-persistence failure is `503`. If cancellation happens after the record is already fsync'd, the handler may still answer `503`; the safely persisted record is delivered later and a provider retry is deduplicated by Core.
+
+### 8.2 Durable Queue and Asynchronous Drainer
+
+`FileIngestQueue` is the included durable queue implementation: one JSON file per record in a dedicated local directory. Each enqueue writes a temporary file, fsyncs its contents, atomically renames it into place, and fsyncs the directory before returning. Acknowledgement removes the record file and fsyncs the directory. Reopening the queue recovers every unacknowledged record and discards incomplete temporary writes. The queue is safe for concurrent goroutines in one process; exactly one process may own a queue directory at a time.
+
+`WebhookIngress.Run` / `DrainOnce` is the only part that talks to Core. It reads unacknowledged records oldest-first (default batch `100`) and posts each signal to `POST /v1/ingress/signals` through the connector client. A queue record is acknowledged only after Core returns success, preserving order and at-least-once delivery; forwarding failure leaves that record and every later record queued. One drain makes at most `3` immediate forwarding attempts per record (default per-attempt timeout `10s`), while failed drains retry with exponential backoff (default initial `200ms`, capped at `5s`) and never permanently drop a record. Core's ingress ledger deduplicates retries on `(connectionId, sourceEventId)`.
+
+This is a building block for connector implementations, not vendor logic inside Core: `wolong serve` still exposes only the canonical ingress API, while a vendor connector supplies its own signature verifier and normalizer around this durable boundary. Core continues to know nothing about vendor-specific webhook headers, payload shapes, credentials, or retry rules.

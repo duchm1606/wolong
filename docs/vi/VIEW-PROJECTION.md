@@ -251,3 +251,262 @@ CLI `wolong` dựng sẵn nói chuyện trực tiếp với HTTP Operator API c�
 | `wolong decide <decisionId> --choice <id>` | Chốt quyết định đang mở từ terminal (thường hoặc thẩm quyền cao break-glass) | `human` Principal AuthZ |
 | `wolong stop <task>` / `wolong drain <host>` | Yêu cầu dừng / rút tải host (hiển thị `stop_requested` tới khi host xác nhận) | `human` Operator |
 | `wolong host declare-dead <host> --reason "..."` | Thu hồi lease break-glass trên host mất liên lạc (`lease_revoked_unconfirmed`) | `human` Operator (ghi audit) |
+
+---
+
+## 8. Telemetry Vận hành Đã triển khai: `GET /v1/stats` và `wolong stats` (M9)
+
+> **Ghi chú triển khai (M7–M9):** Các mục 8–10 mô tả contract đang được control plane Go hiện thực. Chúng chỉ bổ sung cho các quy tắc ViewDoc chuẩn mực phía trên, không nới bất kỳ bất biến nào về thẩm quyền, bằng chứng hay trạng thái dừng.
+
+### 8.1 Contract Truy vấn HTTP
+
+`GET /v1/stats` là route **chỉ dành cho Operator** (credential connector hoặc host nhận `403 wrong_credential_type`). Route nhận các query parameter tùy chọn:
+
+| Query parameter | Kiểu trên wire | Ý nghĩa |
+|---|---|---|
+| `project` | chuỗi project id | Giới hạn mọi bộ đếm trong một project; bỏ trống nghĩa là mọi project |
+| `since` | số nguyên không âm, Unix milliseconds | Mốc bắt đầu cửa sổ, tính cả biên; `0` hoặc bỏ trống nghĩa là từ đầu |
+| `until` | số nguyên không âm, Unix milliseconds | Mốc kết thúc cửa sổ, không tính biên; `0` hoặc bỏ trống nghĩa là đến hiện tại |
+
+Khi cả hai khác không, `until` phải lớn hơn `since`; giá trị sai nhận `400 bad_stats_query`. Usage được lọc theo thời điểm ghi nhận, task theo thời điểm tạo, decision theo thời điểm mở, verdict review theo thời điểm ghi nhận và sự kiện ledger theo thời điểm xảy ra.
+
+Response là hình dạng `StatsResponse` đã triển khai:
+
+```json
+{
+  "generatedAt": 1795434482000,
+  "query": { "projectId": "proj_core_app", "since": 1795430000000, "until": 1795434482000 },
+  "usage": {
+    "records": 5,
+    "unavailableRecords": 1,
+    "inputTokens": 3400,
+    "outputTokens": 1450,
+    "cacheReadTokens": 200,
+    "cacheWriteTokens": 100,
+    "costRecords": 3,
+    "costUsd": 0.65,
+    "durationMs": 7500
+  },
+  "byProject": [],
+  "byHost": [],
+  "byDriverModel": [],
+  "decisions": {
+    "opened": 2,
+    "closed": 1,
+    "open": 1,
+    "turnaround": { "count": 1, "meanMs": 60000, "p50Ms": 60000, "maxMs": 60000 }
+  },
+  "reviews": { "reviewedTasks": 2, "firstPassTasks": 1, "remediatedTasks": 1, "firstPassRate": 0.5 },
+  "stuckLoops": 0,
+  "blocked": 1,
+  "tasks": {
+    "total": 3,
+    "byStatus": { "done": 1, "parked_blocked": 1, "active": 1 },
+    "completed": 1,
+    "completionTime": { "count": 1, "meanMs": 300000, "p50Ms": 300000, "maxMs": 300000 }
+  }
+}
+```
+
+Ngữ nghĩa usage cố ý conservative: một lượt chạy mà harness không báo usage sẽ tăng `unavailableRecords` và không cộng vào bất kỳ tổng số nào; một lượt có báo usage nhưng không biết chi phí sẽ không nằm trong `costRecords` hay `costUsd`. Chi phí chưa biết tuyệt đối không được hiển thị như miễn phí. `byProject`, `byHost` và `byDriverModel` nhúng cùng các tổng usage đó dưới khóa nhóm tương ứng. Turnaround của decision chỉ tính các decision do con người đóng. Thống kê review chỉ coi một task là first-pass khi chưa từng có verdict `defects_found` nào cho task đó.
+
+### 8.2 Contract CLI
+
+Lệnh đã triển khai là:
+
+```text
+wolong stats [--project ID] [--since UNIX_MS] [--until UNIX_MS] [--json]
+```
+
+CLI áp cùng kiểm tra timestamp không âm và `until > since` trước khi gọi `GET /v1/stats`. Không có `--json`, nó vẽ các nhóm usage, decision, review và sức khỏe vận hành. Có `--json`, nó in nguyên văn JSON `StatsResponse` nhận được. Lệnh không nhận positional argument và dùng token Operator API.
+
+---
+
+## 9. Contract Start-Gate qua Config API Đã triển khai (M9)
+
+### 9.1 Schema `policy.startPolicies`
+
+Payload của resource `policy` là hình dạng `PolicyConfig` đã triển khai. Mảng tùy chọn `startPolicies` cho biết loại signal nào được tự khởi động công việc trong một project, có thể thu hẹp còn một connection:
+
+```json
+{
+  "hostQuotas": [],
+  "blastRadiusRules": [],
+  "startPolicies": [
+    {
+      "projectId": "proj_core_app",
+      "connectionId": "conn_github_core_app",
+      "autostartKinds": ["work_requested", "work_updated"],
+      "requireVerified": true
+    }
+  ]
+}
+```
+
+Các quy tắc trường do implementation cưỡng chế:
+
+- `projectId` là bắt buộc.
+- `connectionId` là tùy chọn; rỗng nghĩa là rule toàn project. Khi có, connection phải đã được bind và phải thuộc `projectId`.
+- `autostartKinds` là bắt buộc và không rỗng. Mỗi phần tử thuộc tập signal kind đóng: `work_requested`, `work_updated`, `check_failed`, `check_passed`, `work_closed`. Trùng phần tử bị từ chối.
+- `requireVerified` là tùy chọn và fail-closed: khi bỏ trống nó mặc định `true`. Chỉ giá trị `false` tường minh mới cho actor chưa xác minh tự khởi động.
+- Mỗi scope `(projectId, connectionId)` chỉ có tối đa một rule. Rule theo connection cụ thể ghi đè rule toàn project cho connection đó, kể cả khi nó chặt hơn.
+
+### 9.2 Thẩm quyền theo Hướng và Promotion ở Ranh giới Kế tiếp
+
+Ghi policy dùng Config API có phiên bản sẵn:
+
+```http
+PUT /v1/config/policy
+```
+
+```json
+{
+  "expectedConfigRev": 0,
+  "config": {
+    "hostQuotas": [],
+    "blastRadiusRules": [],
+    "startPolicies": []
+  },
+  "reason": "document the initial start policy"
+}
+```
+
+Chính Core, không phải caller, phân loại diff thành `tighten`, `lateral` hoặc `loosen`. Với mọi project có start policy bị chạm tới:
+
+- một thay đổi thuần siết chặt chỉ cần có authority trong project đó và service principal cũng có thể thực hiện;
+- một thay đổi lateral hoặc loosen đòi hỏi principal `human` có `policy_loosen` trong chính project đó; authority ở một project không bao giờ bao trùm project khác;
+- hành vi hỗn hợp hoặc không xếp hạng được sẽ được phân loại `loosen` khi nó có thể làm rộng điều được autostart.
+
+Response nêu `configRev`, `direction` và `status`. Một `tighten` có hiệu lực ngay với `"effective"`. Một `lateral` hoặc `loosen` là `"accepted_next_boundary"`: đã được kiểm tra và lưu, nhưng chưa có hiệu lực tới ranh giới tự nhiên kế tiếp — mở một task, nhận một seat, hoặc xếp một task. Khi promotion, Core kiểm tra lại tài liệu với trạng thái sống và kiểm tra lại authority hiện tại của người đề xuất; thay đổi xếp hàng không còn hợp lệ hoặc không còn quyền bị hủy kèm denial đã ghi sổ. Promotion không hồi tố: một task đã mở giữ nguyên authority và trạng thái lease lúc nó mở.
+
+Dạng CLI là:
+
+```text
+wolong config get policy
+wolong config put policy --expected-rev N (--file PATH | --json JSON) [--reason TEXT]
+```
+
+`config get` in `configRev`, `effectiveRev`, payload đang có hiệu lực và mọi thay đổi đang chờ. `config put` bắt buộc revision mới nhất đã chấp nhận qua `--expected-rev` (`0` khi tạo lần đầu); giá trị cũ bị từ chối bằng `409 Conflict`.
+
+### 9.3 Đánh giá Start-Gate khi Chạy
+
+Với một task hoàn toàn mới, start gate xác định chỉ đọc project của connection đã bind, `signalKind` của signal và `actor.verifiedByPlatform`. Nó không bao giờ đọc `untrustedPayload`, nên text hay metadata trong signal không thể cấp authority.
+
+Khi tài liệu policy hiệu lực quản trị project đó (ít nhất một entry `startPolicies` nhắc tới project), chỉ tài liệu đó quyết định: rule theo connection thắng, nếu không có thì dùng rule toàn project, nếu cả hai đều không có thì không autostart. Chỉ project không có rule nào trong tài liệu mới rơi về hàng legacy theo project; khi cả hai đều vắng mặt, kết quả là `no_start_policy`. Các lý do từ chối khác là `signal_kind_not_autostart` và `actor_not_verified`; thành công là `policy_allows_autostart`.
+
+Signal được cấp quyền tạo task có write authority ở lease epoch `1` và xếp task vào hàng chờ placement. Signal bị từ chối tạo task chỉ đọc ở lease epoch `0`, parked dạng `parked_needs_decision`, và mở decision start-gate tầng `policy_loosen` với các lựa chọn `grant_write` và `keep_read_only`. Decision start-gate này khác với escalation blocked của M9 mô tả bên dưới.
+
+---
+
+## 10. Bề mặt Host Runner và Vòng Thực thi Đã triển khai (M7–M9)
+
+### 10.1 `wolong host-runner` và `--projects-file`
+
+`wolong host-runner` (alias `wolong runner`) chạy đúng một host trong một process riêng, có thể trên một máy khác:
+
+```text
+wolong host-runner [--api URL] --host-id ID [--host-token TOKEN] --workspace-root DIR
+    [--repo DIR --verify-cmd CMD [--base-branch REF]] [--projects-file PATH]
+    [--runner-interval D] [--heartbeat-interval D] [--full-access-builders]
+    [--claude-bin PATH] [--codex-bin PATH] [--devin-bin PATH] [--harness-timeout D] ...
+```
+
+Nó chỉ xác thực bằng host credential (`--host-token` hoặc `WOLONG_HOST_TOKEN`, không bao giờ `WOLONG_TOKEN`) gắn với `--host-id`, yêu cầu ít nhất một live harness driver (`--claude-bin`, `--codex-bin` hoặc `--devin-bin`), và yêu cầu cấu hình công việc qua `--repo` hoặc `--projects-file`. Có thể dùng đồng thời `--repo` và `--projects-file`: các entry trong file mô tả project riêng của chúng, `--repo` là repository fallback cho project không được liệt kê, còn `--verify-cmd` là lệnh verification mặc định cho entry bỏ trống `verifyCmd`. Operator đăng ký host từ xa trước bằng `wolong host register`; heartbeat đầu tiên có xác thực sẽ quảng bá capability harness thật của runner và làm host có thể nhận việc.
+
+`--projects-file` là đúng một object JSON chặt, ánh xạ project id tới entry có dạng:
+
+```json
+{
+  "proj_core_app": {
+    "repoPath": "/srv/repos/core-app",
+    "baseBranch": "main",
+    "verifyCmd": "go test ./...",
+    "deliveryMode": "rebase-merge"
+  },
+  "proj_hooked_app": {
+    "repoPath": "/srv/repos/hooked-app",
+    "verifyCmd": "make verify",
+    "deliveryMode": "hook",
+    "deliveryHook": "./scripts/publish.sh"
+  }
+}
+```
+
+File từ chối key lạ, project id trùng, document thừa phía sau, project id rỗng và `repoPath` rỗng. `baseBranch` và `verifyCmd` là tùy chọn trong từng entry, nhưng entry không có `verifyCmd` cần mặc định `--verify-cmd`. `deliveryMode` là opt-in và không bao giờ được kế thừa bởi các project entry:
+
+| `deliveryMode` | Hành vi đã triển khai |
+|---|---|
+| bỏ trống hoặc `""` | Không giao gì; completion được ghi đúng như trước |
+| `"rebase-merge"` | Rebase commit đã nghiệm thu lên tip base hiện tại, verify lại commit sau rebase, rồi fast-forward `baseBranch` dưới delivery lock của repository; yêu cầu base branch |
+| `"hook"` | Rebase lên tip base đã cấu hình (hoặc HEAD hiện tại của repository nguồn nếu không có base branch), verify, rồi chạy `deliveryHook` bằng `sh -c` trong worktree của task |
+
+`deliveryHook` chỉ hợp lệ với `"hook"` và nhận `WOLONG_TASK_ID`, `WOLONG_PROJECT_ID`, `WOLONG_BRANCH`, `WOLONG_BASE_BRANCH`, `WOLONG_COMMIT`, `WOLONG_LEASE_EPOCH`. Xung đột rebase, verification sau rebase thất bại, mất worktree, worktree bẩn hoặc hook lỗi đều trở thành blocked escalation chứ không phải completion âm thầm.
+
+### 10.2 Xác thực Host API và Các Route
+
+Mọi route runner `/v1/hosts/{hostId}/...` yêu cầu host credential gắn đúng với `hostId` trong path. Credential Operator và connector nhận `403 wrong_credential_type`; host credential gắn với host khác nhận `403 host_not_bound`. Sau đó Core fence các ghi của lease-holder theo home host và đúng lease epoch, và các ghi của read-only seat theo host đang giữ seat hoạt động. Lỗi dùng envelope chung:
+
+```json
+{
+  "error": { "kind": "conflict", "code": "fence_stale_epoch", "message": "..." }
+}
+```
+
+Bề mặt host-runner đã triển khai gồm:
+
+| Method và route | Contract request / response |
+|---|---|
+| `POST /v1/hosts/{hostId}/heartbeat` | `HostHeartbeat` (`harnesses`, `capabilities`, `heldLeases`) → `HostHeartbeatAck` (`accepted`, `serverTime`, `resumed`, `fenced`, `stopRequested`) |
+| `POST /v1/hosts/{hostId}/stop-confirmations` | `StopConfirmation` (`taskId`, `leaseEpoch`) → `recorded`, `taskId`, và `stopState` `host_confirmed_stopped` |
+| `POST /v1/hosts/{hostId}/checkpoints` | `CheckpointReport` (`taskId`, `leaseEpoch`, `wipBranch`, `nativeSessionId`, `workspacePath`, `detail` tùy chọn) → `checkpointId` |
+| `GET /v1/hosts/{hostId}/runnable` | → `tasks`: các write task runnable và scout chỉ đọc của host này |
+| `GET /v1/hosts/{hostId}/seats` | → `seats`: các seat chỉ đọc mà Core đặt lên host này |
+| `POST /v1/hosts/{hostId}/seats/dispatch` | `SeatDispatchRequest` (`taskId`, `seatId`, `driverId`, `snapshotRef`, metadata routing/review/fencing tùy chọn) → `SeatSlot` |
+| `POST /v1/hosts/{hostId}/seats/release-read-only` | → số slot chỉ đọc đã nhả |
+| `POST /v1/hosts/{hostId}/seats/{slotId}/release` | → nhả một slot theo id |
+| `POST /v1/hosts/{hostId}/tasks/{taskId}/seats/{seatId}/release` | → nhả một seat của task theo seat id |
+| `POST /v1/hosts/{hostId}/seats/admit` | `SeatAdmitRequest` (`taskId`, `driverId`, `authority`) → `admitted` |
+| `POST /v1/hosts/{hostId}/lead/acquire` | `LeadAcquireRequest` (`taskId`, `leaseEpoch`) → acknowledgement |
+| `POST /v1/hosts/{hostId}/activity` | `SeatActivityRequest` (`taskId`, `seatId`, `kind`, `summary`) → acknowledgement |
+| `POST /v1/hosts/{hostId}/facts` | `CompletionFactsRequest` (`taskId`, `leaseEpoch`, `facts`) → `BlastRadiusEvaluation` |
+| `POST /v1/hosts/{hostId}/failures` | `CycleFailureRequest` (`taskId`, `leaseEpoch`, `phase`, `familyKey`, `summary`) → `escalated`, `decisionId` tùy chọn |
+| `POST /v1/hosts/{hostId}/escalations` | `EscalationRequest` (`taskId`, `leaseEpoch`, `attempts`, `summary`) → `decisionId` |
+| `POST /v1/hosts/{hostId}/complete` | `CompleteTaskRequest` (`taskId`, `leaseEpoch`, `delivery` tùy chọn) → acknowledgement |
+| `POST /v1/hosts/{hostId}/blocked` | `EscalateBlockedRequest` (`taskId`, `leaseEpoch`, `summary`, `errorExcerpt`) → `decisionId` |
+| `POST /v1/hosts/{hostId}/usage` | `RecordSeatUsageRequest` (`taskId`, `leaseEpoch`, `seatId`, `dedupKey`, các trường token/cost/duration, `usageSource`) → `recorded`, `duplicate` tùy chọn |
+| `POST /v1/hosts/{hostId}/reviews` | `ReviewVerdictRequest` (`taskId`, `leaseEpoch`, `commitSha`, `seatId`, `driverId`, `model`, `verdict`, `summary`) → acknowledgement |
+| `GET /v1/hosts/{hostId}/tasks/{taskId}/reviews?epoch=N&commit=SHA` | → các verdict review đã ghi, chỉ home host của task đọc được; `epoch` phải là lease epoch nguyên dương và `commit` không được rỗng |
+| `POST /v1/hosts/{hostId}/assumptions` | `AssumptionInput` (`taskId`, `leaseEpoch`, `dedupKey`, `text`) → `Assumption` |
+| `POST /v1/hosts/{hostId}/decisions` | `HostDecisionInput` (`taskId`, `leaseEpoch`, `dedupKey`, `summary`, `evidence`, `choices`, `defaultChoiceId`, `costOfWaiting`) → `decisionId`, `revision`, `status` |
+| `GET /v1/hosts/{hostId}/routing` | → `RoutingConfig` đang hiệu lực |
+| `GET /v1/hosts/{hostId}/policy` | → `PolicyConfig` đang hiệu lực |
+
+Usage report của seat là append-only và idempotent trên `dedupKey`: một lần lặp trả `recorded:false` với `duplicate:true` thay vì lỗi. `costUsd` nullable vì chi phí chưa biết không phải chi phí bằng không.
+
+Đăng ký host là route riêng `POST /v1/hosts` chỉ cho human operator, với `hostId`, `label`, `quotaLimit` và `openTasksLimit`. Một remote host vừa đăng ký bắt đầu ở trạng thái partitioned và chưa thể nhận việc tới khi heartbeat đầu tiên của runner tới.
+
+### 10.3 Điểm chính Funnel và Remote-Seat (M7–M8)
+
+Scout Ambiguity Funnel tách assumption kỹ thuật nội bộ khỏi decision của con người:
+
+- `POST /v1/hosts/{hostId}/assumptions` ghi một assumption untrusted có giới hạn. `leaseEpoch` là `0` cho scout chỉ đọc và là đúng write epoch cho builder; `dedupKey` làm retry idempotent theo `(task, leaseEpoch)`.
+- `POST /v1/hosts/{hostId}/decisions` mở một `needs_decision` có cấu trúc và park task tới khi con người phán quyết. Core ép authority tier thành `routine` và purpose thành `generic`; output untrusted của seat không thể xin authority hay giả dạng decision start-gate/policy.
+- Một `dedupKey` decision phát lại trả về decision gốc mà không thay đổi nó. Các ruling đã đóng (tập mới nhất có giới hạn, xếp cũ trước) và các assumption còn mở được mang trong `RunnableTask.rulings` và `RunnableTask.assumptions` khi builder chạy lại.
+- Runnable work được phân loại tường minh: `kind: "scout"` là task chỉ đọc đang chờ phán quyết start-gate, còn `kind: "write"` là công việc ghi đang active ở một lease epoch.
+
+Contract remote-seat giữ việc review độc lập có thể tái hiện và được fence:
+
+- `SeatDispatchRequest.snapshotRef` ghim đúng commit/tree mà seat review; fencing `leaseEpoch` tùy chọn từ chối dispatch review cho một lease đã chuyển tiếp.
+- `PlacedSeat` mang danh tính task, home host, seat id, driver/model/thinking, lease epoch, snapshot, branch, changed files và base commit mà runner nhận cần. Title và body vẫn là dữ liệu untrusted.
+- `POST /reviews` chỉ được chấp nhận từ host đang giữ seat chỉ đọc active `(taskId, seatId)` ghim đúng `commitSha` và lease epoch đó. Seat crash không ghi verdict và vì vậy không bao giờ làm đạt evidence floor.
+- Slot chỉ đọc được nhả tường minh, và review seat chạy trên checkout/snapshot tách rời thay vì worktree mutable của builder.
+
+### 10.4 Lỗi Seat Tạm thời và Blocked Escalation (M9)
+
+Một lỗi seat tạm thời — không launch được (`seat_launch`), harness crash/error (`seat_error`), timeout (`seat_timeout`), hoặc thiếu verdict từ xa — không phải bằng chứng về lỗi trong công việc. Nó không tính là execution cycle thất bại và không ghi verdict review.
+
+Khi còn ngân sách retry, runner giữ task chờ theo backoff mũ: mặc định tối đa `3` lần retry, lần chờ đầu bằng hai lần poll interval của runner (poll interval mặc định là `2s`), thời gian chờ nhân đôi mỗi lần retry, và cap mặc định là `5m`. Một seat thành công sẽ xóa số lần retry của nó.
+
+Khi ngân sách cạn, runner gọi `POST /v1/hosts/{hostId}/blocked` với `errorExcerpt` súc tích. Trước khi rời host, excerpt được loại escape terminal/ký tự điều khiển, các chuỗi có dạng credential bị che, newline được làm phẳng, và kết quả giới hạn `400` rune; nó gồm lỗi và tối đa ba dòng output không rỗng cuối cùng khi có.
+
+Core yêu cầu `errorExcerpt` không rỗng, fence request theo home host và đúng lease epoch, nhả compute của task, mở escalation kind `blocked` (không bao giờ `needs_decision`) với các lựa chọn `retry_fresh` và `abort_task`, rồi park task ở `parked_blocked`. Phán quyết `retry_fresh` đưa task chạy lại; `abort_task` kết thúc nó qua đường abort task thông thường.
