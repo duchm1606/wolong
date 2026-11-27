@@ -71,7 +71,7 @@ func TestStubIsUnchangedAndLiveNeverClaimsMoreThanItEnforces(t *testing.T) {
 }
 
 func TestArgvPerAuthorityTier(t *testing.T) {
-	base := []string{"-p", "--output-format", "text", "--permission-prompts", "none", "--setting-sources", "user"}
+	base := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--setting-sources", "user"}
 	cases := []struct {
 		name string
 		spec harness.SeatSpec

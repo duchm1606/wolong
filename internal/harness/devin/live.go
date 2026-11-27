@@ -247,6 +247,10 @@ type Session struct {
 	turnDone  chan struct{} // closed when the prompt turn has a result (or the connection died)
 	done      chan struct{} // closed when the session is over
 	promptCh  chan promptResult
+
+	usageUpdates  usageFigures
+	usageFinal    usageFigures
+	usageFinalSet bool
 }
 
 type promptResult struct {
@@ -255,6 +259,7 @@ type promptResult struct {
 }
 
 var _ harness.Session = (*Session)(nil)
+var _ harness.UsageReporter = (*Session)(nil)
 
 // SessionID is the agent's native ACP session id ("" until created).
 func (s *Session) SessionID() string {
@@ -474,6 +479,7 @@ func (s *Session) setup(ctx context.Context, dir, thinking, prompt string) error
 			s.promptCh <- promptResult{err: err}
 			return
 		}
+		s.observeFinalUsage(raw)
 		var r struct {
 			StopReason string `json:"stopReason"`
 		}
@@ -652,6 +658,7 @@ func (s *Session) notify(method string, params json.RawMessage) {
 	if sid := s.SessionID(); sid != "" && u.SessionID != sid {
 		return
 	}
+	s.observeUsageUpdate(params)
 	switch u.Update.Kind {
 	case "current_mode_update", "mode_update":
 		mode := u.Update.CurrentModeID

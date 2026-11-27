@@ -122,7 +122,7 @@ func (l *Live) args(spec harness.SeatSpec) ([]string, error) {
 	// --setting-sources user: the seat runs inside an untrusted repository, so its
 	// .claude/settings*.json (hooks, env, permission rules, MCP) must never load;
 	// only the operator's own user settings do.
-	a := []string{"-p", "--output-format", "text", "--permission-prompts", "none", "--setting-sources", "user"}
+	a := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--setting-sources", "user"}
 	model := spec.Model
 	if model == "" {
 		model = l.cfg.DefaultModel
@@ -193,6 +193,22 @@ func (l *Live) args(spec harness.SeatSpec) ([]string, error) {
 	return append(a, l.cfg.ExtraArgs...), nil
 }
 
+// liveSession is a claude process whose raw stream-json is translated back to
+// the plain assistant text Session.Output has always carried, with the run's
+// reported usage retained beside it.
+type liveSession struct {
+	*proc.Session
+}
+
+var _ harness.Session = (*liveSession)(nil)
+var _ harness.UsageReporter = (*liveSession)(nil)
+
+// Output implements harness.Session.
+func (s *liveSession) Output() string { return claudeText(s.Session.Output()) }
+
+// Usage implements harness.UsageReporter.
+func (s *liveSession) Usage() harness.Usage { return claudeUsage(s.Session.Output()) }
+
 // Launch implements harness.Driver. It re-checks the ceiling itself (the
 // Registry also does) so a direct caller cannot skip it. ctx governs the
 // process: when it ends the whole process tree is killed.
@@ -228,5 +244,5 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 	if err != nil {
 		return harness.Seat{}, fmt.Errorf("claude live: %w", err)
 	}
-	return harness.Seat{SeatID: spec.SeatID, Driver: ID, Session: sess}, nil
+	return harness.Seat{SeatID: spec.SeatID, Driver: ID, Session: &liveSession{Session: sess}}, nil
 }

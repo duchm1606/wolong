@@ -168,6 +168,18 @@ func runFakeACP() {
 			update("some-other-session", map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "WRONG SESSION"}})
 			update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Hello "}})
 			update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read   main.go"})
+			if has("usage_updates") {
+				update("some-other-session", map[string]any{"sessionUpdate": "usage_update", "usage": map[string]any{"inputTokens": 999, "outputTokens": 999}})
+				update(sid, map[string]any{"sessionUpdate": "usage_update", "usage": map[string]any{"inputTokens": 10, "outputTokens": 5, "cachedTokens": 7, "cacheWriteTokens": 2, "costUsd": 0.01, "model": "swe-test"}})
+				update(sid, map[string]any{"sessionUpdate": "usage_update", "tokenUsage": map[string]any{"input_tokens": 5, "output_tokens": 4, "cache_read_input_tokens": 4, "cache_creation_input_tokens": 3, "cost_usd": 0.02}})
+			}
+			if has("usage_snapshots") {
+				update(sid, map[string]any{"sessionUpdate": "usage_update", "tokenUsage": map[string]any{"total": map[string]any{"inputTokens": 20, "outputTokens": 8, "cacheReadTokens": 12, "cacheWriteTokens": 4}}})
+				update(sid, map[string]any{"sessionUpdate": "usage_update", "tokenUsage": map[string]any{"total": map[string]any{"inputTokens": 31, "outputTokens": 14, "cacheReadTokens": 20, "cacheWriteTokens": 6}}})
+			}
+			if has("usage_cost_object") {
+				update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 53000, "size": 200000, "cost": map[string]any{"amount": 0.045, "currency": "USD"}})
+			}
 			if has("permission") {
 				send(map[string]any{"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": map[string]any{
 					"sessionId": sid, "toolCall": map[string]any{"toolCallId": "t2", "title": "Edit main.go"},
@@ -215,7 +227,20 @@ func runFakeACP() {
 			if has("nostop") {
 				reply(m.ID, map[string]any{})
 			} else {
-				reply(m.ID, map[string]any{"stopReason": stop})
+				res := map[string]any{"stopReason": stop}
+				if has("usage_result") {
+					res["usage"] = map[string]any{"inputTokens": 100, "outputTokens": 50, "cachedReadTokens": 80, "cachedWriteTokens": 20, "costUsd": 0.5, "model": "final-model"}
+				}
+				if has("usage_result_no_cost") {
+					res["usage"] = map[string]any{"totalTokens": 18, "inputTokens": 12, "outputTokens": 6, "thoughtTokens": 2, "cachedReadTokens": 9, "cachedWriteTokens": 4}
+				}
+				if has("usage_zero_cost") {
+					res["usage"] = map[string]any{"inputTokens": 12, "outputTokens": 6, "costUsd": 0}
+				}
+				if has("usage_invalid") {
+					res["usage"] = map[string]any{"inputTokens": -12, "outputTokens": 6, "cachedTokens": -9, "cacheWriteTokens": 4, "costUsd": json.RawMessage("1e999"), "model": "invalid-cost-model"}
+				}
+				reply(m.ID, res)
 			}
 			if has("linger") {
 				time.Sleep(10 * time.Minute) // ignores stdin EOF

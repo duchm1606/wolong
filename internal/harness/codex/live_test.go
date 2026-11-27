@@ -122,16 +122,16 @@ func TestArgvPerAuthorityTier(t *testing.T) {
 		want []string
 	}{
 		{"unconstrained is workspace-write on the workdir", harness.Authority{},
-			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w, "-c", wr(w), "-o", lastMsg, "-"}},
+			[]string{"exec", "--color", "never", "--json", "-s", "workspace-write", "-C", w, "-c", wr(w), "-o", lastMsg, "-"}},
 		{"read only", harness.Authority{ReadOnly: true},
-			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
+			[]string{"exec", "--color", "never", "--json", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
 		{"read only wins over a write scope", harness.Authority{ReadOnly: true, WriteScope: []string{"src"}},
-			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
+			[]string{"exec", "--color", "never", "--json", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
 		{"one-dir write scope", harness.Authority{WriteScope: []string{"src"}},
-			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "-c", wr(w + "/src"),
+			[]string{"exec", "--color", "never", "--json", "-s", "workspace-write", "-C", w + "/src", "-c", wr(w + "/src"),
 				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-o", lastMsg, "-"}},
 		{"multi-dir write scope, duplicates folded", harness.Authority{WriteScope: []string{"src", "docs/api", w + "/src"}},
-			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "--add-dir", w + "/docs/api", "-c", wr(w+"/src", w+"/docs/api"),
+			[]string{"exec", "--color", "never", "--json", "-s", "workspace-write", "-C", w + "/src", "--add-dir", w + "/docs/api", "-c", wr(w+"/src", w+"/docs/api"),
 				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-o", lastMsg, "-"}},
 	}
 	for _, tc := range cases {
@@ -213,7 +213,7 @@ func TestModelProfileProviderAndConfigOverrides(t *testing.T) {
 		c.ExtraArgs = []string{"--skip-git-repo-check"}
 	})
 	launch(t, d, harness.SeatSpec{Workdir: w})
-	want := []string{"exec", "--color", "never", "-s", "workspace-write", "-C", w, "-c", wr(w),
+	want := []string{"exec", "--color", "never", "--json", "-s", "workspace-write", "-C", w, "-c", wr(w),
 		"-m", "deepseek-chat", "-p", "wolong", "-c", "model_provider=deepseek",
 		"-c", "model_providers.deepseek.base_url=https://api.deepseek.com/v1",
 		"-c", "model_providers.deepseek.env_key=DEEPSEEK_API_KEY",
@@ -583,13 +583,13 @@ func TestUnrestrictedWriteAppliesOnlyToAnUnconstrainedSeat(t *testing.T) {
 		want []string
 	}{
 		{"unconstrained gets no sandbox", harness.Authority{},
-			[]string{"exec", "--color", "never", "-s", "danger-full-access", "-C", w, "-o", lastMsg, "-"}},
+			[]string{"exec", "--color", "never", "--json", "-s", "danger-full-access", "-C", w, "-o", lastMsg, "-"}},
 		{"read only keeps the read-only sandbox", harness.Authority{ReadOnly: true},
-			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
+			[]string{"exec", "--color", "never", "--json", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
 		{"read only wins over a write scope", harness.Authority{ReadOnly: true, WriteScope: []string{"src"}},
-			[]string{"exec", "--color", "never", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
+			[]string{"exec", "--color", "never", "--json", "-s", "read-only", "-C", w, "-o", lastMsg, "-"}},
 		{"a write scope keeps workspace-write on exactly the scope", harness.Authority{WriteScope: []string{"src"}},
-			[]string{"exec", "--color", "never", "-s", "workspace-write", "-C", w + "/src", "-c", wr(w + "/src"),
+			[]string{"exec", "--color", "never", "--json", "-s", "workspace-write", "-C", w + "/src", "-c", wr(w + "/src"),
 				"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-o", lastMsg, "-"}},
 	}
 	for _, tc := range cases {

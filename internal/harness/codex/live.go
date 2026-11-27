@@ -135,7 +135,7 @@ func (l *Live) args(spec harness.SeatSpec, workdir, lastMessageFile string) ([]s
 	if spec.SessionID != "" {
 		return nil, errors.New("codex live: session resume is not supported (the sandbox cannot be pinned on `codex exec resume`)")
 	}
-	a := []string{"exec", "--color", "never"}
+	a := []string{"exec", "--color", "never", "--json"}
 
 	root := workdir
 	var more []string
@@ -252,6 +252,7 @@ type lastMessageSession struct {
 }
 
 var _ harness.Session = (*lastMessageSession)(nil)
+var _ harness.UsageReporter = (*lastMessageSession)(nil)
 
 func readFileTail(path string, limit int) ([]byte, error) {
 	if limit <= 0 {
@@ -314,8 +315,15 @@ func (s *lastMessageSession) Output() string {
 			return s.last
 		}
 	}
-	return s.Session.Output()
+	raw := s.Session.Output()
+	if text, ok := codexAgentText(raw); ok {
+		return text
+	}
+	return raw
 }
+
+// Usage implements harness.UsageReporter.
+func (s *lastMessageSession) Usage() harness.Usage { return codexUsage(s.Session.Output()) }
 
 // tomlStringArray renders paths as a TOML array of basic strings, the form
 // codex parses a -c value as. JSON string escapes are a subset of TOML's.
