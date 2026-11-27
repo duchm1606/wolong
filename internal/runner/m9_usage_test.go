@@ -136,8 +136,34 @@ func TestRepeatedUsageReportOfOneRunIsRecordedOnce(t *testing.T) {
 	if n := g.count(`SELECT COUNT(*) FROM seat_usage WHERE task_id=?`, task); n != 1 {
 		t.Fatalf("usage rows after three reports of one run = %d", n)
 	}
-	if got := g.count(`SELECT duration_ms FROM seat_usage WHERE task_id=?`, task); got < 1000 {
-		t.Fatalf("duration = %dms, want at least the second the run took", got)
+	// endedSession cannot say what it consumed: an unavailable run, so it
+	// contributes no figure at all, its wall-clock duration included.
+	if got := g.str(`SELECT usage_source||'|'||duration_ms FROM seat_usage WHERE task_id=?`, task); got != "unavailable|0" {
+		t.Fatalf("usage of a session that cannot report = %q, want unavailable with no duration", got)
+	}
+}
+
+type reportingSession struct{ endedSession }
+
+func (reportingSession) Usage() harness.Usage {
+	return harness.Usage{Reported: true, InputTokens: 11, OutputTokens: 5}
+}
+
+// A run that reports carries the time it took; one that cannot report carries no
+// duration, so a total of seat time only ever sums what was measured.
+func TestOnlyReportedUsageCarriesADuration(t *testing.T) {
+	g := newRig(t)
+	task := g.task("M9-U4b", "plain change")
+	started := time.Now().Add(-2 * time.Second)
+	route := Route{DriverID: "codex", Model: "m"}
+	g.r.reportSeatUsage(harness.SeatSpec{TaskID: task, SeatID: contract.LeadSeatID, Role: RoleBuilder}, route, 1, reportingSession{}, started)
+	g.r.reportSeatUsage(harness.SeatSpec{TaskID: task, SeatID: "verifier-1", Role: RoleVerifier}, route, 1, endedSession{}, started)
+
+	if got := g.count(`SELECT duration_ms FROM seat_usage WHERE task_id=? AND usage_source='reported'`, task); got < 2000 {
+		t.Fatalf("reported duration = %dms, want at least the two seconds the run took", got)
+	}
+	if got := g.count(`SELECT duration_ms FROM seat_usage WHERE task_id=? AND usage_source='unavailable'`, task); got != 0 {
+		t.Fatalf("unavailable duration = %dms, want 0", got)
 	}
 }
 

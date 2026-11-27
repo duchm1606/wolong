@@ -477,7 +477,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid", "bad_stats_query", invalid, nil)
 		return
 	}
-	stats, err := s.engine.Stats(r.Context(), q)
+	stats, err := s.engine.Stats(r.Context(), core.Caller{PrincipalID: principalFrom(r.Context())}, q)
 	if err != nil {
 		writeCoreError(w, err, nil)
 		return

@@ -270,3 +270,32 @@ func TestM9StatsCLIRejectsBadFlagsBeforeCallingTheAPI(t *testing.T) {
 		}
 	}
 }
+
+// A total nobody could price is unknown, never free: with no priced run the cost
+// renders "unknown" in the summary and in every breakdown row, while a priced
+// run whose cost really was zero still renders $0.0000.
+func TestRenderStatsUnknownCostIsNeverZeroDollars(t *testing.T) {
+	var out bytes.Buffer
+	renderStats(&out, contract.StatsResponse{
+		Usage:         contract.UsageTotals{Records: 3, UnavailableRecords: 1, InputTokens: 10, OutputTokens: 5, CostRecords: 0},
+		ByProject:     []contract.UsageGroup{{ProjectID: coretest.ProjA, UsageTotals: contract.UsageTotals{Records: 2, UnavailableRecords: 1, InputTokens: 10, OutputTokens: 5}}, {ProjectID: coretest.ProjB, UsageTotals: contract.UsageTotals{Records: 1, CostRecords: 1}}},
+		ByHost:        []contract.UsageGroup{{HostID: "host_local", UsageTotals: contract.UsageTotals{Records: 3, UnavailableRecords: 1}}},
+		ByDriverModel: []contract.UsageGroup{{DriverID: "codex", Model: "m-small", UsageTotals: contract.UsageTotals{Records: 3, UnavailableRecords: 1}}},
+		Tasks:         contract.TaskStats{ByStatus: map[string]int{}},
+	})
+	text := out.String()
+	for _, want := range []string{
+		"cost USD: unknown reported (0/2 reported runs priced; unknown is not free)",
+		"proj_a   2     1         1        10     5       0/0        0       unknown",
+		"proj_b   1     1         0        0      0       0/0        1       $0.0000", // priced at zero is still $0.0000
+		"host_local  3     2         1        0      0       0/0        0       unknown",
+		"codex/m-small  3     2         1        0      0       0/0        0       unknown",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in:\n%s", want, text)
+		}
+	}
+	if n := strings.Count(text, "$0.0000"); n != 1 {
+		t.Errorf("$0.0000 appears %d times, want exactly the one priced-at-zero row:\n%s", n, text)
+	}
+}

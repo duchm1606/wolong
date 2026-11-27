@@ -2,8 +2,10 @@ package api_test
 
 import (
 	"fmt"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/duchoang/wolong/internal/api"
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/core/coretest"
 )
@@ -48,8 +50,9 @@ func insertM9StatsFixture(t *testing.T, env *coretest.Env) int64 {
 				VALUES (?,?,?,?,'routine','generic',?,1,?)`, id, task, project, escalation, status, created)
 			return
 		}
-		exec(`INSERT INTO decisions(decision_id,task_id,project_id,escalation_kind,authority_tier,purpose,status,revision,created_at,closed_at)
-			VALUES (?,?,?,?,'routine','generic',?,1,?,?)`, id, task, project, escalation, status, created, closed)
+		// A human ruled: only a human's ruling is decision turnaround.
+		exec(`INSERT INTO decisions(decision_id,task_id,project_id,escalation_kind,authority_tier,purpose,status,revision,created_at,closed_at,closed_principal_id)
+			VALUES (?,?,?,?,'routine','generic',?,1,?,?,?)`, id, task, project, escalation, status, created, closed, coretest.Alice)
 	}
 	insertDecision("dec_closed", "task_done_a", coretest.ProjA, "needs_decision", "closed", t0+1_000, t0+61_000)
 	insertDecision("dec_open", "task_active", coretest.ProjA, "needs_decision", "open", t0+2_000, 0)
@@ -134,5 +137,67 @@ func TestM9StatsEndpointAuthAndQueryValidation(t *testing.T) {
 		if status != 400 || e.Error.Kind != "invalid" || e.Error.Code != "bad_stats_query" {
 			t.Errorf("%s: status %d kind %q code %q, want 400 invalid bad_stats_query", name, status, e.Error.Kind, e.Error.Code)
 		}
+	}
+}
+
+// GET /v1/stats is scoped to the authenticated operator's grants: an unknown
+// principal and a principal with no grant in the project asked for are refused
+// (403), and an unfiltered request by a principal granted only proj_a counts only
+// proj_a. The fixture has data in both projects, so a leak shows as a figure.
+func TestM9StatsEndpointIsScopedToTheOperatorsGrants(t *testing.T) {
+	env := coretest.New(t)
+	insertM9StatsFixture(t, env)
+	const paToken, ghostToken, carolToken = "pa-token", "ghost-token", "carol-token"
+	if err := env.St.PutPrincipal(bg, "usr_pa", contract.PrincipalHuman, "pa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.St.PutGrant(bg, "usr_pa", coretest.ProjA, contract.TierRoutine); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := api.NewServer(api.Config{
+		Store: env.St, Engine: env.E, Harnesses: env.Reg,
+		Tokens: map[string]string{aliceToken: coretest.Alice, paToken: "usr_pa", ghostToken: "usr_ghost", carolToken: coretest.Carol},
+		Now:    env.Clk.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	r := &m8Rig{t: t, env: env, base: ts.URL}
+
+	// Refused: unknown principal (either way), and no grant in the project asked for.
+	r.refused("GET", "/v1/stats", ghostToken, nil, 403, "denied", "unknown_principal")
+	r.refused("GET", "/v1/stats?project="+coretest.ProjA, ghostToken, nil, 403, "denied", "unknown_principal")
+	r.refused("GET", "/v1/stats?project="+coretest.ProjB, paToken, nil, 403, "denied", "no_authority")
+	r.refused("GET", "/v1/stats?project="+coretest.ProjA, carolToken, nil, 403, "denied", "no_authority")
+
+	// The principal granted in both projects sees both; proj_a-only sees only proj_a.
+	var all, pa, onlyA contract.StatsResponse
+	r.ok("GET", "/v1/stats", aliceToken, nil, &all)
+	r.ok("GET", "/v1/stats", paToken, nil, &pa)
+	r.ok("GET", "/v1/stats?project="+coretest.ProjA, paToken, nil, &onlyA)
+	if all.Usage.Records != 4 || len(all.ByProject) != 2 || all.Blocked != 1 || all.Tasks.Total != 4 {
+		t.Fatalf("operator granted in both projects sees: %+v", all)
+	}
+	if pa.Usage.Records != 3 || pa.Usage.InputTokens != 3000 || len(pa.ByProject) != 1 || pa.ByProject[0].ProjectID != coretest.ProjA ||
+		pa.Blocked != 0 || pa.Tasks.Total != 3 || pa.Decisions.Opened != 2 || pa.StuckLoops != 1 {
+		t.Fatalf("an unfiltered request by a proj_a-only principal leaks proj_b: %+v", pa)
+	}
+	for _, h := range pa.ByHost {
+		if h.HostID == "host_b" && h.Records != 1 { // host_b's proj_b row (u4) must not be counted
+			t.Fatalf("by host leaks proj_b: %+v", h)
+		}
+	}
+	pa.Query, onlyA.Query = contract.StatsQuery{}, contract.StatsQuery{}
+	if pa.Usage != onlyA.Usage || pa.Decisions != onlyA.Decisions || pa.Reviews != onlyA.Reviews || pa.Blocked != onlyA.Blocked || pa.Tasks.Total != onlyA.Tasks.Total {
+		t.Fatalf("unfiltered %+v differs from the proj_a filter %+v", pa, onlyA)
+	}
+
+	// No grants at all: an answer with nothing in it, not another project's figures.
+	var none contract.StatsResponse
+	r.ok("GET", "/v1/stats", carolToken, nil, &none)
+	if none.Usage.Records != 0 || none.Tasks.Total != 0 || none.Decisions.Opened != 0 || none.Blocked != 0 || len(none.ByProject) != 0 {
+		t.Fatalf("a principal with no grants sees: %+v", none)
 	}
 }

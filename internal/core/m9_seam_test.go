@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -214,6 +215,7 @@ func TestRecordSeatUsage(t *testing.T) {
 	// Unavailable carries nothing.
 	unavailable := func(r *contract.RecordSeatUsageRequest) {
 		r.UsageSource, r.CostUSD, r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens = contract.UsageUnavailable, nil, 0, 0, 0, 0
+		r.DurationMS = 0 // a run nobody could measure has no duration either
 	}
 	_, err = v.E.RecordSeatUsage(bg, hostLocal, usageReq(id, "lead", "k-unavail", unavailable))
 	must(t, err)
@@ -234,16 +236,17 @@ func TestRecordSeatUsage(t *testing.T) {
 		wantCode(t, err, code)
 	}
 	for name, mut := range map[string]func(*contract.RecordSeatUsageRequest){
-		"negative tokens":            func(r *contract.RecordSeatUsageRequest) { r.OutputTokens = -1 },
-		"negative cache":             func(r *contract.RecordSeatUsageRequest) { r.CacheWriteTokens = -1 },
-		"negative duration":          func(r *contract.RecordSeatUsageRequest) { r.DurationMS = -1 },
-		"negative epoch":             func(r *contract.RecordSeatUsageRequest) { r.LeaseEpoch = -1 },
-		"NaN cost":                   func(r *contract.RecordSeatUsageRequest) { r.CostUSD = &nan },
-		"infinite cost":              func(r *contract.RecordSeatUsageRequest) { r.CostUSD = &inf },
-		"negative cost":              func(r *contract.RecordSeatUsageRequest) { r.CostUSD = &neg },
-		"unavailable with a cost":    func(r *contract.RecordSeatUsageRequest) { unavailable(r); r.CostUSD = &zero },
-		"unavailable with tokens":    func(r *contract.RecordSeatUsageRequest) { unavailable(r); r.InputTokens = 1 },
-		"unavailable with cache use": func(r *contract.RecordSeatUsageRequest) { unavailable(r); r.CacheReadTokens = 1 },
+		"negative tokens":             func(r *contract.RecordSeatUsageRequest) { r.OutputTokens = -1 },
+		"negative cache":              func(r *contract.RecordSeatUsageRequest) { r.CacheWriteTokens = -1 },
+		"negative duration":           func(r *contract.RecordSeatUsageRequest) { r.DurationMS = -1 },
+		"negative epoch":              func(r *contract.RecordSeatUsageRequest) { r.LeaseEpoch = -1 },
+		"NaN cost":                    func(r *contract.RecordSeatUsageRequest) { r.CostUSD = &nan },
+		"infinite cost":               func(r *contract.RecordSeatUsageRequest) { r.CostUSD = &inf },
+		"negative cost":               func(r *contract.RecordSeatUsageRequest) { r.CostUSD = &neg },
+		"unavailable with a cost":     func(r *contract.RecordSeatUsageRequest) { unavailable(r); r.CostUSD = &zero },
+		"unavailable with tokens":     func(r *contract.RecordSeatUsageRequest) { unavailable(r); r.InputTokens = 1 },
+		"unavailable with cache use":  func(r *contract.RecordSeatUsageRequest) { unavailable(r); r.CacheReadTokens = 1 },
+		"unavailable with a duration": func(r *contract.RecordSeatUsageRequest) { unavailable(r); r.DurationMS = 1 },
 	} {
 		_, err := v.E.RecordSeatUsage(bg, hostLocal, usageReq(id, "lead", "k-bad", mut))
 		if e := wantCode(t, err, "bad_usage"); e.Kind != core.KindInvalid {
@@ -383,7 +386,7 @@ func TestStats(t *testing.T) {
 	must(t, err)
 	use(hostLocal, t3, "lead", "u5", "claude-code", "m-big", tokens(100, 50, 0, 0, 500), cost(0.05))
 
-	s, err := v.E.Stats(bg, contract.StatsQuery{})
+	s, err := v.E.Stats(bg, alice, contract.StatsQuery{})
 	must(t, err)
 	if s.GeneratedAt != v.Clk.Now().UnixMilli() {
 		t.Fatalf("generatedAt %d", s.GeneratedAt)
@@ -437,25 +440,25 @@ func TestStats(t *testing.T) {
 	}
 
 	// The window and the project narrow every figure.
-	late, err := v.E.Stats(bg, contract.StatsQuery{Since: t0 + 10*minute})
+	late, err := v.E.Stats(bg, alice, contract.StatsQuery{Since: t0 + 10*minute})
 	must(t, err)
 	if late.Usage.Records != 1 || late.Usage.InputTokens != 100 || late.Tasks.Total != 2 || late.Decisions.Opened != 2 || late.Reviews != (contract.ReviewStats{ReviewedTasks: 1, FirstPassTasks: 1, FirstPassRate: 1}) || late.StuckLoops != 1 || late.Blocked != 1 || late.Tasks.Completed != 0 {
 		t.Fatalf("since 10m: %+v", late)
 	}
-	early, err := v.E.Stats(bg, contract.StatsQuery{Until: t0 + 10*minute})
+	early, err := v.E.Stats(bg, alice, contract.StatsQuery{Until: t0 + 10*minute})
 	must(t, err)
 	// T3 and T4 were created at 10m and 13m, so only T1 and T2 fall before 10m.
 	if early.Usage.Records != 4 || early.Tasks.Total != 2 || early.Decisions.Opened != 0 || early.Reviews != (contract.ReviewStats{ReviewedTasks: 2, FirstPassTasks: 1, RemediatedTasks: 1, FirstPassRate: 0.5}) || early.StuckLoops != 0 || early.Blocked != 0 {
 		t.Fatalf("until 10m: %+v", early)
 	}
-	other, err := v.E.Stats(bg, contract.StatsQuery{ProjectID: ProjB})
+	other, err := v.E.Stats(bg, alice, contract.StatsQuery{ProjectID: ProjB})
 	must(t, err)
 	if other.Usage.Records != 0 || other.Tasks.Total != 0 || other.Decisions.Opened != 0 || other.Reviews.ReviewedTasks != 0 || other.StuckLoops != 0 || other.Blocked != 0 ||
 		other.ByProject == nil || other.ByHost == nil || other.ByDriverModel == nil || other.Tasks.ByStatus == nil || other.Reviews.FirstPassRate != 0 {
 		t.Fatalf("project_b: %+v", other)
 	}
 	for _, bad := range []contract.StatsQuery{{Since: -1}, {Until: -1}, {Since: 100, Until: 100}, {Since: 200, Until: 100}} {
-		_, err := v.E.Stats(bg, bad)
+		_, err := v.E.Stats(bg, alice, bad)
 		wantCode(t, err, "bad_window")
 	}
 }
@@ -463,7 +466,7 @@ func TestStats(t *testing.T) {
 // An empty ledger answers with zeros and empty (not nil) collections.
 func TestStatsOfAnEmptyLedger(t *testing.T) {
 	v := New(t)
-	s, err := v.E.Stats(bg, contract.StatsQuery{})
+	s, err := v.E.Stats(bg, alice, contract.StatsQuery{})
 	must(t, err)
 	if s.Usage != (contract.UsageTotals{}) || s.Decisions != (contract.DecisionStats{}) || s.Reviews != (contract.ReviewStats{}) || s.StuckLoops != 0 || s.Blocked != 0 ||
 		s.Tasks.Total != 0 || s.Tasks.CompletionTime != (contract.DurationStats{}) || s.ByProject == nil || s.ByHost == nil || s.ByDriverModel == nil || s.Tasks.ByStatus == nil {
@@ -499,5 +502,208 @@ func TestCompleteTaskWithDelivery(t *testing.T) {
 	must(t, v.E.CompleteTask(bg, hostLocal, 1, id2))
 	if detail := v.Str(`SELECT detail FROM events WHERE task_id=? AND kind='task.completed'`, id2); strings.Contains(detail, "delivery") {
 		t.Fatalf("detail %q", detail)
+	}
+}
+
+// ---- Stats: authorization and scoping (M9 review P1) --------------------------
+
+// seedStatsProjects builds a ledger with data in BOTH projects: proj_a has a
+// reported usage row and a clean review; proj_b has a usage row, an open start-gate
+// decision and a review that found defects. The proj_b rows are inserted straight
+// into the ledger (the facts a host in that project would have reported).
+func seedStatsProjects(t *testing.T, v *Env) {
+	t.Helper()
+	setPolicy(t, v, rule("any", "independent_review", globs("a.go")))
+	taskA := v.Task("SC-A")
+	record(t, v, taskA, 1, passing("sha1", "a.go"))
+	must(t, review(v, taskA, 1, "sha1", "verifier", contract.VerdictClean))
+	_, err := v.E.RecordSeatUsage(bg, hostLocal, usageReq(taskA, "lead", "sc-a"))
+	must(t, err)
+
+	r, err := v.E.IngestSignal(bg, v.Signal(ConnB, contract.WorkRequested, "issue", "SC-B"))
+	must(t, err)
+	if !r.Created || r.WriteAuthority {
+		t.Fatalf("fixture: %+v", r)
+	}
+	db := v.St.DB()
+	_, err = db.Exec(`INSERT INTO seat_usage(dedup_key, task_id, project_id, host_id, seat_id, input_tokens, output_tokens, cost_usd, usage_source, duration_ms, recorded_at)
+		VALUES ('sc-b', ?, ?, ?, 'scout', 7000, 3000, 9.0, 'reported', 777, ?)`, r.TaskID, ProjB, hostLocal, v.Clk.Now().UnixMilli())
+	must(t, err)
+	_, err = db.Exec(`INSERT INTO task_reviews(review_id, task_id, lease_epoch, commit_sha, seat_id, verdict, created_at) VALUES ('rv_b1', ?, 1, 'shaB', 'verifier', 'defects_found', ?)`, r.TaskID, v.Clk.Now().UnixMilli())
+	must(t, err)
+}
+
+// Stats is an authorized read: an unknown principal is refused, a principal with
+// no grant in the project asked for is refused, and an unfiltered query counts
+// only the projects the caller holds a grant in (never another project's data).
+func TestStatsIsScopedToTheCallersGrants(t *testing.T) {
+	v := New(t)
+	seedStatsProjects(t, v)
+	must(t, v.St.PutPrincipal(bg, "usr_pa", contract.PrincipalHuman, "pa"))
+	must(t, v.St.PutGrant(bg, "usr_pa", ProjA, contract.TierRoutine))
+	pa := core.Caller{PrincipalID: "usr_pa"}
+
+	denied := func(err error, code string) {
+		t.Helper()
+		if e := wantCode(t, err, code); e.Kind != core.KindDenied {
+			t.Fatalf("%s is a %v, want denied", code, e.Kind)
+		}
+	}
+	_, err := v.E.Stats(bg, core.Caller{PrincipalID: "usr_ghost"}, contract.StatsQuery{})
+	denied(err, "unknown_principal")
+	_, err = v.E.Stats(bg, core.Caller{PrincipalID: "usr_ghost"}, contract.StatsQuery{ProjectID: ProjA})
+	denied(err, "unknown_principal")
+	_, err = v.E.Stats(bg, core.Caller{}, contract.StatsQuery{})
+	denied(err, "unknown_principal")
+	_, err = v.E.Stats(bg, pa, contract.StatsQuery{ProjectID: ProjB})
+	denied(err, "no_authority")
+	_, err = v.E.Stats(bg, core.Caller{PrincipalID: Carol}, contract.StatsQuery{ProjectID: ProjA})
+	denied(err, "no_authority")
+
+	// The whole-ledger view of a principal granted in both projects sees both.
+	all, err := v.E.Stats(bg, alice, contract.StatsQuery{})
+	must(t, err)
+	if all.Usage.Records != 2 || all.Usage.InputTokens != 8000 || len(all.ByProject) != 2 || all.Reviews.ReviewedTasks != 2 {
+		t.Fatalf("alice sees: %+v", all)
+	}
+
+	// pa's unfiltered view is exactly proj_a: not a figure of proj_b leaks.
+	got, err := v.E.Stats(bg, pa, contract.StatsQuery{})
+	must(t, err)
+	onlyA, err := v.E.Stats(bg, alice, contract.StatsQuery{ProjectID: ProjA})
+	must(t, err)
+	onlyA.Query = contract.StatsQuery{}
+	if !reflect.DeepEqual(got, onlyA) {
+		t.Fatalf("an unfiltered query by a proj_a-only principal differs from proj_a:\n got  %+v\n want %+v", got, onlyA)
+	}
+	if got.Usage.Records != 1 || got.Usage.InputTokens != 1000 || len(got.ByProject) != 1 || got.ByProject[0].ProjectID != ProjA ||
+		got.Reviews.ReviewedTasks != 1 || got.Reviews.RemediatedTasks != 0 || got.Tasks.Total != 1 {
+		t.Fatalf("proj_a-only view: %+v", got)
+	}
+
+	// No grant at all: empty, zeroed, collections present, nothing of anyone's.
+	none, err := v.E.Stats(bg, core.Caller{PrincipalID: Carol}, contract.StatsQuery{})
+	must(t, err)
+	if none.Usage != (contract.UsageTotals{}) || none.Decisions != (contract.DecisionStats{}) || none.Reviews != (contract.ReviewStats{}) || none.Tasks.Total != 0 ||
+		none.StuckLoops != 0 || none.Blocked != 0 || none.ByProject == nil || none.ByHost == nil || none.ByDriverModel == nil || none.Tasks.ByStatus == nil || none.GeneratedAt == 0 {
+		t.Fatalf("a caller with no grants sees: %+v", none)
+	}
+}
+
+// ---- Stats: metric accuracy (M9 review P2) ---------------------------------------
+
+// A decision closed by a service principal (a routine closure) is closed, but it
+// says nothing about how long a human took: only human closures are turnaround.
+func TestStatsTurnaroundCountsOnlyHumanClosures(t *testing.T) {
+	v := New(t)
+	_, dSvc := v.Decision("TA-1", contract.TierRoutine)
+	_, dHuman := v.Decision("TA-2", contract.TierRoutine)
+	v.Clk.Advance(2 * time.Minute)
+	_, err := v.E.ResolveDecision(bg, lead, core.ResolveRequest{DecisionID: dSvc, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
+	must(t, err)
+	v.Clk.Advance(4 * time.Minute)
+	_, err = v.E.ResolveDecision(bg, alice, core.ResolveRequest{DecisionID: dHuman, ExpectedDecisionRevision: 1, ChoiceID: "opt_keep"})
+	must(t, err)
+
+	s, err := v.E.Stats(bg, alice, contract.StatsQuery{})
+	must(t, err)
+	minute := int64(time.Minute / time.Millisecond)
+	if d := s.Decisions; d.Closed != 2 || d.Turnaround != (contract.DurationStats{Count: 1, MeanMS: 6 * minute, P50MS: 6 * minute, MaxMS: 6 * minute}) {
+		t.Fatalf("a service closure counted as human turnaround: %+v", d)
+	}
+}
+
+// First-pass is judged on a task's whole history: defects found BEFORE the window
+// make a task remediated even though only its later clean verdict is inside it.
+func TestStatsFirstPassUsesWholeReviewHistory(t *testing.T) {
+	v := New(t)
+	minute := int64(time.Minute / time.Millisecond)
+	setPolicy(t, v, rule("any", "independent_review", globs("a.go")))
+	t0 := v.Clk.Now().UnixMilli()
+	id := v.Task("FP-1")
+	record(t, v, id, 1, passing("sha1", "a.go"))
+	must(t, review(v, id, 1, "sha1", "verifier", contract.VerdictDefectsFound))
+	v.Clk.Advance(20 * time.Minute)
+	record(t, v, id, 1, passing("sha2", "a.go"))
+	must(t, review(v, id, 1, "sha2", "verifier", contract.VerdictClean))
+
+	window, err := v.E.Stats(bg, alice, contract.StatsQuery{Since: t0 + 10*minute})
+	must(t, err)
+	if r := window.Reviews; r != (contract.ReviewStats{ReviewedTasks: 1, RemediatedTasks: 1}) {
+		t.Fatalf("a task whose defects predate the window counted as first-pass: %+v", r)
+	}
+	// ...and a task with no verdict inside the window is not reviewed in it at all.
+	before, err := v.E.Stats(bg, alice, contract.StatsQuery{Until: t0 + 10*minute})
+	must(t, err)
+	if r := before.Reviews; r != (contract.ReviewStats{ReviewedTasks: 1, RemediatedTasks: 1}) {
+		t.Fatalf("until 10m: %+v", r)
+	}
+	after, err := v.E.Stats(bg, alice, contract.StatsQuery{Since: t0 + 30*minute})
+	must(t, err)
+	if after.Reviews != (contract.ReviewStats{}) {
+		t.Fatalf("no verdict in the window yet reviewed: %+v", after.Reviews)
+	}
+}
+
+// A run nobody could measure adds nothing to a total: unavailable usage carries no
+// duration, whether it is refused at the door or (a row recorded before that rule)
+// found already in the ledger.
+func TestUnavailableUsageContributesNoDuration(t *testing.T) {
+	v := New(t)
+	id := v.Task("UD-1")
+	unavailable := func(r *contract.RecordSeatUsageRequest) {
+		r.UsageSource, r.CostUSD = contract.UsageUnavailable, nil
+		r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens = 0, 0, 0, 0
+	}
+	_, err := v.E.RecordSeatUsage(bg, hostLocal, usageReq(id, "lead", "ud-bad", unavailable, func(r *contract.RecordSeatUsageRequest) { r.DurationMS = 5000 }))
+	wantCode(t, err, "bad_usage")
+	_, err = v.E.RecordSeatUsage(bg, hostLocal, usageReq(id, "lead", "ud-ok", unavailable, func(r *contract.RecordSeatUsageRequest) { r.DurationMS = 0 }))
+	must(t, err)
+	_, err = v.E.RecordSeatUsage(bg, hostLocal, usageReq(id, "verifier", "ud-rep", func(r *contract.RecordSeatUsageRequest) { r.DurationMS = 1500 }))
+	must(t, err)
+	// A legacy row: unavailable, with a wall-clock duration the ledger once accepted.
+	_, err = v.St.DB().Exec(`INSERT INTO seat_usage(dedup_key, task_id, project_id, host_id, seat_id, usage_source, duration_ms, recorded_at) VALUES ('ud-legacy', ?, ?, ?, 'scout', 'unavailable', 9000, ?)`,
+		id, ProjA, hostLocal, v.Clk.Now().UnixMilli())
+	must(t, err)
+
+	s, err := v.E.Stats(bg, alice, contract.StatsQuery{})
+	must(t, err)
+	if s.Usage.Records != 3 || s.Usage.UnavailableRecords != 2 || s.Usage.DurationMS != 1500 {
+		t.Fatalf("usage totals: %+v", s.Usage)
+	}
+	if len(s.ByHost) != 1 || s.ByHost[0].DurationMS != 1500 || len(s.ByProject) != 1 || s.ByProject[0].DurationMS != 1500 {
+		t.Fatalf("groups: %+v %+v", s.ByHost, s.ByProject)
+	}
+}
+
+// ListRunnableTasks tells the home host which read-only seats of a task still hold
+// a slot, so a seat another host gave back without a verdict is seen at once. The
+// list is empty (never absent) when none is active.
+func TestRunnableTasksListTheActiveReadOnlySeats(t *testing.T) {
+	v := New(t)
+	id := verifierSetup(t, v, "RS-1")
+	remoteHost(t, v, hostB, 4, readOnlyCaps)
+	seats := func() []string {
+		t.Helper()
+		ts, err := v.E.ListRunnableTasks(bg, hostLocal)
+		must(t, err)
+		for _, rt := range ts {
+			if rt.TaskID == id {
+				return rt.ActiveReadOnlySeats
+			}
+		}
+		t.Fatalf("task %s is not runnable on %s: %+v", id, hostLocal, ts)
+		return nil
+	}
+	if got := seats(); got == nil || len(got) != 0 {
+		t.Fatalf("before any dispatch: %#v, want an empty non-nil list", got)
+	}
+	slot := dispatchVerifier(t, v, id)
+	if got := seats(); !reflect.DeepEqual(got, []string{"verifier"}) {
+		t.Fatalf("with the seat placed: %#v", got)
+	}
+	must(t, v.E.ReleaseHostSeat(bg, slot.HostID, slot.SlotID))
+	if got := seats(); got == nil || len(got) != 0 {
+		t.Fatalf("after the host released the slot: %#v, want an empty non-nil list", got)
 	}
 }

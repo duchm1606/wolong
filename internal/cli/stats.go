@@ -71,7 +71,7 @@ func renderStats(w io.Writer, stats contract.StatsResponse) {
 	reported := stats.Usage.Records - stats.Usage.UnavailableRecords
 	fmt.Fprintf(w, "  seat runs: %d total, %d reported, %d unavailable\n", stats.Usage.Records, reported, stats.Usage.UnavailableRecords)
 	fmt.Fprintf(w, "  tokens: input %d, output %d, cache read %d, cache write %d\n", stats.Usage.InputTokens, stats.Usage.OutputTokens, stats.Usage.CacheReadTokens, stats.Usage.CacheWriteTokens)
-	fmt.Fprintf(w, "  cost USD: %s reported (%d/%d reported runs priced; unknown is not free)\n", formatStatsCost(stats.Usage.CostUSD), stats.Usage.CostRecords, reported)
+	fmt.Fprintf(w, "  cost USD: %s reported (%d/%d reported runs priced; unknown is not free)\n", formatStatsCost(stats.Usage.CostUSD, stats.Usage.CostRecords), stats.Usage.CostRecords, reported)
 	fmt.Fprintf(w, "  seat time: %s\n", formatStatsDuration(stats.Usage.DurationMS))
 	renderUsageGroupTable(w, "project", "PROJECT", stats.ByProject, func(g contract.UsageGroup) string { return orDash(g.ProjectID) })
 	renderUsageGroupTable(w, "host", "HOST", stats.ByHost, func(g contract.UsageGroup) string { return orDash(g.HostID) })
@@ -110,12 +110,19 @@ func renderUsageGroupTable(w io.Writer, title, keyHeading string, groups []contr
 	for _, g := range groups {
 		reported := g.Records - g.UnavailableRecords
 		fmt.Fprintf(tw, "    %s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d\t%s\n",
-			key(g), g.Records, reported, g.UnavailableRecords, g.InputTokens, g.OutputTokens, g.CacheReadTokens, g.CacheWriteTokens, g.CostRecords, formatStatsCost(g.CostUSD))
+			key(g), g.Records, reported, g.UnavailableRecords, g.InputTokens, g.OutputTokens, g.CacheReadTokens, g.CacheWriteTokens, g.CostRecords, formatStatsCost(g.CostUSD, g.CostRecords))
 	}
 	tw.Flush()
 }
 
-func formatStatsCost(cost float64) string { return fmt.Sprintf("$%.4f", cost) }
+// formatStatsCost renders a cost total. With no priced run at all the total is
+// unknown, which is not free: it is never printed as $0.0000.
+func formatStatsCost(cost float64, priced int) string {
+	if priced == 0 {
+		return "unknown"
+	}
+	return fmt.Sprintf("$%.4f", cost)
+}
 
 func formatStatsDuration(ms int64) string {
 	if ms == 0 {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -792,7 +793,9 @@ const remoteSeatGrace = time.Minute
 // awaitRemoteReview waits for the verdict of a seat another host runs, reading
 // the ledger: the verdict is recorded there by the host that ran the seat, and
 // only there does it count. It returns when the verdict is in, when this runner
-// no longer holds the lease (the job is cancelled, or Core fences the read), or
+// no longer holds the lease (the job is cancelled, or Core fences the read),
+// when the host gave the seat's slot back without recording a verdict (it could
+// not run the seat: the home host does not wait out the timeout for that), or
 // when the wait outlasts the seat's own timeout (a host that went away).
 func (r *Runner) awaitRemoteReview(ctx context.Context, t contract.RunnableTask, seatID string) (reviewResult, bool) {
 	epoch, commit := t.LeaseEpoch, t.CommitSHA
@@ -810,6 +813,10 @@ func (r *Runner) awaitRemoteReview(ctx context.Context, t contract.RunnableTask,
 	defer tick.Stop()
 	logged := false
 	for {
+		// The slot is asked about BEFORE the verdicts: a host records its verdict and
+		// only then releases the slot, so a slot seen gone means any verdict it
+		// recorded is already readable below, and none there means none was recorded.
+		released := r.seatSlotReleased(ctx, t, seatID)
 		recs, err := r.cfg.Core.ListReviewVerdicts(ctx, t.TaskID, epoch, commit)
 		switch {
 		case ctx.Err() != nil:
@@ -829,6 +836,11 @@ func (r *Runner) awaitRemoteReview(ctx context.Context, t contract.RunnableTask,
 				r.say(t.TaskID, seatID, "verdict_received", fmt.Sprintf("%s: %s", rec.Verdict, clip(rec.Summary, 200)))
 				return reviewResult{seatID: seatID, verdict: rec.Verdict, summary: rec.Summary}, true
 			}
+			if released {
+				r.say(t.TaskID, seatID, "review_released", fmt.Sprintf("%s was released by its host without a verdict: the review is asked for again", seatID))
+				r.seatFailed(t, reviewRetryKey(commit, seatID), seatID, FamilySeatError, fmt.Sprintf("the host released %s without recording a verdict", seatID))
+				return reviewResult{}, false
+			}
 		case fenced(err):
 			r.logf("review %s: the lease no longer allows reading verdicts: %v", t.TaskID, err)
 			return reviewResult{}, false
@@ -847,6 +859,23 @@ func (r *Runner) awaitRemoteReview(ctx context.Context, t contract.RunnableTask,
 		case <-tick.C:
 		}
 	}
+}
+
+// seatSlotReleased reports whether Core shows that the task, at this lease epoch,
+// no longer has an active read-only slot for seatID. Anything short of a clear
+// answer (the read failed, the task is not listed, an older Core that does not
+// list the seats) is "no": the caller then keeps waiting for the verdict.
+func (r *Runner) seatSlotReleased(ctx context.Context, t contract.RunnableTask, seatID string) bool {
+	tasks, err := r.cfg.Core.ListRunnableTasks(ctx)
+	if err != nil {
+		return false
+	}
+	for _, rt := range tasks {
+		if rt.TaskID == t.TaskID && rt.LeaseEpoch == t.LeaseEpoch && rt.ActiveReadOnlySeats != nil {
+			return !slices.Contains(rt.ActiveReadOnlySeats, seatID)
+		}
+	}
+	return false
 }
 
 func (r *Runner) reviewSeat(ctx context.Context, t contract.RunnableTask, wt Worktree, role, seatID string, index, total int, route Route, independent bool, avoid *Route) (reviewResult, bool) {

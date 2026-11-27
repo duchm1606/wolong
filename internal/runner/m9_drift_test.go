@@ -393,3 +393,23 @@ func TestNoteLinesNeverChangeAVerdict(t *testing.T) {
 		}
 	}
 }
+
+// A generic cooldown (no route, no capacity) never shortens the longer wait a
+// seat's retry backoff already put on the task: the backoff is the contract.
+func TestGenericCooldownNeverShortensASeatBackoff(t *testing.T) {
+	g := newRig(t)
+	const key = "task:tsk_backoff"
+	g.r.cooldownFor(key, time.Hour)
+	g.r.cooldown(key)
+	g.r.mu.Lock()
+	left := time.Until(g.r.cool[key])
+	g.r.mu.Unlock()
+	if left < 59*time.Minute {
+		t.Fatalf("a generic cooldown cut the seat's hour-long backoff to %s", left)
+	}
+	// ...and with nothing longer pending it still holds the key off for a few polls.
+	g.r.cooldown("task:tsk_fresh")
+	if !g.r.coolingDown("task:tsk_fresh") {
+		t.Fatal("a fresh cooldown holds nothing off")
+	}
+}

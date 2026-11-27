@@ -923,6 +923,9 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 					if out[i].Assumptions, err = t.openAssumptions(out[i].TaskID); err != nil {
 						return err
 					}
+					if out[i].ActiveReadOnlySeats, err = t.activeReadOnlySeats(out[i].TaskID, out[i].LeaseEpoch); err != nil {
+						return err
+					}
 				}
 			}
 			return nil
@@ -944,6 +947,25 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 		return fill(0)
 	})
 	return out, err
+}
+
+// activeReadOnlySeats lists, ordered, the seats of the task that hold an active
+// read-only slot at leaseEpoch. It is never nil: an empty list says "none".
+func (t *tc) activeReadOnlySeats(taskID string, leaseEpoch int) ([]string, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT seat_id FROM seat_slots WHERE task_id=? AND read_only=1 AND state='active' AND lease_epoch=? ORDER BY seat_id`, taskID, leaseEpoch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seats := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		seats = append(seats, id)
+	}
+	return seats, rows.Err()
 }
 
 // signalBody is the free text of a task's signal evidence (kind 'signal'; an

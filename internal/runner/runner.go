@@ -556,9 +556,7 @@ func (r *Runner) coolingDown(key string) bool {
 }
 
 func (r *Runner) cooldown(key string) {
-	r.mu.Lock()
-	r.cool[key] = time.Now().Add(3 * r.cfg.Interval)
-	r.mu.Unlock()
+	r.cooldownFor(key, 3*r.cfg.Interval) // never shortens a longer wait, a seat's retry backoff included
 }
 
 // cooldownFor holds the key off for d (never shortening a longer wait).
@@ -760,7 +758,9 @@ func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec
 
 // reportSeatUsage tells Core what one finished seat run consumed. A session that
 // can say (harness.UsageReporter) yields a "reported" figure, anything else an
-// "unavailable" one with no figures at all: an absent figure is never a zero.
+// "unavailable" one with no figures at all, the run's wall-clock duration
+// included: an absent figure is never a zero, and a run nobody could measure
+// adds nothing to a total.
 // Usage is a fact about work already done, so it is reported even when the seat
 // was stopped. It is best effort: a failure is logged and never fails or delays
 // the task, and the dedup key is the identity of this run, so a repeat of the
@@ -770,11 +770,11 @@ func (r *Runner) reportSeatUsage(spec harness.SeatSpec, route Route, epoch int, 
 		TaskID: spec.TaskID, LeaseEpoch: epoch, SeatID: spec.SeatID, Role: spec.Role, DriverID: route.DriverID, Model: route.Model,
 		DedupKey:    seatUsageKey(r.cfg.HostID, spec.TaskID, spec.SeatID, epoch, sess.PID(), started),
 		UsageSource: contract.UsageUnavailable,
-		DurationMS:  max(time.Since(started).Milliseconds(), 0),
 	}
 	if ur, ok := sess.(harness.UsageReporter); ok {
 		if u := ur.Usage(); u.Reported {
 			req.UsageSource = contract.UsageReported
+			req.DurationMS = max(time.Since(started).Milliseconds(), 0)
 			req.InputTokens, req.OutputTokens = max(u.InputTokens, 0), max(u.OutputTokens, 0)
 			req.CacheReadTokens, req.CacheWriteTokens = max(u.CacheReadTokens, 0), max(u.CacheWriteTokens, 0)
 			if c := u.CostUSD; c != nil && !math.IsNaN(*c) && !math.IsInf(*c, 0) && *c >= 0 {

@@ -134,6 +134,14 @@ type RunnableTask struct {
 	RequiredReviewers   int                 `json:"requiredReviewers"`
 	// CommitSHA is the latest passing commit recorded at the current lease epoch.
 	CommitSHA string `json:"commitSha,omitempty"`
+	// ActiveReadOnlySeats are the seat ids of the task's read-only seats (a
+	// reviewer, a verifier) that still hold an active slot at the task's current
+	// lease epoch, on any host. It lets the home host tell that a seat placed on
+	// another host was released without a verdict (the host could not run it)
+	// without waiting out the seat's whole timeout. Only write tasks carry it.
+	// nil means the answerer does not say (an older Core): a consumer must then
+	// conclude nothing; an empty non-nil list means no read-only seat is active.
+	ActiveReadOnlySeats []string `json:"activeReadOnlySeats"`
 	// Rulings are the questions a seat asked that a human has since ruled (oldest
 	// first, at most MaxRunnableRulings of the newest) and Assumptions the
 	// assumptions still open on the task (at most MaxRunnableAssumptions). Only

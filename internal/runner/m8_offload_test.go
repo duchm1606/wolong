@@ -338,6 +338,42 @@ func TestSeatOnAHostWithoutTheCommitFailsClosed(t *testing.T) {
 	}
 }
 
+// The home host does not wait out the seat's timeout for a seat the other host
+// has already given up: a host that cannot run the seat (it lacks the commit)
+// releases the slot at once without a verdict, the slot's disappearance is what
+// the home host sees, and the retry/blocked escalation follows in seconds. The
+// rig's remote timeout is left at its default (SeatTimeout + a minute), so only
+// noticing the release can reach parked_blocked within the test's own limit.
+func TestRemoteSlotReleaseWithoutVerdictIsNoticedWithoutWaitingForTheTimeout(t *testing.T) {
+	g := newRig(t, func(c *Config) { c.SeatRetryMax = -1 })
+	if g.r.cfg.RemoteSeatTimeout > 0 {
+		t.Fatalf("fixture: the remote seat timeout is %s, this test relies on the long default", g.r.cfg.RemoteSeatTimeout)
+	}
+	g.rule("risky", "danger*", "builder_verifier")
+	b := g.addRemote("host_z", false, newRepo(t)) // a repository that does not have the builder's commit
+	b.run(t)
+	started := time.Now()
+	task := g.task("M9-F1", "danger zone change")
+
+	g.step(func() bool { return g.status(task) == "parked_blocked" })
+
+	if took, limit := time.Since(started), 30*time.Second; took > limit {
+		t.Fatalf("parked after %s: the home host waited for the seat's timeout (> %s)", took, limit)
+	}
+	if got := strings.Join(g.events(task, "seat.activity.review_timeout"), "\n"); got != "" {
+		t.Fatalf("the home host timed out instead of noticing the release: %q", got)
+	}
+	if got := strings.Join(g.events(task, "seat.activity.review_released"), "\n"); got == "" {
+		t.Fatal("the tail does not say the seat was released without a verdict")
+	}
+	if got := g.count(`SELECT COUNT(*) FROM task_reviews WHERE task_id=?`, task); got != 0 {
+		t.Fatalf("%d verdict(s) recorded for a seat that read nothing", got)
+	}
+	if n := len(b.drv.launched()); n != 0 {
+		t.Fatalf("the seat was launched %d times with nothing to read", n)
+	}
+}
+
 // A scout the home runner dispatches is placed on another host; that host runs it
 // against the pinned snapshot and records what it found (a funnel result of the
 // scout seat) before releasing the seat.

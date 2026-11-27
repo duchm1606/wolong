@@ -88,9 +88,17 @@ type diff struct {
 	// computed by Core from the effective behaviour of the old and new rules.
 	// Every project named here needs authority of its own (startPolicyAuthority).
 	startDirs map[string]contract.ConfigDirection
-	// floor is the direction a queued change was accepted at; at promotion it
-	// bars the live state moving from lowering the authority a project needs.
+	// floor is the direction a queued change was accepted at, document-wide. At
+	// promotion it is only the fallback for a project whose own queued direction
+	// is unknown (startFloor): one project's loosening must not raise what a
+	// different project of the same document needs.
 	floor contract.ConfigDirection
+	// startFloor is, per project, the direction its start policies were accepted
+	// at when the change was queued (the startDirs of the PUT, read back from its
+	// config.updated event). At promotion it bars the live state moving from
+	// lowering the authority that project needs, without letting a loosened
+	// project A raise the bar for a tightened project B in the same document.
+	startFloor map[string]contract.ConfigDirection
 }
 
 // touchesBindings reports whether the change creates, re-points or removes an
@@ -424,6 +432,10 @@ func (e *Engine) PutConfig(ctx context.Context, c Caller, req ConfigPut) (contra
 		if len(superseded) > 0 {
 			detail["supersededRevs"] = superseded
 		}
+		if len(d.startDirs) > 0 {
+			// The per-project direction is what a later promotion floors each project at.
+			detail["startDirs"] = d.startDirs
+		}
 		if _, err := t.event("", project, EventConfigUpdated, fmt.Sprintf("Config %s/%s rev %d %s (%s) by %s", req.Resource, key, rev, d.dir, status, c.PrincipalID), w, "ok", detail); err != nil {
 			return err
 		}
@@ -593,7 +605,8 @@ func (t *tc) bindingsAuthority(p principal, d *diff) (code, msg string, err erro
 // change that loosens or moves a project's rules is human-only and needs
 // policy_loosen in that project; one that only tightens needs some grant in it
 // (a service principal may tighten). The caller never names the direction: it
-// is the one Core computed, raised to the queued floor at a promotion.
+// is the one Core computed, raised to that project's own queued floor at a
+// promotion.
 func (t *tc) startPolicyAuthority(p principal, d *diff) (code, msg string, err error) {
 	projects := make([]string, 0, len(d.startDirs))
 	for pr := range d.startDirs {
@@ -602,8 +615,12 @@ func (t *tc) startPolicyAuthority(p principal, d *diff) (code, msg string, err e
 	sort.Strings(projects)
 	for _, pr := range projects {
 		dir := d.startDirs[pr]
-		if dirRank[d.floor] > dirRank[dir] {
-			dir = d.floor
+		floor := d.floor
+		if d.startFloor != nil {
+			floor = d.startFloor[pr] // a project the queued change did not touch has no floor
+		}
+		if dirRank[floor] > dirRank[dir] {
+			dir = floor
 		}
 		if dir == contract.DirectionTighten {
 			n, err := t.countGrants(p.ID, pr)
@@ -1261,6 +1278,9 @@ func (t *tc) promoteOne(p pendingRow) error {
 		d.dir = q // the queued direction is a floor: the live state moving cannot lower the bar
 	}
 	d.floor = contract.ConfigDirection(p.dir)
+	if d.startFloor, err = t.queuedStartDirs(p); err != nil {
+		return err
+	}
 	code, msg, err := t.configAuthority(p.owner, project, d)
 	if err != nil {
 		return err
@@ -1284,6 +1304,28 @@ func (t *tc) promoteOne(p pendingRow) error {
 	}
 	_, err = t.event("", project, EventConfigPromoted, fmt.Sprintf("Config %s/%s rev %d (%s, proposed by %s) took effect at the next boundary", p.res, p.key, p.rev, p.dir, p.owner), sys, "ok", detail)
 	return err
+}
+
+// queuedStartDirs returns the per-project start-policy directions the queued
+// revision was accepted at, as recorded on its config.updated event. nil means
+// the record has none (a revision queued before it was kept, or a document that
+// touched no project's start policies): the caller then falls back to the
+// document-wide floor, which fails closed.
+func (t *tc) queuedStartDirs(p pendingRow) (map[string]contract.ConfigDirection, error) {
+	var raw sql.NullString
+	err := t.tx.QueryRowContext(t.ctx, `SELECT json_extract(detail,'$.startDirs') FROM events WHERE kind=? AND json_extract(detail,'$.resource')=? AND json_extract(detail,'$.resourceKey')=? AND json_extract(detail,'$.configRev')=? ORDER BY seq DESC LIMIT 1`,
+		EventConfigUpdated, string(p.res), p.key, p.rev).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !raw.Valid {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var dirs map[string]contract.ConfigDirection
+	if err := json.Unmarshal([]byte(raw.String), &dirs); err != nil || len(dirs) == 0 {
+		return nil, nil // unreadable record: fall back to the document-wide floor
+	}
+	return dirs, nil
 }
 
 // discardPromotion drops a queued change that cannot be applied at the boundary

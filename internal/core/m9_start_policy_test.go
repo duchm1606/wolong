@@ -347,3 +347,65 @@ func TestStartPolicyPromotionRechecksAuthority(t *testing.T) {
 		t.Fatal("the dropped promotion is audited")
 	}
 }
+
+// A queued document that loosens one project and tightens another is promoted by
+// the same check it was accepted by: each project needs the authority of ITS OWN
+// queued direction. The loosening of proj_a must not raise what the tightening of
+// proj_b needs (policy_loosen in proj_b, which the proposer never held).
+func TestStartPolicyMixedDirectionPromotesWithPerProjectAuthority(t *testing.T) {
+	v := New(t)
+	must(t, v.St.PutPrincipal(bg, "usr_mix", contract.PrincipalHuman, "mix"))
+	must(t, v.St.PutGrant(bg, "usr_mix", ProjA, contract.TierPolicyLoosen))
+	must(t, v.St.PutGrant(bg, "usr_mix", ProjB, contract.TierRoutine)) // a grant in proj_b, but no policy_loosen
+	mix := core.Caller{PrincipalID: "usr_mix"}
+
+	mustPutStart(t, v, alice, sp(ProjB, "", nil, wr, wu)) // proj_b autostarts both kinds
+	ingest(t, v, ConnA, wu)                               // boundary: promote it
+	wantGate(t, ingest(t, v, ConnB, wu), true, "policy_allows_autostart")
+
+	// Loosen proj_a (a new rule) and tighten proj_b (it drops work_updated) in ONE document.
+	r := mustPutStart(t, v, mix, sp(ProjA, "", nil, wr), sp(ProjB, "", nil, wr))
+	if r.Direction != contract.DirectionLoosen || r.Status != contract.ApplyNextBoundary {
+		t.Fatalf("the mixed document: %+v", r)
+	}
+	if v.Count(`SELECT COUNT(*) FROM config_pending WHERE resource='policy'`) != 1 {
+		t.Fatal("the mixed document is queued")
+	}
+	deniedBefore := cfgEvents(v, "config.denied", "policy", "default")
+
+	ingest(t, v, ConnA, wu) // the next task boundary promotes it
+	if v.Count(`SELECT COUNT(*) FROM config_pending WHERE resource='policy'`) != 0 {
+		t.Fatal("the mixed document is still queued")
+	}
+	if got := cfgEvents(v, "config.denied", "policy", "default"); got != deniedBefore {
+		t.Fatalf("the promotion was discarded (%d new denial(s)) because proj_a's loosening raised the bar for proj_b", got-deniedBefore)
+	}
+	if cfgEvents(v, "config.promoted", "policy", "default") != 2 {
+		t.Fatal("the mixed document's promotion is audited")
+	}
+	wantGate(t, ingest(t, v, ConnA, wr), true, "policy_allows_autostart")    // proj_a loosened
+	wantGate(t, ingest(t, v, ConnB, wu), false, "signal_kind_not_autostart") // proj_b tightened
+	wantGate(t, ingest(t, v, ConnB, wr), true, "policy_allows_autostart")    // proj_b keeps work_requested
+}
+
+// The per-project floor still holds the loosened project to policy_loosen: if the
+// proposer lost it in proj_a while the mixed document was queued, the document is
+// dropped, tightened proj_b included, and nothing of it takes effect.
+func TestStartPolicyMixedDirectionStillNeedsLoosenInTheLoosenedProject(t *testing.T) {
+	v := New(t)
+	must(t, v.St.PutPrincipal(bg, "usr_mix", contract.PrincipalHuman, "mix"))
+	must(t, v.St.PutGrant(bg, "usr_mix", ProjA, contract.TierPolicyLoosen))
+	must(t, v.St.PutGrant(bg, "usr_mix", ProjB, contract.TierRoutine))
+	mix := core.Caller{PrincipalID: "usr_mix"}
+
+	mustPutStart(t, v, alice, sp(ProjB, "", nil, wr, wu))
+	ingest(t, v, ConnA, wu)
+	mustPutStart(t, v, mix, sp(ProjA, "", nil, wr), sp(ProjB, "", nil, wr))
+	must(t, v.St.PutGrant(bg, "usr_mix", ProjA, contract.TierRoutine)) // policy_loosen revoked in proj_a
+
+	ingest(t, v, ConnA, wu)
+	if cfgEvents(v, "config.denied", "policy", "default") != 1 {
+		t.Fatal("the dropped promotion is audited")
+	}
+	wantGate(t, ingest(t, v, ConnB, wu), true, "policy_allows_autostart") // proj_b was not tightened: the document is not half-applied
+}

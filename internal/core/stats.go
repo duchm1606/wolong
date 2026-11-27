@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -105,8 +106,8 @@ func validateSeatUsage(hostID string, r contract.RecordSeatUsageRequest) error {
 	case r.CostUSD != nil && (math.IsNaN(*r.CostUSD) || math.IsInf(*r.CostUSD, 0) || *r.CostUSD < 0):
 		return invalid("bad_usage", "costUsd must be a non-negative number, or absent when unknown")
 	}
-	if r.UsageSource == contract.UsageUnavailable && (r.CostUSD != nil || r.InputTokens != 0 || r.OutputTokens != 0 || r.CacheReadTokens != 0 || r.CacheWriteTokens != 0) {
-		return invalid("bad_usage", "unavailable usage carries no figures: omit them rather than send zeros")
+	if r.UsageSource == contract.UsageUnavailable && (r.CostUSD != nil || r.InputTokens != 0 || r.OutputTokens != 0 || r.CacheReadTokens != 0 || r.CacheWriteTokens != 0 || r.DurationMS != 0) {
+		return invalid("bad_usage", "unavailable usage carries no figures, duration included: omit them rather than send zeros")
 	}
 	for field, v := range map[string]string{"seatId": r.SeatID, "role": r.Role, "driverId": r.DriverID, "model": r.Model} {
 		if len(v) > maxUsageLabelBytes {
@@ -122,8 +123,13 @@ func validateSeatUsage(hostID string, r contract.RecordSeatUsageRequest) error {
 // driver+model, how long humans took to rule, how often independent review
 // passed the first time, how often the execution loop got stuck or blocked, and
 // how long accepted tasks took. It is a read: it writes nothing and is safe to
-// call at any time. A zero StatsQuery counts everything.
-func (e *Engine) Stats(ctx context.Context, q contract.StatsQuery) (contract.StatsResponse, error) {
+// call at any time. A zero StatsQuery counts everything the caller may see.
+//
+// Statistics are scoped to the caller's grants, exactly like the operator view:
+// the caller must be a principal known to the ledger; asking for one project
+// needs a grant in it, and an unfiltered query counts only the projects the
+// caller holds a grant in (none: an empty answer, never another project's data).
+func (e *Engine) Stats(ctx context.Context, c Caller, q contract.StatsQuery) (contract.StatsResponse, error) {
 	if q.Since < 0 || q.Until < 0 || q.Until != 0 && q.Until <= q.Since {
 		return contract.StatsResponse{}, invalid("bad_window", "since and until are Unix milliseconds, and until must be after since")
 	}
@@ -136,32 +142,51 @@ func (e *Engine) Stats(ctx context.Context, q contract.StatsQuery) (contract.Sta
 	}
 	err := e.readTx(ctx, func(t *tc) error {
 		out.GeneratedAt = t.now
-		var err error
-		if out.Usage, err = t.usageTotals(q); err != nil {
+		if _, ok, err := t.loadPrincipal(c.PrincipalID); err != nil {
+			return err
+		} else if !ok {
+			return &Error{Kind: KindDenied, Code: "unknown_principal", Message: "principal is not known to the ledger"}
+		}
+		granted, err := t.grantedProjects(c.PrincipalID)
+		if err != nil {
 			return err
 		}
-		if out.ByProject, err = t.usageGroups(q, "project_id"); err != nil {
+		sq := statsScope{StatsQuery: q}
+		if q.ProjectID != "" {
+			if !slices.Contains(granted, q.ProjectID) {
+				return &Error{Kind: KindDenied, Code: "no_authority", Message: "principal has no authority over this project"}
+			}
+		} else {
+			if len(granted) == 0 {
+				return nil // nothing granted, nothing to count
+			}
+			sq.projects = granted
+		}
+		if out.Usage, err = t.usageTotals(sq); err != nil {
 			return err
 		}
-		if out.ByHost, err = t.usageGroups(q, "host_id"); err != nil {
+		if out.ByProject, err = t.usageGroups(sq, "project_id"); err != nil {
 			return err
 		}
-		if out.ByDriverModel, err = t.usageGroups(q, "driver_id", "model"); err != nil {
+		if out.ByHost, err = t.usageGroups(sq, "host_id"); err != nil {
 			return err
 		}
-		if out.Decisions, err = t.decisionStats(q); err != nil {
+		if out.ByDriverModel, err = t.usageGroups(sq, "driver_id", "model"); err != nil {
 			return err
 		}
-		if out.Reviews, err = t.reviewStats(q); err != nil {
+		if out.Decisions, err = t.decisionStats(sq); err != nil {
 			return err
 		}
-		if out.StuckLoops, err = t.countWhere(`SELECT COUNT(*) FROM events WHERE kind='task.cycle_escalated'`, q, "project_id", "at"); err != nil {
+		if out.Reviews, err = t.reviewStats(sq); err != nil {
 			return err
 		}
-		if out.Blocked, err = t.countWhere(`SELECT COUNT(*) FROM decisions WHERE escalation_kind='blocked'`, q, "project_id", "created_at"); err != nil {
+		if out.StuckLoops, err = t.countWhere(`SELECT COUNT(*) FROM events WHERE kind='task.cycle_escalated'`, sq, "project_id", "at"); err != nil {
 			return err
 		}
-		out.Tasks, err = t.taskStats(q)
+		if out.Blocked, err = t.countWhere(`SELECT COUNT(*) FROM decisions WHERE escalation_kind='blocked'`, sq, "project_id", "created_at"); err != nil {
+			return err
+		}
+		out.Tasks, err = t.taskStats(sq)
 		return err
 	})
 	if err != nil {
@@ -170,15 +195,32 @@ func (e *Engine) Stats(ctx context.Context, q contract.StatsQuery) (contract.Sta
 	return out, nil
 }
 
-// bound is the " AND ..." tail that applies q to a table whose project and time
-// columns are named.
-func bound(q contract.StatsQuery, projectCol, timeCol string) (string, []any) {
+// statsScope is a StatsQuery together with the projects the caller may see.
+// projects is nil when the query names one project (the caller's grant in it was
+// checked) and the granted set otherwise; it is never nil-and-empty-but-allowed:
+// a caller with no grants never reaches a query.
+type statsScope struct {
+	contract.StatsQuery
+	projects []string
+}
+
+// projectBound is the " AND ..." tail that restricts a table whose project
+// column is named to the one project asked for or, failing that, the granted ones.
+func (q statsScope) projectBound(projectCol string) (string, []any) {
+	if q.ProjectID != "" {
+		return " AND " + projectCol + "=?", []any{q.ProjectID}
+	}
+	args := make([]any, len(q.projects))
+	for i, p := range q.projects {
+		args[i] = p
+	}
+	return " AND " + projectCol + " IN (?" + strings.Repeat(",?", max(len(q.projects)-1, 0)) + ")", args
+}
+
+// timeBound is the " AND ..." tail that restricts a time column to [Since, Until).
+func (q statsScope) timeBound(timeCol string) (string, []any) {
 	var sb strings.Builder
 	var args []any
-	if q.ProjectID != "" {
-		sb.WriteString(" AND " + projectCol + "=?")
-		args = append(args, q.ProjectID)
-	}
 	if q.Since > 0 {
 		sb.WriteString(" AND " + timeCol + ">=?")
 		args = append(args, q.Since)
@@ -190,8 +232,16 @@ func bound(q contract.StatsQuery, projectCol, timeCol string) (string, []any) {
 	return sb.String(), args
 }
 
+// bound is the " AND ..." tail that applies q to a table whose project and time
+// columns are named.
+func bound(q statsScope, projectCol, timeCol string) (string, []any) {
+	ptail, pargs := q.projectBound(projectCol)
+	ttail, targs := q.timeBound(timeCol)
+	return ptail + ttail, append(pargs, targs...)
+}
+
 // countWhere runs a COUNT query that already has a WHERE clause, narrowed by q.
-func (t *tc) countWhere(query string, q contract.StatsQuery, projectCol, timeCol string) (int, error) {
+func (t *tc) countWhere(query string, q statsScope, projectCol, timeCol string) (int, error) {
 	tail, args := bound(q, projectCol, timeCol)
 	var n int
 	err := t.tx.QueryRowContext(t.ctx, query+tail, args...).Scan(&n)
@@ -199,7 +249,7 @@ func (t *tc) countWhere(query string, q contract.StatsQuery, projectCol, timeCol
 }
 
 const usageAggregates = `COUNT(*), COALESCE(SUM(usage_source='unavailable'),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-	COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COUNT(cost_usd), COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(duration_ms),0)`
+	COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COUNT(cost_usd), COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(CASE WHEN usage_source='reported' THEN duration_ms END),0)`
 
 func scanUsage(r rowScanner, lead ...any) (contract.UsageTotals, error) {
 	var u contract.UsageTotals
@@ -207,14 +257,14 @@ func scanUsage(r rowScanner, lead ...any) (contract.UsageTotals, error) {
 	return u, r.Scan(dest...)
 }
 
-func (t *tc) usageTotals(q contract.StatsQuery) (contract.UsageTotals, error) {
+func (t *tc) usageTotals(q statsScope) (contract.UsageTotals, error) {
 	tail, args := bound(q, "project_id", "recorded_at")
 	return scanUsage(t.tx.QueryRowContext(t.ctx, `SELECT `+usageAggregates+` FROM seat_usage WHERE 1=1`+tail, args...))
 }
 
 // usageGroups is the usage grouped by the given columns, ordered by them so the
 // answer is stable. cols are internal constants, never caller text.
-func (t *tc) usageGroups(q contract.StatsQuery, cols ...string) ([]contract.UsageGroup, error) {
+func (t *tc) usageGroups(q statsScope, cols ...string) ([]contract.UsageGroup, error) {
 	tail, args := bound(q, "project_id", "recorded_at")
 	keys := strings.Join(cols, ", ")
 	rows, err := t.tx.QueryContext(t.ctx, `SELECT `+keys+`, `+usageAggregates+` FROM seat_usage WHERE 1=1`+tail+` GROUP BY `+keys+` ORDER BY `+keys, args...)
@@ -246,9 +296,12 @@ func (t *tc) usageGroups(q contract.StatsQuery, cols ...string) ([]contract.Usag
 	return out, rows.Err()
 }
 
-func (t *tc) decisionStats(q contract.StatsQuery) (contract.DecisionStats, error) {
-	tail, args := bound(q, "project_id", "created_at")
-	rows, err := t.tx.QueryContext(t.ctx, `SELECT status, created_at, closed_at FROM decisions WHERE 1=1`+tail, args...)
+func (t *tc) decisionStats(q statsScope) (contract.DecisionStats, error) {
+	tail, args := bound(q, "d.project_id", "d.created_at")
+	// Turnaround is how long a HUMAN took to rule: a decision a service principal
+	// closed (a routine closure) says nothing about human attention, so it is
+	// counted as closed but kept out of the turnaround.
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT d.status, d.created_at, d.closed_at, COALESCE(p.kind,'') FROM decisions d LEFT JOIN principals p ON p.principal_id=d.closed_principal_id WHERE 1=1`+tail, args...)
 	if err != nil {
 		return contract.DecisionStats{}, err
 	}
@@ -256,16 +309,18 @@ func (t *tc) decisionStats(q contract.StatsQuery) (contract.DecisionStats, error
 	var ds contract.DecisionStats
 	var turnaround []int64
 	for rows.Next() {
-		var status string
+		var status, closerKind string
 		var created int64
 		var closed sql.NullInt64
-		if err := rows.Scan(&status, &created, &closed); err != nil {
+		if err := rows.Scan(&status, &created, &closed, &closerKind); err != nil {
 			return ds, err
 		}
 		ds.Opened++
 		if status == "closed" && closed.Valid {
 			ds.Closed++
-			turnaround = append(turnaround, max(closed.Int64-created, 0))
+			if closerKind == string(contract.PrincipalHuman) {
+				turnaround = append(turnaround, max(closed.Int64-created, 0))
+			}
 		} else {
 			ds.Open++
 		}
@@ -274,11 +329,17 @@ func (t *tc) decisionStats(q contract.StatsQuery) (contract.DecisionStats, error
 	return ds, rows.Err()
 }
 
-func (t *tc) reviewStats(q contract.StatsQuery) (contract.ReviewStats, error) {
-	tail, args := bound(q, "t.project_id", "r.created_at")
+// reviewStats counts the tasks that had a review verdict inside the window and
+// splits them into first-pass and remediated by the task's WHOLE history: a task
+// whose defects were found before the window and whose later clean verdict is
+// inside it was remediated, not a first pass.
+func (t *tc) reviewStats(q statsScope) (contract.ReviewStats, error) {
+	ptail, pargs := q.projectBound("t.project_id")
+	ttail, targs := q.timeBound("r.created_at")
 	var rs contract.ReviewStats
 	err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*), COALESCE(SUM(defects=0),0), COALESCE(SUM(defects>0),0) FROM (
-		SELECT r.task_id, MAX(r.verdict='defects_found') AS defects FROM task_reviews r JOIN tasks t ON t.task_id=r.task_id WHERE 1=1`+tail+` GROUP BY r.task_id)`, args...).
+		SELECT t.task_id, EXISTS(SELECT 1 FROM task_reviews h WHERE h.task_id=t.task_id AND h.verdict='defects_found') AS defects
+		FROM tasks t WHERE 1=1`+ptail+` AND EXISTS(SELECT 1 FROM task_reviews r WHERE r.task_id=t.task_id`+ttail+`))`, append(pargs, targs...)...).
 		Scan(&rs.ReviewedTasks, &rs.FirstPassTasks, &rs.RemediatedTasks)
 	if err != nil {
 		return rs, err
@@ -289,7 +350,7 @@ func (t *tc) reviewStats(q contract.StatsQuery) (contract.ReviewStats, error) {
 	return rs, nil
 }
 
-func (t *tc) taskStats(q contract.StatsQuery) (contract.TaskStats, error) {
+func (t *tc) taskStats(q statsScope) (contract.TaskStats, error) {
 	ts := contract.TaskStats{ByStatus: map[string]int{}}
 	tail, args := bound(q, "project_id", "created_at")
 	rows, err := t.tx.QueryContext(t.ctx, `SELECT status, COUNT(*) FROM tasks WHERE 1=1`+tail+` GROUP BY status`, args...)
