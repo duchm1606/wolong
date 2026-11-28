@@ -2,6 +2,7 @@ package codex
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -10,8 +11,12 @@ import (
 )
 
 // usageFigures is one sanitized usage object as the harness reported it.
+// invalid is set when a token figure was present but not a valid count (negative,
+// fractional, out of range, not a number): the object then cannot be summed
+// without inventing a figure, so the whole report is unavailable (never a 0).
 type usageFigures struct {
 	reported              bool
+	invalid               bool
 	input, output         int64
 	cacheRead, cacheWrite int64
 	cost                  *float64
@@ -57,7 +62,7 @@ func number(v any) (float64, bool) {
 	return f, true
 }
 
-func tokenField(obj map[string]any, keys ...string) (int64, bool) {
+func tokenField(obj map[string]any, keys ...string) (int64, error) {
 	for _, k := range keys {
 		v, ok := obj[k]
 		if !ok || v == nil {
@@ -65,12 +70,18 @@ func tokenField(obj map[string]any, keys ...string) (int64, bool) {
 		}
 		f, valid := number(v)
 		if !valid || math.Trunc(f) != f || f > float64(math.MaxInt64) {
-			return 0, true
+			return 0, errInvalidFigure
 		}
-		return int64(f), true
+		return int64(f), nil
 	}
-	return 0, false
+	return 0, errAbsentFigure
 }
+
+// Why tokenField has no figure.
+var (
+	errAbsentFigure  = errors.New("absent")
+	errInvalidFigure = errors.New("invalid")
+)
 
 func costField(obj map[string]any, keys ...string) (*float64, bool) {
 	for _, k := range keys {
@@ -106,17 +117,16 @@ var (
 
 func figures(obj map[string]any) usageFigures {
 	var f usageFigures
-	if v, ok := tokenField(obj, inputKeys...); ok {
-		f.reported, f.input = true, v
-	}
-	if v, ok := tokenField(obj, outputKeys...); ok {
-		f.reported, f.output = true, v
-	}
-	if v, ok := tokenField(obj, cacheReadKeys...); ok {
-		f.reported, f.cacheRead = true, v
-	}
-	if v, ok := tokenField(obj, cacheWriteKeys...); ok {
-		f.reported, f.cacheWrite = true, v
+	for _, fig := range []struct {
+		keys []string
+		dst  *int64
+	}{{inputKeys, &f.input}, {outputKeys, &f.output}, {cacheReadKeys, &f.cacheRead}, {cacheWriteKeys, &f.cacheWrite}} {
+		switch v, err := tokenField(obj, fig.keys...); err {
+		case nil:
+			f.reported, *fig.dst = true, v
+		case errInvalidFigure:
+			f.reported, f.invalid = true, true
+		}
 	}
 	if c, present := costField(obj, costKeys...); present {
 		f.reported = true
@@ -151,6 +161,7 @@ func addUsage(dst *usageFigures, src usageFigures) {
 		return
 	}
 	dst.reported = true
+	dst.invalid = dst.invalid || src.invalid
 	dst.input += src.input
 	dst.output += src.output
 	dst.cacheRead += src.cacheRead
@@ -165,6 +176,9 @@ func addUsage(dst *usageFigures, src usageFigures) {
 }
 
 func (f usageFigures) usage() harness.Usage {
+	if f.invalid {
+		return harness.Usage{Reported: false, Model: f.model}
+	}
 	u := harness.Usage{
 		Reported:         f.reported,
 		InputTokens:      f.input,

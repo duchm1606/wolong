@@ -14,7 +14,11 @@ import (
 // keys that were present but invalid count as "reported" (the object was there)
 // but contribute no figure.
 type usageFigures struct {
-	reported              bool
+	reported bool
+	// unpriced is set when the harness said it does not know the price of some
+	// of the usage (a modelUsage entry whose costBasis is "unknown"): any cost it
+	// also printed is then not a price, and the run is left unpriced.
+	unpriced              bool
 	input, output         int64
 	cacheRead, cacheWrite int64
 	cost                  *float64
@@ -245,6 +249,9 @@ func modelUsage(m map[string]any) usageFigures {
 			continue
 		}
 		f := figures(one)
+		if strings.EqualFold(strings.TrimSpace(stringField(one, "costBasis", "cost_basis")), "unknown") {
+			out.unpriced = true
+		}
 		out.input += f.input
 		out.output += f.output
 		out.cacheRead += f.cacheRead
@@ -262,7 +269,7 @@ func modelUsage(m map[string]any) usageFigures {
 			out.model = k
 		}
 	}
-	if allCosts && len(keys) > 0 {
+	if allCosts && len(keys) > 0 && !out.unpriced {
 		out.cost = &costSum
 	}
 	return out
@@ -323,6 +330,10 @@ func processClaudeEvent(m map[string]any, out *claudeOutput) {
 		}
 		if out.model == "" {
 			out.model = stringField(m, "model")
+		}
+		if byModel.unpriced && out.hasUsage {
+			// The tokens stand; a price the harness says it does not know is no price.
+			out.usage.cost, out.usage.unpriced = nil, true
 		}
 	}
 }

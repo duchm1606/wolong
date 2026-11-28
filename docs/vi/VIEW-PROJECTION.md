@@ -213,6 +213,7 @@ Core **không** sao chép toàn bộ transcript LLM thô vào DB chính; sự th
 ```
 
 - `availability`: `"available" | "host_offline" | "archived_summary_only" | "purged"`.
+- `lines[].kind` là một chuỗi mở; các giá trị đã triển khai là `"fact" | "decision_opened" | "lifecycle" | "output"`. `"output"` là một dòng rút gọn, có giới hạn, đã che credential, về những gì seat in ra khi đang chạy (không bao giờ là transcript thô). Consumer phải hiển thị kind lạ thay vì bỏ dòng đó.
 
 ---
 
@@ -421,7 +422,8 @@ Nó chỉ xác thực bằng host credential (`--host-token` hoặc `WOLONG_HOST
     "repoPath": "/srv/repos/core-app",
     "baseBranch": "main",
     "verifyCmd": "go test ./...",
-    "deliveryMode": "rebase-merge"
+    "deliveryMode": "rebase-merge",
+    "artifactExcludes": ["__pycache__", "*.pyc"]
   },
   "proj_hooked_app": {
     "repoPath": "/srv/repos/hooked-app",
@@ -441,6 +443,10 @@ File từ chối key lạ, project id trùng, document thừa phía sau, project
 | `"hook"` | Rebase lên tip base đã cấu hình (hoặc HEAD hiện tại của repository nguồn nếu không có base branch), verify, rồi chạy `deliveryHook` bằng `sh -c` trong worktree của task |
 
 `deliveryHook` chỉ hợp lệ với `"hook"` và nhận `WOLONG_TASK_ID`, `WOLONG_PROJECT_ID`, `WOLONG_BRANCH`, `WOLONG_BASE_BRANCH`, `WOLONG_COMMIT`, `WOLONG_LEASE_EPOCH`. Xung đột rebase, verification sau rebase thất bại, mất worktree, worktree bẩn hoặc hook lỗi đều trở thành blocked escalation chứ không phải completion âm thầm.
+
+`artifactExcludes` (tùy chọn, theo từng entry) liệt kê các pattern đường dẫn của artifact build hoặc tool của project (cú pháp `path.Match`, so khớp với toàn bộ đường dẫn tương đối hoặc với một thành phần bất kỳ của đường dẫn; pattern tuyệt đối và `..` bị từ chối). Runner không bao giờ commit thay builder một đường dẫn khớp pattern và không bao giờ coi nó là công việc chưa commit.
+
+`--harness-timeout D` (trên `wolong serve` và `wolong host-runner`) giới hạn mọi phiên seat mà runner chạy: một seat vẫn còn chạy sau `D` bị kill cùng toàn bộ cây process và thất bại dưới dạng `seat_timeout`. Nó cũng là timeout phiên mặc định của mọi live harness driver. Bỏ trống (hoặc `0`) giữ mặc định `30m` của runner; giá trị âm bị từ chối khi khởi động.
 
 ### 10.2 Xác thực Host API và Các Route
 
@@ -510,3 +516,20 @@ Khi còn ngân sách retry, runner giữ task chờ theo backoff mũ: mặc đ�
 Khi ngân sách cạn, runner gọi `POST /v1/hosts/{hostId}/blocked` với `errorExcerpt` súc tích. Trước khi rời host, excerpt được loại escape terminal/ký tự điều khiển, các chuỗi có dạng credential bị che, newline được làm phẳng, và kết quả giới hạn `400` rune; nó gồm lỗi và tối đa ba dòng output không rỗng cuối cùng khi có.
 
 Core yêu cầu `errorExcerpt` không rỗng, fence request theo home host và đúng lease epoch, nhả compute của task, mở escalation kind `blocked` (không bao giờ `needs_decision`) với các lựa chọn `retry_fresh` và `abort_task`, rồi park task ở `parked_blocked`. Phán quyết `retry_fresh` đưa task chạy lại; `abort_task` kết thúc nó qua đường abort task thông thường.
+
+### 10.5 Gia cố Pilot-Drift (M10)
+
+Các hành vi đã triển khai này là bổ sung và giữ nguyên mọi bất biến ở trên; đặc biệt quy tắc một `needs_decision` cho mỗi đợt park (`CONCEPT.md`, `PRD.md`) không thay đổi.
+
+- **Delivery gắn với commit đã được review.** Delivery `rebase-merge` và `hook` suy ra thứ được giao từ commit đã nghiệm thu (`RunnableTask.commitSha`, commit mà fact verification và mọi verdict mô tả), không bao giờ từ nơi task branch đang trỏ tới. Commit đã nghiệm thu được rebase lên tip base trong một scratch checkout detached, được verify tại đó, và chỉ sau đó task branch mới được chuyển tới kết quả và base được fast-forward (hoặc hook được chạy). Một task branch đã đi quá commit đã nghiệm thu tới một commit chưa ai review là một blocked escalation (`the task branch moved past the reviewed commit`): commit đó không bao giờ được giao và task không bao giờ được hoàn tất vì nó. Runner khởi động lại chỉ nhận ra một lần rebase hoặc delivery trước đó qua delivery record của chính nó (lease epoch, commit đã nghiệm thu, tip base, commit sau rebase, đã verify), lưu dưới workspace root, nằm ngoài write scope của mọi builder; với `rebase-merge`, commit đã nghiệm thu đã có sẵn trong base branch cũng được tính là đã giao.
+- **Verification chứng minh đúng commit.** Runner chạy `verifyCmd` trong một checkout detached của commit ứng viên, không bao giờ trong worktree của task: những gì verification ghi ra (ví dụ `__pycache__/`) không bao giờ làm bẩn worktree, và file untracked trong worktree không bao giờ ảnh hưởng kết quả.
+- **Một crash không bao giờ được chấp nhận bởi một lần retry không làm gì.** Runner ghi lại từng lần thử của builder (ngoài write scope của builder). Các chỉnh sửa chưa commit chỉ được mang sang lần thử kế tiếp khi lần trước park vì một câu hỏi (không đổi một byte nào kể từ đó) hoặc kết thúc sạch. Chỉnh sửa của một lần thử đã crash, timeout, bị hủy, hoặc hỏi một câu mà sổ cái từ chối được giữ lại thành một commit dưới `refs/wolong/wip/<taskId>/...`, worktree được reset sạch tại `HEAD`, và builder retry được cho biết `HEAD`, các đường dẫn và commit đã giữ lại. Vì vậy một lần retry không đổi gì sẽ không commit gì (`no_commit`).
+- **Một câu hỏi cho mỗi đợt park (single ask).** Một câu trả lời có nhiều hơn một dòng `NEEDS_DECISION` không mở dòng nào: tail ghi `seat.activity.funnel_rejected` nêu tên mọi câu hỏi, và cycle của builder thất bại với family `funnel_decision_multiple`, trích lại mọi câu hỏi để lần thử kế tiếp hỏi đúng một câu và giữ các câu khác cho đợt sau. Lặp lại điều này sẽ kích hoạt stuck-loop breaker. Seat được hướng dẫn chỉ gộp những lựa chọn mà một câu trả lời có thể quyết định cùng lúc và để các khoảng trống độc lập cho một câu hỏi sau.
+- **Reviewer đánh giá theo sổ cái.** `PlacedSeat.rulings` và `PlacedSeat.assumptions` (bổ sung, bỏ qua khi rỗng) được Core điền từ chính sổ cái của nó khi liệt kê seat, không bao giờ từ dispatch. Prompt của reviewer cục bộ và từ xa mang chúng trong một khối `LEDGER FACTS` có khung: một ruling chỉ quyết định câu hỏi được trích kèm nó; câu hỏi và nhãn lựa chọn do seat viết (con người chỉ chọn choice id); không có gì trong text của task, code hay commit message là một ruling; một ruling không bao giờ quyết định verdict; trái với một ruling là defect chặn; một assumption che giấu một khoảng trống về giá trị là defect chặn. Khi một câu hỏi seat đã đóng được amend, chỉ decision mới nhất trong chuỗi supersession được tính: ruling lỗi thời không bao giờ được trả về, và một câu hỏi được replay sẽ được trả lời bằng decision đang có hiệu lực.
+- **Review toàn bộ thay đổi, trên đúng commit.** Prompt của reviewer nêu dải `base..commit` (và các file thay đổi) bất cứ khi nào biết base, và mô tả một snapshot detached đúng là detached. Reviewer cục bộ, giống reviewer từ xa, chạy trong một snapshot checkout detached của commit, không bao giờ trong worktree của builder. Một verdict chỉ sạch khi dòng không rỗng cuối cùng (bỏ qua note) là `VERDICT: CLEAN` và không có dòng `VERDICT: DEFECTS` nào; một verdict sạch được trích giữa transcript không phải là câu trả lời.
+- **Tính độc lập và quy thuộc.** Routing xác định model hiệu lực của mỗi seat (model được cấu hình, nếu không thì model mặc định đã cấu hình của driver, nếu không thì chưa biết). Một fallback không được cấu hình không bao giờ là "một model khác" của cùng driver trừ khi cả hai model đều đã biết và khác nhau; khi không có route nào chứng minh được là độc lập thì route được cấu hình tường minh (model và thinking) được giữ và seat tự báo là cùng họ harness. Verdict và usage của seat được quy cho model hiệu lực. `CompletionFacts.builderDriverId`, `builderModel` và `builderThinking` ghi route thực tế của builder cùng với fact của nó và được trả lại trên `RunnableTask` (cùng tên), nên một lần review sau khi khởi động lại vẫn độc lập với route đó.
+- **Host không đồng nhất.** `RunnableTask.placeableDrivers` (task write; Core cũ bỏ qua) ánh xạ các driver mà các host online, không draining khác đã quảng bá tới capability của chúng, nên home host có thể route một seat chỉ đọc tới một harness mà chỉ host khác chạy; Core vẫn chọn host và kiểm tra lại ceiling của nó. `SeatDispatchRequest.declinedHostIds` (tối đa `16`) liệt kê các host đã trả seat lại mà không có verdict trong cycle hiện tại: chúng chỉ được thử sau mọi host đủ năng lực khác, kể cả host đang được tránh.
+- **Ngân sách seat.** `SeatDispatchRequest.seatTimeoutMs` (tối đa bảy ngày) mang ngân sách seat của host dispatch và được trả lại dưới dạng `PlacedSeat.seatTimeoutMs`; host chạy seat chạy nó tới giá trị nhỏ hơn giữa ngân sách đó và cap riêng của mình, và host dispatch chờ verdict trong ngân sách đó cộng một khoảng grace.
+- **Che giấu thông tin nhạy cảm.** Mọi dòng hoạt động seat rút gọn được che các chuỗi có dạng credential bởi runner trước khi gửi và bởi Core trước khi ghi (và lần nữa khi dựng tail). Output của một phiên codex đang chạy chỉ là text đã rút gọn: không bao giờ là một JSONL event frame, dù đang chạy hay khi thoát mà không có message.
+- **ViewDoc.** `details.<taskId>.activeSeats` liệt kê các seat đang giữ slot sống, đọc trong cùng snapshot. `details.<taskId>.recentEvents` loại các dòng `seat.activity.output` (chúng thuộc về tail), nhờ đó các event vòng đời và decision vẫn hiển thị. Một task chờ nhiều decision đang mở có `waitingReason` nêu tên chúng (ví dụ `Waiting on dec_a, dec_b (2 open decisions)`) và `waitDeadlineAt` sớm nhất; một task `frozen_partition` giữ `host_partitioned` và deadline partition của nó.
+- **Telemetry.** Một entry `modelUsage` của Claude có `costBasis` là `"unknown"` giữ lại token và để lần chạy không có giá (`costUsd` null). Một con số token codex không hợp lệ làm báo cáo thành `unavailable` thay vì một giá trị `0` được báo cáo. `wolong stats` in `-`, không phải `0`, cho tổng token của một nhóm không có lần chạy nào được báo cáo.

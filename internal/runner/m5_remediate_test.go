@@ -508,9 +508,9 @@ func TestResolveSeatRouteSpreadsByIndexAndKeepsTheBuilderOut(t *testing.T) {
 	}}
 	auth := harness.Authority{ReadOnly: true}
 	builder := Route{DriverID: "codex"}
-	r1, ind1, err1 := resolveSeatRoute(reg, routing, RoleReviewer, auth, &builder, 1)
-	r2, ind2, err2 := resolveSeatRoute(reg, routing, RoleReviewer, auth, &builder, 2)
-	r4, _, err4 := resolveSeatRoute(reg, routing, RoleReviewer, auth, &builder, 4)
+	r1, ind1, err1 := resolveSeatRoute(reg, routing, RoleReviewer, auth, &builder, 1, nil)
+	r2, ind2, err2 := resolveSeatRoute(reg, routing, RoleReviewer, auth, &builder, 2, nil)
+	r4, _, err4 := resolveSeatRoute(reg, routing, RoleReviewer, auth, &builder, 4, nil)
 	if err1 != nil || err2 != nil || err4 != nil || !ind1 || !ind2 {
 		t.Fatal(err1, err2, err4, ind1, ind2)
 	}
@@ -520,8 +520,8 @@ func TestResolveSeatRouteSpreadsByIndexAndKeepsTheBuilderOut(t *testing.T) {
 	}
 	// with one other route every seat shares it (and is still independent of the builder)
 	only := contract.RoutingConfig{}
-	a, indA, _ := resolveSeatRoute(reg, only, RoleReviewer, auth, &builder, 1)
-	b, indB, _ := resolveSeatRoute(reg, only, RoleReviewer, auth, &builder, 2)
+	a, indA, _ := resolveSeatRoute(reg, only, RoleReviewer, auth, &builder, 1, nil)
+	b, indB, _ := resolveSeatRoute(reg, only, RoleReviewer, auth, &builder, 2, nil)
 	if a != b || !indA || !indB || a.DriverID != "claude-code" {
 		t.Fatalf("%+v %+v", a, b)
 	}

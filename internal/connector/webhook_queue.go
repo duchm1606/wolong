@@ -249,10 +249,26 @@ func (q *FileIngestQueue) Enqueue(ctx context.Context, sig contract.NormalizedSi
 	return rec, nil
 }
 
+// WebhookIngestPager is implemented by a queue that can list the records that
+// come after a given record id (oldest first, the same order as List). A drain
+// uses it to page past a connection it paused, so records of a connection that
+// cannot be delivered right now never starve the other connections queued
+// behind them.
+type WebhookIngestPager interface {
+	ListAfter(ctx context.Context, afterID string, limit int) ([]WebhookIngestRecord, error)
+}
+
 // List returns a consistent oldest-first snapshot of the record files that
 // still exist. A record acknowledged concurrently while List runs is simply
 // absent from the snapshot.
 func (q *FileIngestQueue) List(ctx context.Context, limit int) ([]WebhookIngestRecord, error) {
+	return q.ListAfter(ctx, "", limit)
+}
+
+// ListAfter is List restricted to the records whose id sorts after afterID
+// ("" : from the oldest). Record ids grow with enqueue order, so this is the
+// rest of the queue after that record.
+func (q *FileIngestQueue) ListAfter(ctx context.Context, afterID string, limit int) ([]WebhookIngestRecord, error) {
 	if err := q.checkOpen(); err != nil {
 		return nil, err
 	}
@@ -275,7 +291,7 @@ func (q *FileIngestQueue) List(ctx context.Context, limit int) ([]WebhookIngestR
 			continue
 		}
 		id, ok := ingestRecordIDFromFilename(entry.Name())
-		if !ok {
+		if !ok || (afterID != "" && id <= afterID) {
 			continue
 		}
 		path := filepath.Join(q.dir, entry.Name())

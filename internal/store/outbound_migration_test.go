@@ -48,7 +48,7 @@ func TestOutboundMigrationFreshDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if v, _ := st.SchemaVersion(bg); v != 8 {
+	if v, _ := st.SchemaVersion(bg); v != 9 {
 		t.Fatalf("version %d", v)
 	}
 	wantAllOutboundColumns(t, st.DB())
@@ -141,7 +141,7 @@ func TestOutboundMigrationFromVersion1WithExistingData(t *testing.T) {
 	}
 	var v int
 	_ = db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&v)
-	if v != len(ms) || v != 8 {
+	if v != len(ms) || v != 9 {
 		t.Fatalf("version %d", v)
 	}
 	wantAllOutboundColumns(t, db)

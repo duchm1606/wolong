@@ -10,6 +10,7 @@ import (
 
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/harness"
+	"github.com/duchoang/wolong/internal/redact"
 )
 
 // Milestone 8: the host-scoped half of Core. A remote host reaches Core only
@@ -178,7 +179,7 @@ func (e *Engine) ListPlacedSeats(ctx context.Context, hostID string) ([]contract
 		}
 		rows, err := t.tx.QueryContext(t.ctx, `SELECT s.slot_id, s.task_id, t.project_id, t.home_host_id, t.title, t.ref_kind, t.ref_id,
 				s.seat_id, COALESCE(d.role,''), s.driver_id, COALESCE(d.model,''), COALESCE(d.thinking,''), s.lease_epoch, s.snapshot_ref,
-				COALESCE(d.review_index,0), COALESCE(d.review_total,0), COALESCE(d.base_commit,''), s.started_at
+				COALESCE(d.review_index,0), COALESCE(d.review_total,0), COALESCE(d.base_commit,''), COALESCE(d.seat_timeout_ms,0), s.started_at
 			FROM seat_slots s JOIN tasks t ON t.task_id=s.task_id LEFT JOIN seat_dispatches d ON d.slot_id=s.slot_id
 			WHERE s.host_id=? AND s.state='active' AND s.read_only=1 ORDER BY s.started_at, s.rowid`, hostID)
 		if err != nil {
@@ -187,7 +188,7 @@ func (e *Engine) ListPlacedSeats(ctx context.Context, hostID string) ([]contract
 		for rows.Next() {
 			var p contract.PlacedSeat
 			if err := rows.Scan(&p.SlotID, &p.TaskID, &p.ProjectID, &p.HomeHostID, &p.TaskTitle, &p.RefKind, &p.RefID, &p.SeatID, &p.Role, &p.DriverID, &p.Model, &p.Thinking,
-				&p.LeaseEpoch, &p.SnapshotRef, &p.ReviewIndex, &p.ReviewTotal, &p.BaseCommit, &p.StartedAt); err != nil {
+				&p.LeaseEpoch, &p.SnapshotRef, &p.ReviewIndex, &p.ReviewTotal, &p.BaseCommit, &p.SeatTimeoutMS, &p.StartedAt); err != nil {
 				rows.Close()
 				return err
 			}
@@ -200,6 +201,14 @@ func (e *Engine) ListPlacedSeats(ctx context.Context, hostID string) ([]contract
 		for i := range out {
 			p := &out[i]
 			if p.TaskBody, err = t.signalBody(p.TaskID); err != nil {
+				return err
+			}
+			// The funnel facts come from the ledger, never from the dispatch: a
+			// dispatching host cannot hand a reviewer a ruling nobody made.
+			if p.Rulings, err = t.hostRulings(p.TaskID); err != nil {
+				return err
+			}
+			if p.Assumptions, err = t.openAssumptions(p.TaskID); err != nil {
 				return err
 			}
 			p.ChangedFiles = []string{}
@@ -304,7 +313,7 @@ func (e *Engine) RecordHostSeatActivity(ctx context.Context, hostID, taskID, sea
 	if err := validateSeatActivity(taskID, seatID, kind); err != nil {
 		return err
 	}
-	line := boundLine(summary)
+	line := boundLine(redact.Secrets(summary)) // whatever a seat printed, a credential never reaches the ledger
 	return e.run(ctx, func(t *tc) error {
 		task, err := t.loadTask(taskID)
 		if err != nil {

@@ -79,6 +79,10 @@ func NewLive(cfg LiveConfig) *Live {
 // ID implements harness.Driver.
 func (l *Live) ID() string { return ID }
 
+// DefaultModel implements harness.DefaultModeler: the model a seat that names
+// none runs on ("" when none is configured: the harness's own default, unknown).
+func (l *Live) DefaultModel() string { return l.cfg.DefaultModel }
+
 // Capabilities implements harness.Driver.
 func (l *Live) Capabilities() harness.CapabilitySet { return l.caps }
 

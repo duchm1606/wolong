@@ -617,7 +617,7 @@ func TestHarnessAgnosticRoutingObeysTheCeiling(t *testing.T) {
 	}
 	// a configured route that fits is used, with its model
 	route, _, err = resolveRoute(reg, contract.RoutingConfig{Routes: []contract.SeatRoute{{Role: RoleScout, DriverID: "codex", Model: "m2", Thinking: "high"}}}, RoleScout, ro, nil)
-	if err != nil || route != (Route{DriverID: "codex", Model: "m2", Thinking: "high", Configured: true}) {
+	if err != nil || route != (Route{DriverID: "codex", Model: "m2", Thinking: "high", Configured: true, Effective: "m2"}) {
 		t.Fatalf("configured scout route: %+v %v", route, err)
 	}
 	// an unregistered configured driver falls back to a registered one

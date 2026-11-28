@@ -136,6 +136,7 @@ func runHostRunner(args []string, globals globalOptions, stdout, stderr io.Write
 		Core: client, Registry: reg, HostID: *hostID, Repo: ro.repo, BaseBranch: ro.baseBranch, Projects: ro.projects,
 		DeliveryMode: ro.deliveryMode, DeliveryHook: ro.deliveryHook,
 		UnrestrictedBuilders: ro.fullAccessBuilders, WorkspaceRoot: root, VerifyCmd: ro.verifyCmd, Interval: ro.interval, Log: stderr,
+		SeatTimeout: ho.timeout, // 0 (omitted): the runner's 30 minute default
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)

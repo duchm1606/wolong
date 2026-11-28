@@ -51,6 +51,12 @@ const (
 	// stuck-loop breaker instead of being relaunched forever.
 	FamilyDecisionRejected = "funnel_decision_rejected"
 	FamilyDecisionReasked  = "funnel_decision_reasked"
+	// FamilyDecisionMultiple: the seat asked more than one question in one
+	// answer. A park episode asks exactly one, so none was opened.
+	FamilyDecisionMultiple = "funnel_decision_multiple"
+
+	// maxQuotedQuestions bounds the questions a multi-ask rejection quotes back.
+	maxQuotedQuestions = 5
 )
 
 var choiceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -62,9 +68,14 @@ var reservedChoiceIDs = []string{"abort_task", "grant_write", "keep_read_only", 
 // funnelReport is what a seat's answer asked of the ledger.
 type funnelReport struct {
 	assumptions []string
-	// decision is the first well-formed packet (a scout bundles every value gap
-	// into ONE decision); nil when there is none.
+	// decision is THE question of the run: the one well-formed packet of an
+	// answer that has exactly one NEEDS_DECISION line; nil otherwise.
 	decision *packet
+	// asks are every NEEDS_DECISION line of the answer, in order, as a short
+	// description of the question each one asked. More than one is a multi-ask:
+	// one park episode asks exactly one question, so none of them is opened and
+	// the caller rejects the answer instead of silently keeping the first.
+	asks []string
 	// dropped says, for each reported item that was not accepted, why.
 	dropped []string
 	// badDecisions says why each NEEDS_DECISION line that was not a valid packet
@@ -132,14 +143,36 @@ func parseFunnel(out, prompt string) funnelReport {
 				why := "a NEEDS_DECISION line that is not a valid packet: " + err.Error()
 				rep.dropped = append(rep.dropped, why)
 				rep.badDecisions = append(rep.badDecisions, why)
-			case rep.decision != nil:
-				rep.dropped = append(rep.dropped, "a second NEEDS_DECISION (a run asks one bundled question)")
+				rep.asks = append(rep.asks, "(malformed) "+clip(funnelText(candidate[len(keyNeedsDecision):]), 160))
 			default:
-				rep.decision = p
+				rep.asks = append(rep.asks, clip(p.summary, 160))
+				if rep.decision == nil {
+					rep.decision = p
+				}
 			}
 		}
 	}
+	if len(rep.asks) > 1 {
+		rep.decision = nil // a multi-ask opens nothing: see consumeFunnel
+	}
 	return rep
+}
+
+// quotedAsks renders the questions of a multi-ask, numbered and bounded.
+func quotedAsks(asks []string) string {
+	shown := asks
+	if len(shown) > maxQuotedQuestions {
+		shown = shown[:maxQuotedQuestions]
+	}
+	parts := make([]string, len(shown))
+	for i, q := range shown {
+		parts[i] = fmt.Sprintf("%d) %q", i+1, q)
+	}
+	out := strings.Join(parts, " ")
+	if n := len(asks) - len(shown); n > 0 {
+		out += fmt.Sprintf(" and %d more", n)
+	}
+	return out
 }
 
 // hasKeyword reports whether line starts with key, ASCII letter case ignored.
@@ -312,6 +345,16 @@ func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, 
 			continue
 		}
 		say("assumption", fmt.Sprintf("%s: %s", a.ID, clip(a.Text, 200)))
+	}
+	if len(rep.asks) > 1 {
+		// One park episode asks exactly one question. Opening the first and dropping
+		// the rest would lose a gap without anyone noticing, so nothing is opened: the
+		// operator sees every question on the tail, and a builder's cycle fails with
+		// all of them quoted back, so the next attempt asks one and keeps the others.
+		say("funnel_rejected", fmt.Sprintf("the seat asked %d questions in one answer; one park episode asks exactly one, so none was opened: %s", len(rep.asks), quotedAsks(rep.asks)))
+		res.rejected = fmt.Sprintf("you wrote %d NEEDS_DECISION lines in one answer, so NO question was asked: a run asks exactly one. Your questions were: %s. Ask again with exactly one NEEDS_DECISION line, bundling into its choices only what one reply can settle; keep every independent question for a later run, after this one is ruled", len(rep.asks), quotedAsks(rep.asks))
+		res.family = FamilyDecisionMultiple
+		return res
 	}
 	if rep.decision == nil {
 		if len(rep.badDecisions) > 0 {

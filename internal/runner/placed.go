@@ -156,9 +156,17 @@ func (r *Runner) runPlaced(ctx context.Context, s contract.PlacedSeat) {
 	key := "placed:" + s.SlotID
 	say := r.emitter(s.TaskID, s.SeatID)
 	// The task as the prompts see it: the text is untrusted data, framed as such by them.
-	rt := contract.RunnableTask{TaskID: s.TaskID, ProjectID: s.ProjectID, Title: s.TaskTitle, RefKind: s.RefKind, RefID: s.RefID, Body: s.TaskBody}
+	// The rulings and assumptions are the ledger's, as Core listed them with the seat.
+	rt := contract.RunnableTask{TaskID: s.TaskID, ProjectID: s.ProjectID, Title: s.TaskTitle, RefKind: s.RefKind, RefID: s.RefID, Body: s.TaskBody,
+		Rulings: s.Rulings, Assumptions: s.Assumptions}
 	role := placedRole(s)
-	route := Route{DriverID: s.DriverID, Model: s.Model, Thinking: s.Thinking}
+	route := withEffective(r.cfg.Registry, Route{DriverID: s.DriverID, Model: s.Model, Thinking: s.Thinking})
+	// The seat runs to the shorter of this host's own cap and the budget the
+	// dispatching host gave it (which waits that budget plus a grace for it).
+	var budget time.Duration
+	if s.SeatTimeoutMS > 0 {
+		budget = time.Duration(s.SeatTimeoutMS) * time.Millisecond
+	}
 	auth := harness.Authority{ReadOnly: true}
 	retry := false // a result that could not reach Core is kept for the next attempt: the slot stays held
 	defer func() {
@@ -172,7 +180,7 @@ func (r *Runner) runPlaced(ctx context.Context, s contract.PlacedSeat) {
 		c, cancel := bg()
 		defer cancel()
 		err := r.cfg.Core.RecordReviewVerdict(c, contract.ReviewVerdictRequest{
-			TaskID: s.TaskID, LeaseEpoch: s.LeaseEpoch, CommitSHA: s.SnapshotRef, SeatID: s.SeatID, DriverID: route.DriverID, Model: route.Model, Verdict: verdict, Summary: summary,
+			TaskID: s.TaskID, LeaseEpoch: s.LeaseEpoch, CommitSHA: s.SnapshotRef, SeatID: s.SeatID, DriverID: route.DriverID, Model: route.modelLabel(), Verdict: verdict, Summary: summary,
 		})
 		if err != nil {
 			if coreErr(err) == nil { // not a refusal: Core was not reached
@@ -238,7 +246,7 @@ func (r *Runner) runPlaced(ctx context.Context, s contract.PlacedSeat) {
 		say("started", fmt.Sprintf("read-only scout on %s at %s (host %s)", route.DriverID, short(snap.Commit), r.cfg.HostID))
 		prompt := scoutPrompt(rt, snap.Commit) + scoutBaseNote(proj.wt.BaseBranch)
 		out, err := r.runSeat(ctx, route, harness.SeatSpec{
-			SeatID: s.SeatID, TaskID: s.TaskID, Role: role, Authority: auth, Workdir: snap.Path, Prompt: prompt,
+			SeatID: s.SeatID, TaskID: s.TaskID, Role: role, Authority: auth, Workdir: snap.Path, Prompt: prompt, Timeout: budget,
 		}, s.LeaseEpoch)
 		switch {
 		case ctx.Err() != nil:
@@ -254,9 +262,13 @@ func (r *Runner) runPlaced(ctx context.Context, s contract.PlacedSeat) {
 	}
 
 	say("started", fmt.Sprintf("%s reviews commit %s on %s (host %s)", s.SeatID, short(snap.Commit), route.DriverID, r.cfg.HostID))
-	prompt := reviewPrompt(rt, Worktree{Branch: oneLine(s.Branch)}, snap.Commit, s.ReviewIndex, s.ReviewTotal)
+	base := ""
+	if commitIDPattern.MatchString(s.BaseCommit) {
+		base = s.BaseCommit
+	}
+	prompt := reviewPrompt(rt, reviewTarget{Commit: snap.Commit, Branch: s.Branch, Base: base, Changed: s.ChangedFiles, Detached: true}, s.ReviewIndex, s.ReviewTotal)
 	out, err := r.runSeat(ctx, route, harness.SeatSpec{
-		SeatID: s.SeatID, TaskID: s.TaskID, Role: role, Authority: auth, Workdir: snap.Path, Prompt: prompt,
+		SeatID: s.SeatID, TaskID: s.TaskID, Role: role, Authority: auth, Workdir: snap.Path, Prompt: prompt, Timeout: budget,
 	}, s.LeaseEpoch)
 	if ctx.Err() != nil {
 		return

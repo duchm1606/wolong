@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -49,6 +50,49 @@ type WorktreeManager struct {
 	BaseBranch string
 	// VerifyTimeout bounds one verification command (0: 10 minutes).
 	VerifyTimeout time.Duration
+	// ArtifactExcludes are patterns of paths that are build or tool artifacts of
+	// the project (for example "__pycache__" or "*.pyc"), never part of a task's
+	// work: the runner neither commits them for a builder nor counts them as
+	// uncommitted changes. A pattern matches a whole path or any one component of
+	// it (path.Match syntax).
+	ArtifactExcludes []string
+}
+
+// excluded reports whether p (slash-separated, relative to the worktree) is an
+// artifact the project excludes.
+func (m *WorktreeManager) excluded(p string) bool {
+	if m == nil || len(m.ArtifactExcludes) == 0 {
+		return false
+	}
+	p = strings.TrimSuffix(p, "/")
+	parts := strings.Split(p, "/")
+	for _, pat := range m.ArtifactExcludes {
+		pat = strings.TrimSuffix(strings.TrimSpace(pat), "/")
+		if pat == "" {
+			continue
+		}
+		if ok, _ := path.Match(pat, p); ok {
+			return true
+		}
+		for _, c := range parts {
+			if ok, _ := path.Match(pat, c); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ValidArtifactExclude reports whether pattern is a usable artifact pattern.
+func ValidArtifactExclude(pattern string) error {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" || strings.HasPrefix(pattern, "/") || strings.Contains(pattern, "..") {
+		return fmt.Errorf("artifact exclude %q must be a relative pattern", pattern)
+	}
+	if _, err := path.Match(pattern, ""); err != nil {
+		return fmt.Errorf("artifact exclude %q: %w", pattern, err)
+	}
+	return nil
 }
 
 // repoLocks serializes, inside this process, the git operations that mutate one
@@ -180,9 +224,7 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 
 // gitEnvIn is git with extra environment entries (KEY=value) after gitEnv's.
 func gitEnvIn(ctx context.Context, dir string, extra []string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = gitEnv(extra...)
+	cmd := gitCmd(ctx, dir, extra, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -193,6 +235,14 @@ func gitEnvIn(ctx context.Context, dir string, extra []string, args ...string) (
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// gitCmd is a git invocation in dir with gitEnv's environment plus extra.
+func gitCmd(ctx context.Context, dir string, extra []string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = gitEnv(extra...)
+	return cmd
 }
 
 // SourceHead is the commit the task worktrees fork from right now: the tip of
@@ -315,8 +365,19 @@ func (w Worktree) CommitPending(ctx context.Context, message string) (string, er
 		}
 	}
 	sort.Strings(extra)
-	if _, err := gitEnvIn(ctx, w.Path, extra, "add", "-A"); err != nil {
+	paths, _, err := w.Pending(ctx)
+	if err != nil {
 		return "", err
+	}
+	if len(paths) == 0 {
+		return "", errors.New("nothing to commit (artifact excludes left out)")
+	}
+	add := gitCmd(ctx, w.Path, append(extra, "GIT_LITERAL_PATHSPECS=1"), "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul")
+	add.Stdin = strings.NewReader(strings.Join(paths, "\x00"))
+	var stderr bytes.Buffer
+	add.Stderr = &stderr
+	if err := add.Run(); err != nil {
+		return "", fmt.Errorf("git add: %w: %s", err, clip(stderr.String(), 400))
 	}
 	if _, err := gitEnvIn(ctx, w.Path, extra, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "--no-verify", "-q", "-m", message); err != nil {
 		return "", err
@@ -407,10 +468,11 @@ func MatchMarkers(configured, paths []string, diff string, truncated bool) []str
 	return out
 }
 
-// Dirty reports whether the worktree holds uncommitted changes.
+// Dirty reports whether the worktree holds uncommitted changes (artifacts the
+// project excludes do not count).
 func (w Worktree) Dirty(ctx context.Context) (bool, error) {
-	out, err := git(ctx, w.Path, "status", "--porcelain")
-	return out != "", err
+	paths, _, err := w.Pending(ctx)
+	return len(paths) > 0, err
 }
 
 // VerifyResult is what the runner itself observed running the verification command.

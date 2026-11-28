@@ -249,6 +249,26 @@ func (r *Registry) get(id string) (Driver, error) {
 	return d, nil
 }
 
+// DefaultModeler is implemented by a driver that knows which model a seat that
+// names none runs on (an operator-configured default). It is optional: a driver
+// that does not implement it, or answers "", leaves the model unknown.
+type DefaultModeler interface {
+	DefaultModel() string
+}
+
+// DefaultModel is the model a seat that names none runs on with driver id, ""
+// when the driver does not say (or is not registered).
+func (r *Registry) DefaultModel(id string) string {
+	d, err := r.get(id)
+	if err != nil {
+		return ""
+	}
+	if dm, ok := d.(DefaultModeler); ok {
+		return dm.DefaultModel()
+	}
+	return ""
+}
+
 // CheckCeiling verifies authority against a registered driver's capabilities.
 func (r *Registry) CheckCeiling(id string, a Authority) error {
 	d, err := r.get(id)

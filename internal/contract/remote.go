@@ -119,6 +119,21 @@ type PlacedSeat struct {
 	ChangedFiles []string `json:"changedFiles"`
 	BaseCommit   string   `json:"baseCommit,omitempty"`
 
+	// SeatTimeoutMS is the execution budget the dispatching host gave the seat, in
+	// milliseconds (0: none given). The host that runs the seat runs it to the
+	// minimum of this budget and its own cap.
+	SeatTimeoutMS int64 `json:"seatTimeoutMs,omitempty"`
+
+	// Rulings and Assumptions are what the task's ledger holds of the ambiguity
+	// funnel: the effective human rulings on questions seats asked, and the
+	// assumptions still open. Core fills them from its own ledger when it lists
+	// the seat, never from anything the dispatching host sent, so a reviewer on
+	// any host judges the change against the same rulings. The question, choice
+	// label and assumption texts were authored by a seat: untrusted data; only the
+	// chosen choice id is the human's.
+	Rulings     []Ruling     `json:"rulings,omitempty"`
+	Assumptions []Assumption `json:"assumptions,omitempty"`
+
 	StartedAt int64 `json:"startedAt"`
 }
 

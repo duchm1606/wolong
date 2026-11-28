@@ -28,6 +28,8 @@ const (
 	TailKindFact           = "fact"
 	TailKindDecisionOpened = "decision_opened"
 	TailKindLifecycle      = "lifecycle"
+	// TailKindOutput is a curated line of what a seat printed while it ran.
+	TailKindOutput = "output"
 )
 
 // TailLine is one curated activity line.

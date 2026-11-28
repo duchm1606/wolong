@@ -100,7 +100,7 @@ Commands:
                                          blast-radius rules, and acceptance only on a runner-verified commit
                                          --base-branch is the ref of --repo that worktrees fork from (default: its HEAD)
                                          --projects-file serves several projects from one runner: a JSON object
-                                         {"<projectId>": {"repoPath": DIR, "baseBranch": REF, "verifyCmd": CMD}};
+                                         {"<projectId>": {"repoPath": DIR, "baseBranch": REF, "verifyCmd": CMD, "artifactExcludes": [GLOB...]}};
                                          --repo/--verify-cmd stay the default of every project not listed, and it may
                                          be used without --repo (each project then needs a verifyCmd or --verify-cmd)
                                          --full-access-builders runs builder seats with NO sandbox, with the full

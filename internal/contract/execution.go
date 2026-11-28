@@ -83,6 +83,15 @@ type CompletionFacts struct {
 	VerifyCmd          string   `json:"verifyCmd,omitempty"`
 	VerifyExitCode     int      `json:"verifyExitCode"`
 	VerifyOutputDigest string   `json:"verifyOutputDigest,omitempty"`
+	// BuilderDriverID, BuilderModel and BuilderThinking are the route the builder
+	// seat that produced CommitSHA actually ran on, as its runner observed it (the
+	// model is the effective one: the harness default it resolved to when the route
+	// named none; "" when unknown). They describe the work and grant nothing: a
+	// home host uses them to keep the commit's reviewers independent of its
+	// builder after a restart, instead of guessing from the routing in force.
+	BuilderDriverID string `json:"builderDriverId,omitempty"`
+	BuilderModel    string `json:"builderModel,omitempty"`
+	BuilderThinking string `json:"builderThinking,omitempty"`
 }
 
 // CycleRecord is one execution cycle of a (task, lease epoch).
@@ -151,6 +160,19 @@ type RunnableTask struct {
 	// human's.
 	Rulings     []Ruling     `json:"rulings,omitempty"`
 	Assumptions []Assumption `json:"assumptions,omitempty"`
+	// BuilderDriverID, BuilderModel and BuilderThinking are the builder route the
+	// completion fact of CommitSHA recorded (see CompletionFacts); empty when it
+	// recorded none. Only write tasks carry them.
+	BuilderDriverID string `json:"builderDriverId,omitempty"`
+	BuilderModel    string `json:"builderModel,omitempty"`
+	BuilderThinking string `json:"builderThinking,omitempty"`
+	// PlaceableDrivers maps every driver id an online, non-draining host other
+	// than the asking one advertised to the capabilities it advertised for it,
+	// so a home host can route a read-only seat to a harness only another host
+	// runs: placement itself is still Core's (DispatchReadOnlySeat), which
+	// re-checks the ceiling against the host it picks. Only write tasks carry it;
+	// nil means the answerer does not say (an older Core).
+	PlaceableDrivers map[string][]string `json:"placeableDrivers,omitempty"`
 }
 
 // Bounds of what RunnableTask carries of the funnel ledger.

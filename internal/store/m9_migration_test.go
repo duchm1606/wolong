@@ -26,7 +26,7 @@ func TestM9MigrationFreshDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if v, _ := st.SchemaVersion(bg); v != 8 {
+	if v, _ := st.SchemaVersion(bg); v != 9 {
 		t.Fatalf("version %d", v)
 	}
 	db := st.DB()
@@ -107,7 +107,7 @@ func TestM9MigrationPopulatedV7Database(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	defer db.Close()
 	ms, err := loadMigrations()
-	if err != nil || len(ms) != 8 {
+	if err != nil || len(ms) != 9 {
 		t.Fatal(err, len(ms))
 	}
 	if ms[7].version != 8 || !strings.Contains(ms[7].sql, "seat_usage") {
@@ -125,7 +125,7 @@ func TestM9MigrationPopulatedV7Database(t *testing.T) {
 	}
 	var v int
 	_ = db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&v)
-	if v != 8 {
+	if v != 9 {
 		t.Fatalf("version %d", v)
 	}
 	wantAllSeatUsageColumns(t, db)
@@ -142,7 +142,7 @@ func TestM9MigrationPopulatedV7Database(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&n)
-	if n != 8 {
+	if n != 9 {
 		t.Fatalf("%d migrations recorded", n)
 	}
 }

@@ -96,6 +96,10 @@ func NewLive(cfg LiveConfig) *Live {
 // ID implements harness.Driver.
 func (l *Live) ID() string { return ID }
 
+// DefaultModel implements harness.DefaultModeler: the model a seat that names
+// none runs on ("" when none is configured: the harness's own default, unknown).
+func (l *Live) DefaultModel() string { return l.cfg.Model }
+
 // Capabilities implements harness.Driver.
 func (l *Live) Capabilities() harness.CapabilitySet { return l.caps }
 
@@ -306,8 +310,11 @@ func (s *lastMessageSession) Stop(ctx context.Context) error {
 
 // Output implements harness.Session: the agent's last message once the process
 // has ended and wrote one. While it runs, or when codex wrote none (it failed
-// before answering), it is the captured output, which is then the best evidence
-// there is.
+// before answering), it is curated text only: the newest agent message of the
+// event stream, else whatever plain text codex printed (an error before it could
+// answer). It never returns an event frame of the JSON stream: a frame carries
+// tool calls, commands and their output verbatim (credentials included), which
+// is a raw transcript, not an answer. With nothing curated yet it is "".
 func (s *lastMessageSession) Output() string {
 	if s.Session.PID() == 0 {
 		s.collect()
@@ -319,7 +326,23 @@ func (s *lastMessageSession) Output() string {
 	if text, ok := codexAgentText(raw); ok {
 		return text
 	}
-	return raw
+	return withoutEventFrames(raw)
+}
+
+// withoutEventFrames drops every line of raw that is a JSON object (an event
+// frame, whatever its type, or a frame cut short by the bounded capture) and
+// keeps the plain text lines.
+func withoutEventFrames(raw string) string {
+	lines := strings.Split(raw, "\n")
+	kept := lines[:0]
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[earlier output truncated]") {
+			continue
+		}
+		kept = append(kept, l)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 // Usage implements harness.UsageReporter.

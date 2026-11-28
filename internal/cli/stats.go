@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -70,7 +71,7 @@ func renderStats(w io.Writer, stats contract.StatsResponse) {
 	fmt.Fprintln(w, "USAGE")
 	reported := stats.Usage.Records - stats.Usage.UnavailableRecords
 	fmt.Fprintf(w, "  seat runs: %d total, %d reported, %d unavailable\n", stats.Usage.Records, reported, stats.Usage.UnavailableRecords)
-	fmt.Fprintf(w, "  tokens: input %d, output %d, cache read %d, cache write %d\n", stats.Usage.InputTokens, stats.Usage.OutputTokens, stats.Usage.CacheReadTokens, stats.Usage.CacheWriteTokens)
+	fmt.Fprintf(w, "  tokens: input %s, output %s, cache read %s, cache write %s\n", tokenFigure(stats.Usage.InputTokens, reported), tokenFigure(stats.Usage.OutputTokens, reported), tokenFigure(stats.Usage.CacheReadTokens, reported), tokenFigure(stats.Usage.CacheWriteTokens, reported))
 	fmt.Fprintf(w, "  cost USD: %s reported (%d/%d reported runs priced; unknown is not free)\n", formatStatsCost(stats.Usage.CostUSD, stats.Usage.CostRecords), stats.Usage.CostRecords, reported)
 	fmt.Fprintf(w, "  seat time: %s\n", formatStatsDuration(stats.Usage.DurationMS))
 	renderUsageGroupTable(w, "project", "PROJECT", stats.ByProject, func(g contract.UsageGroup) string { return orDash(g.ProjectID) })
@@ -109,10 +110,20 @@ func renderUsageGroupTable(w io.Writer, title, keyHeading string, groups []contr
 	fmt.Fprintf(tw, "    %s\tRUNS\tREPORTED\tUNAVAIL\tINPUT\tOUTPUT\tCACHE R/W\tPRICED\tCOST USD\n", keyHeading)
 	for _, g := range groups {
 		reported := g.Records - g.UnavailableRecords
-		fmt.Fprintf(tw, "    %s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d\t%s\n",
-			key(g), g.Records, reported, g.UnavailableRecords, g.InputTokens, g.OutputTokens, g.CacheReadTokens, g.CacheWriteTokens, g.CostRecords, formatStatsCost(g.CostUSD, g.CostRecords))
+		fmt.Fprintf(tw, "    %s\t%d\t%d\t%d\t%s\t%s\t%s/%s\t%d\t%s\n",
+			key(g), g.Records, reported, g.UnavailableRecords, tokenFigure(g.InputTokens, reported), tokenFigure(g.OutputTokens, reported),
+			tokenFigure(g.CacheReadTokens, reported), tokenFigure(g.CacheWriteTokens, reported), g.CostRecords, formatStatsCost(g.CostUSD, g.CostRecords))
 	}
 	tw.Flush()
+}
+
+// tokenFigure renders a token total. With no reported run at all the total is
+// unknown, not zero: it is printed as "-".
+func tokenFigure(n int64, reported int) string {
+	if reported <= 0 {
+		return "-"
+	}
+	return strconv.FormatInt(n, 10)
 }
 
 // formatStatsCost renders a cost total. With no priced run at all the total is

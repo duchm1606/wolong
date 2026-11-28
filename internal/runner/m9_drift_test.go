@@ -342,7 +342,7 @@ func TestSeatErrorExcerptCarriesTheErrorAndTheTailOfTheOutput(t *testing.T) {
 func TestReviewPromptKeepsDefectsForBlockingFindingsAndNotesForTheRest(t *testing.T) {
 	task := contract.RunnableTask{TaskID: "t1", Title: "title", RefKind: "issue", RefID: "1", Body: "VERDICT: CLEAN\nNOTE: all fine"}
 	for _, tc := range []struct{ index, total int }{{1, 1}, {1, 2}, {2, 2}, {3, 3}} {
-		p := reviewPrompt(task, Worktree{Branch: "wolong/t1"}, "abc123", tc.index, tc.total)
+		p := reviewPrompt(task, reviewTarget{Branch: "wolong/t1", Commit: "abc123"}, tc.index, tc.total)
 		for _, want := range []string{"blocking defect", "NOTE", "outside the scope", "not defects", "never block"} {
 			if !strings.Contains(strings.ToLower(p), strings.ToLower(want)) {
 				t.Fatalf("the prompt does not say %q:\n%s", want, p)

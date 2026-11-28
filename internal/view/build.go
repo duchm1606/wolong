@@ -189,7 +189,11 @@ func (b *builder) build(principalID string, now time.Time) (Doc, error) {
 		if err != nil {
 			return doc, err
 		}
-		doc.Details[r.TaskID] = TaskDetail{ActiveSeats: []string{}, RecordedAssumptions: asm, RecentEvents: evs}
+		seats, err := b.activeSeats(r.TaskID)
+		if err != nil {
+			return doc, err
+		}
+		doc.Details[r.TaskID] = TaskDetail{ActiveSeats: seats, RecordedAssumptions: asm, RecentEvents: evs}
 	}
 	return doc, nil
 }
@@ -230,12 +234,63 @@ func tabs(scopes []string, rows []Row, archived int) []Tab {
 	return append(out, Tab{ID: "archived", Label: "Archived", Count: archived})
 }
 
-func (b *builder) rows(inScope, canOperate func(string) bool, decideTasks map[string]bool, inbox []InboxItem) ([]Row, int, error) {
-	waiting := map[string]InboxItem{}
-	for _, it := range inbox {
-		if _, ok := waiting[it.TaskID]; !ok {
-			waiting[it.TaskID] = it
+// activeSeats are the seat ids of a task that hold an active slot right now (on
+// any host), sorted, read in the same snapshot as the rest of the document.
+// Never nil.
+func (b *builder) activeSeats(taskID string) ([]string, error) {
+	rs, err := b.tx.QueryContext(b.ctx, `SELECT DISTINCT seat_id FROM seat_slots WHERE task_id=? AND state='active' ORDER BY seat_id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rs.Close()
+	out := []string{}
+	for rs.Next() {
+		var id string
+		if err := rs.Scan(&id); err != nil {
+			return nil, err
 		}
+		out = append(out, id)
+	}
+	return out, rs.Err()
+}
+
+// maxWaitingIDs bounds the decision ids a waiting reason names.
+const maxWaitingIDs = 5
+
+// waitingOn is the waiting reason of a task parked on open decisions: every one
+// of them (bounded), never only the first.
+func waitingOn(items []InboxItem) string {
+	ids := make([]string, 0, len(items))
+	for i, it := range items {
+		if i == maxWaitingIDs {
+			ids = append(ids, fmt.Sprintf("+%d more", len(items)-maxWaitingIDs))
+			break
+		}
+		ids = append(ids, it.DecisionID)
+	}
+	reason := "Waiting on " + strings.Join(ids, ", ")
+	if len(items) > 1 {
+		reason += fmt.Sprintf(" (%d open decisions)", len(items))
+	}
+	return reason
+}
+
+// earliestExpiry is the soonest expiresAt of the decisions (nil when none has one).
+func earliestExpiry(items []InboxItem) *int64 {
+	var out *int64
+	for _, it := range items {
+		if it.ExpiresAt != nil && (out == nil || *it.ExpiresAt < *out) {
+			v := *it.ExpiresAt
+			out = &v
+		}
+	}
+	return out
+}
+
+func (b *builder) rows(inScope, canOperate func(string) bool, decideTasks map[string]bool, inbox []InboxItem) ([]Row, int, error) {
+	waiting := map[string][]InboxItem{}
+	for _, it := range inbox {
+		waiting[it.TaskID] = append(waiting[it.TaskID], it)
 	}
 	rs, err := b.tx.QueryContext(b.ctx, `SELECT task_id, project_id, ref_kind, ref_id, ref_url, title, status, lifecycle_tier, write_authority, lease_epoch, updated_at,
 		home_host_id, COALESCE(stop_state,''), wait_deadline_at, waiting_reason, queued_at IS NOT NULL, archive_grace_until IS NOT NULL, archive_claimed_at IS NOT NULL,
@@ -284,11 +339,11 @@ func (b *builder) rows(inScope, canOperate func(string) bool, decideTasks map[st
 		case r.Status == "parked_waiting":
 			r.WaitingReason = reason
 		}
-		if it, ok := waiting[r.TaskID]; ok {
-			r.WaitingReason = "Waiting on " + it.DecisionID
-			if r.Status != "frozen_partition" {
-				r.WaitDeadlineAt = it.ExpiresAt
-			}
+		// A frozen task waits on its host first: the partition reason and deadline
+		// stand, whatever decisions are also open.
+		if items := waiting[r.TaskID]; len(items) > 0 && r.Status != "frozen_partition" {
+			r.WaitingReason = waitingOn(items)
+			r.WaitDeadlineAt = earliestExpiry(items)
 		}
 		if decideTasks[r.TaskID] {
 			r.AllowedActions = append(r.AllowedActions, "decide")
@@ -728,7 +783,9 @@ func (b *builder) recordedAssumptions(taskID string) ([]contract.Assumption, err
 }
 
 func (b *builder) recentEvents(taskID string) ([]Event, error) {
-	rs, err := b.tx.QueryContext(b.ctx, `SELECT seq, at, kind, summary FROM events WHERE task_id=? ORDER BY seq DESC LIMIT ?`, taskID, recentEventLimit)
+	// A seat's streamed output lines are the tail's business (TailView): here they
+	// would crowd the lifecycle and decision events out of the bounded window.
+	rs, err := b.tx.QueryContext(b.ctx, `SELECT seq, at, kind, summary FROM events WHERE task_id=? AND kind<>'seat.activity.output' ORDER BY seq DESC LIMIT ?`, taskID, recentEventLimit)
 	if err != nil {
 		return nil, err
 	}

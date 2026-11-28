@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/duchoang/wolong/internal/contract"
+	"github.com/duchoang/wolong/internal/redact"
 	"github.com/duchoang/wolong/internal/store"
 )
 
@@ -175,7 +176,7 @@ func BuildTail(ctx context.Context, st *store.Store, principalID, taskID, seatID
 		if err := rows.Scan(&l.Seq, &l.At, &k, &text); err != nil {
 			return tv, err
 		}
-		l.Kind, l.Text = tailKind(k), clipText(text)
+		l.Kind, l.Text = tailKind(k), clipText(redact.Secrets(text)) // a line recorded before redaction existed is masked here too
 		tv.Lines = append(tv.Lines, l)
 	}
 	return tv, rows.Err()
@@ -188,6 +189,8 @@ func tailKind(kind string) string {
 		return TailKindDecisionOpened
 	case kind == "evidence.attached", kind == "task.facts_recorded", kind == "seat.review_recorded", strings.HasPrefix(kind, "task.write."):
 		return TailKindFact
+	case kind == "seat.activity.output":
+		return TailKindOutput
 	}
 	return TailKindLifecycle
 }

@@ -299,3 +299,19 @@ func TestRenderStatsUnknownCostIsNeverZeroDollars(t *testing.T) {
 		t.Errorf("$0.0000 appears %d times, want exactly the one priced-at-zero row:\n%s", n, text)
 	}
 }
+
+// A group with no reported run has unknown token totals: "-", never 0.
+func TestRenderStatsUnreportedTokensAreADash(t *testing.T) {
+	var out bytes.Buffer
+	renderStats(&out, contract.StatsResponse{
+		Usage:         contract.UsageTotals{Records: 2, UnavailableRecords: 2},
+		ByDriverModel: []contract.UsageGroup{{DriverID: "codex", Model: "m", UsageTotals: contract.UsageTotals{Records: 2, UnavailableRecords: 2}}},
+		Tasks:         contract.TaskStats{ByStatus: map[string]int{}},
+	})
+	text := out.String()
+	for _, want := range []string{"tokens: input -, output -, cache read -, cache write -", "codex/m       2     0         2        -      -       -/-        0       unknown"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in:\n%s", want, text)
+		}
+	}
+}

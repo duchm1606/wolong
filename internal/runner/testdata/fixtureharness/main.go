@@ -6,7 +6,7 @@
 // (a writable builder) and "-p ..." (a read-only seat). The prompt arrives on
 // stdin. What it does is steered by FIXTURE_* variables of its environment.
 //
-//	FIXTURE_BUILD   commit (default) | nocommit (edits, never runs git: the runner commits) | nochange (edits nothing) | dirty | hang | slowcommit | fail | ask (edits, commits nothing, and ends with FIXTURE_BUILD_SAY: a builder asking a human)
+//	FIXTURE_BUILD   commit (default) | nocommit (edits, never runs git: the runner commits) | nochange (edits nothing) | dirty | hang | slowcommit | fail | crash_mid_edit (edits, then crashes before finishing) | ask (edits, commits nothing, and ends with FIXTURE_BUILD_SAY: a builder asking a human)
 //	FIXTURE_BUILD=ask_until_ruled  like ask, but once its prompt carries a ledger ruling it builds and commits instead and asks nothing more
 //	FIXTURE_BUILD_SAY  verbatim text a builder prints after its work (funnel lines: assumptions, a question)
 //	FIXTURE_SCOUT_SAY  verbatim text a scout prints after its look (funnel lines)
@@ -149,6 +149,10 @@ func builder(args []string, prompt string) {
 		fmt.Println("builder: looked around and changed nothing")
 	case "fail":
 		fmt.Fprintln(os.Stderr, "builder: giving up")
+		os.Exit(3)
+	case "crash_mid_edit":
+		write()
+		fmt.Fprintln(os.Stderr, "builder: crashed half way through the edit")
 		os.Exit(3)
 	case "nocommit":
 		write()

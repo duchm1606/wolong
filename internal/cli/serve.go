@@ -393,7 +393,9 @@ type harnessOptions struct {
 	devinArgs                                   []string
 	devinAutoApprove                            bool
 
-	// timeout is the default session timeout of every live driver (0: none).
+	// timeout bounds every seat session the runner runs (runner.Config.SeatTimeout)
+	// and is the default session timeout of every live driver (0: the runner's
+	// 30 minute default).
 	timeout time.Duration
 
 	// liveOnly registers ONLY the drivers whose binary flag is set: no no-op stub
@@ -648,6 +650,7 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 			DeliveryMode: opts.runner.deliveryMode, DeliveryHook: opts.runner.deliveryHook,
 			Projects: opts.runner.projects, UnrestrictedBuilders: opts.runner.fullAccessBuilders, WorkspaceRoot: opts.hosts.workspaceRoot,
 			VerifyCmd: opts.runner.verifyCmd, Interval: opts.runner.interval, Log: opts.log,
+			SeatTimeout: opts.harnesses.timeout, // 0 (omitted): the runner's 30 minute default
 		})
 		if err != nil {
 			return fail(err)
@@ -764,7 +767,7 @@ func addHarnessFlags(fs *flag.FlagSet, ho *harnessOptions) (devinArgs *string) {
 	fs.StringVar(&ho.devinReadOnlyMode, "devin-read-only-mode", "", "ACP session mode id that makes a devin seat read-only; without it devin cannot enforce read-only; needs --devin-bin")
 	fs.StringVar(&ho.devinWriteMode, "devin-write-mode", "", "ACP session mode id applied to devin seats that are not read-only; needs --devin-bin")
 	fs.BoolVar(&ho.devinAutoApprove, "devin-auto-approve", false, "grant the devin agent's permission requests for seats that are not read-only (default: deny); needs --devin-bin")
-	fs.DurationVar(&ho.timeout, "harness-timeout", 0, "default session timeout of every live harness driver (0: none)")
+	fs.DurationVar(&ho.timeout, "harness-timeout", 0, "bound of every seat session (a seat still running then is killed, process tree and all, and fails as seat_timeout); also the default session timeout of every live harness driver; 0 or omitted: the runner's 30m default")
 	return devinArgs
 }
 
@@ -775,7 +778,7 @@ func addRunnerFlags(fs *flag.FlagSet, ro *runnerOptions) {
 	fs.StringVar(&ro.verifyCmd, "verify-cmd", "", "verification command the runner itself runs (sh -c) in a task worktree after the builder commits; exit 0 is the pass the evidence floor is measured against; needs --repo (or is the default of --projects-file entries that set none)")
 	fs.DurationVar(&ro.interval, "runner-interval", 0, "how often the runner polls for runnable work (default 2s); needs --repo or --projects-file")
 	fs.StringVar(&ro.baseBranch, "base-branch", "", "ref of --repo that task worktrees fork from and changes are measured against (default: the repository's HEAD); needs --repo")
-	fs.StringVar(&ro.projectsFile, "projects-file", "", `JSON file mapping a project id to its own repository: {"proj_a": {"repoPath": "...", "baseBranch": "main", "verifyCmd": "..."}}; one runner then serves several projects at once, and --repo/--verify-cmd stay the default of every project not listed`)
+	fs.StringVar(&ro.projectsFile, "projects-file", "", `JSON file mapping a project id to its own repository: {"proj_a": {"repoPath": "...", "baseBranch": "main", "verifyCmd": "...", "artifactExcludes": ["__pycache__"]}}; one runner then serves several projects at once, and --repo/--verify-cmd stay the default of every project not listed`)
 	fs.StringVar(&ro.deliveryMode, "delivery-mode", "", `opt in to delivering an accepted task's commit before the task is marked done: "rebase-merge" (rebase it onto --base-branch, verify it again, fast-forward --base-branch) or "hook" (rebase and verify, then run --delivery-hook); default: deliver nothing; needs --repo`)
 	fs.StringVar(&ro.deliveryHook, "delivery-hook", "", "shell command (sh -c, in the task worktree, with WOLONG_TASK_ID, WOLONG_PROJECT_ID, WOLONG_BRANCH, WOLONG_BASE_BRANCH, WOLONG_COMMIT and WOLONG_LEASE_EPOCH set) that delivers the accepted commit; needs --delivery-mode hook")
 	fs.BoolVar(&ro.fullAccessBuilders, "full-access-builders", false, "run builder seats with NO sandbox: the full permissions of the host user, in the task's worktree (claude-code bypassPermissions, codex danger-full-access, devin auto-approve); read-only seats stay read-only; needs --repo or --projects-file")
@@ -1056,6 +1059,10 @@ type projectsFileEntry struct {
 	// commit (see runner.ProjectConfig).
 	DeliveryMode string `json:"deliveryMode"`
 	DeliveryHook string `json:"deliveryHook"`
+	// ArtifactExcludes are path patterns of build or tool artifacts of the project
+	// (for example "__pycache__", "*.pyc"): never committed for a builder, never
+	// counted as uncommitted work (see runner.ProjectConfig).
+	ArtifactExcludes []string `json:"artifactExcludes"`
 }
 
 // decodeProjectsFile reads the one JSON object of --projects-file token by
@@ -1120,7 +1127,7 @@ func checkDeliveryFlags(mode, hook, baseBranch string) error {
 }
 
 // loadProjectsFile reads --projects-file: one JSON object mapping a project id
-// to {repoPath, baseBranch, verifyCmd, deliveryMode, deliveryHook}. It is strict (an unknown key or a
+// to {repoPath, baseBranch, verifyCmd, deliveryMode, deliveryHook, artifactExcludes}. It is strict (an unknown key or a
 // second document is an error, so a typo never silently drops a setting) and
 // makes every repoPath absolute.
 func loadProjectsFile(path string) (map[string]runner.ProjectConfig, error) {
@@ -1153,7 +1160,12 @@ func loadProjectsFile(path string) (map[string]runner.ProjectConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		out[id] = runner.ProjectConfig{RepoPath: abs, BaseBranch: e.BaseBranch, VerifyCmd: e.VerifyCmd, DeliveryMode: e.DeliveryMode, DeliveryHook: e.DeliveryHook}
+		for _, pat := range e.ArtifactExcludes {
+			if err := runner.ValidArtifactExclude(pat); err != nil {
+				return nil, fmt.Errorf("--projects-file %s: project %q: %w", path, id, err)
+			}
+		}
+		out[id] = runner.ProjectConfig{RepoPath: abs, BaseBranch: e.BaseBranch, VerifyCmd: e.VerifyCmd, DeliveryMode: e.DeliveryMode, DeliveryHook: e.DeliveryHook, ArtifactExcludes: e.ArtifactExcludes}
 	}
 	return out, nil
 }

@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/duchoang/wolong/internal/contract"
+	"github.com/duchoang/wolong/internal/redact"
 )
 
 // Milestone 5 execution: the fenced completion facts a runner records, the
@@ -357,6 +359,14 @@ func (e *Engine) RecordCompletionFacts(ctx context.Context, hostID string, lease
 			return out, err
 		}
 	}
+	for field, v := range map[string]string{"builderDriverId": f.BuilderDriverID, "builderModel": f.BuilderModel, "builderThinking": f.BuilderThinking} {
+		if len(v) > maxDispatchLabel {
+			return out, invalid("text_too_large", "%s exceeds %d bytes", field, maxDispatchLabel)
+		}
+		if !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+			return out, invalid("bad_text", "%s must be valid text", field)
+		}
+	}
 	seat := f.SeatID
 	if seat == "" {
 		seat = contract.LeadSeatID
@@ -371,8 +381,10 @@ func (e *Engine) RecordCompletionFacts(ctx context.Context, hostID string, lease
 		if err != nil {
 			return err
 		}
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_facts(fact_id, task_id, lease_epoch, seat_id, branch, commit_sha, changed_paths_json, markers_json, verify_cmd, verify_exit_code, verify_output_digest, created_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, newID("fact_"), task.ID, leaseEpoch, seat, f.Branch, f.CommitSHA, mustJSON(paths), mustJSON(markers), f.VerifyCmd, 0, f.VerifyOutputDigest, t.now); err != nil {
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_facts(fact_id, task_id, lease_epoch, seat_id, branch, commit_sha, changed_paths_json, markers_json, verify_cmd, verify_exit_code, verify_output_digest, created_at,
+				builder_driver_id, builder_model, builder_thinking)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, newID("fact_"), task.ID, leaseEpoch, seat, f.Branch, f.CommitSHA, mustJSON(paths), mustJSON(markers), f.VerifyCmd, 0, f.VerifyOutputDigest, t.now,
+			f.BuilderDriverID, f.BuilderModel, f.BuilderThinking); err != nil {
 			return err
 		}
 		out = EvaluateBlastRadius(paths, markers, policy.BlastRadiusRules)
@@ -863,7 +875,7 @@ func (e *Engine) RecordSeatActivity(ctx context.Context, taskID, seatID, kind, s
 	if err := validateSeatActivity(taskID, seatID, kind); err != nil {
 		return err
 	}
-	line := boundLine(summary)
+	line := boundLine(redact.Secrets(summary)) // whatever a seat printed, a credential never reaches the ledger
 	return e.run(ctx, func(t *tc) error {
 		task, err := t.loadTask(taskID)
 		if err != nil {
@@ -909,6 +921,7 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 			}
 			return rows.Err()
 		}
+		var placeable map[string][]string
 		fill := func(from int) error {
 			for i := from; i < len(out); i++ {
 				body, err := t.signalBody(out[i].TaskID)
@@ -926,6 +939,20 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 					if out[i].ActiveReadOnlySeats, err = t.activeReadOnlySeats(out[i].TaskID, out[i].LeaseEpoch); err != nil {
 						return err
 					}
+					if out[i].CommitSHA != "" {
+						err := t.tx.QueryRowContext(t.ctx, `SELECT builder_driver_id, builder_model, builder_thinking FROM task_facts
+							WHERE task_id=? AND lease_epoch=? AND commit_sha=? AND verify_exit_code=0 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+							out[i].TaskID, out[i].LeaseEpoch, out[i].CommitSHA).Scan(&out[i].BuilderDriverID, &out[i].BuilderModel, &out[i].BuilderThinking)
+						if err != nil && !errors.Is(err, sql.ErrNoRows) {
+							return err
+						}
+					}
+					if placeable == nil {
+						if placeable, err = t.placeableDrivers(hostID); err != nil {
+							return err
+						}
+					}
+					out[i].PlaceableDrivers = placeable
 				}
 			}
 			return nil
@@ -947,6 +974,50 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 		return fill(0)
 	})
 	return out, err
+}
+
+// placeableDrivers maps every driver an online, non-draining host OTHER than
+// exceptHost advertised to the union of the capabilities advertised for it
+// (sorted). The asking host knows its own harnesses; what it learns here is what
+// only other hosts can run. Never nil.
+func (t *tc) placeableDrivers(exceptHost string) (map[string][]string, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT capabilities FROM hosts WHERE status='online' AND draining=0 AND host_id<>? ORDER BY host_id`, exceptHost)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sets := map[string]map[string]bool{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var caps map[string][]string
+		if json.Unmarshal([]byte(raw), &caps) != nil {
+			continue
+		}
+		for d, cs := range caps {
+			if sets[d] == nil {
+				sets[d] = map[string]bool{}
+			}
+			for _, c := range cs {
+				sets[d][c] = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make(map[string][]string, len(sets))
+	for d, set := range sets {
+		list := make([]string, 0, len(set))
+		for c := range set {
+			list = append(list, c)
+		}
+		sort.Strings(list)
+		out[d] = list
+	}
+	return out, nil
 }
 
 // activeReadOnlySeats lists, ordered, the seats of the task that hold an active

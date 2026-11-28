@@ -30,6 +30,7 @@ import (
 	"github.com/duchoang/wolong/internal/contract"
 	"github.com/duchoang/wolong/internal/harness"
 	"github.com/duchoang/wolong/internal/harness/proc"
+	"github.com/duchoang/wolong/internal/redact"
 )
 
 // Failure families the stuck-loop breaker compares: two consecutive failed
@@ -98,6 +99,12 @@ type ProjectConfig struct {
 	// WOLONG_BRANCH, WOLONG_BASE_BRANCH, WOLONG_COMMIT and WOLONG_LEASE_EPOCH. A
 	// restart can run it again for the same commit, so it must tolerate that.
 	DeliveryHook string
+	// ArtifactExcludes are path patterns of the project's build or tool artifacts
+	// (see WorktreeManager.ArtifactExcludes): the runner never commits them for a
+	// builder and never counts them as uncommitted work. Verification runs in a
+	// detached checkout of the commit, so what it writes never reaches the
+	// worktree in the first place.
+	ArtifactExcludes []string
 }
 
 // Config configures a Runner.
@@ -132,6 +139,9 @@ type Config struct {
 	// repository (see ProjectConfig). Projects entries set their own.
 	DeliveryMode string
 	DeliveryHook string
+	// ArtifactExcludes are the artifact patterns of the default repository (see
+	// ProjectConfig). Projects entries set their own.
+	ArtifactExcludes []string
 	// UnrestrictedBuilders runs a builder seat with no path confinement at all:
 	// it asks its harness for an empty authority (the full permissions of the
 	// host user, inside the task's worktree as its working directory) instead of
@@ -222,9 +232,9 @@ type taskState struct {
 	// blocked is a blocked escalation the runner owes Core: set when a retry budget
 	// ran out or a delivery could not be done, cleared once Core took it.
 	blocked *pendingBlock
-	// deliveryVerified is the commit the post-rebase verification passed on, so a
-	// retried delivery never delivers a rebased commit nobody verified.
-	deliveryVerified string
+	// declined are the hosts that gave a review seat back without a verdict, by
+	// review retry key: the next dispatch of that seat tries them last.
+	declined map[string][]string
 }
 
 // pendingBlock is what a blocked escalation will say.
@@ -300,6 +310,11 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.SeatRetryBase <= 0 {
 		cfg.SeatRetryBase = 2 * cfg.Interval
 	}
+	for _, pat := range cfg.ArtifactExcludes {
+		if err := ValidArtifactExclude(pat); err != nil {
+			return nil, fmt.Errorf("runner: %w", err)
+		}
+	}
 	if hasDefault {
 		if err := checkDelivery(cfg.DeliveryMode, cfg.DeliveryHook, cfg.BaseBranch); err != nil {
 			return nil, fmt.Errorf("runner: the default repository: %w", err)
@@ -309,7 +324,7 @@ func New(cfg Config) (*Runner, error) {
 	}
 	r := &Runner{
 		cfg:          cfg,
-		wt:           &WorktreeManager{Repo: cfg.Repo, Root: cfg.WorkspaceRoot, BaseBranch: cfg.BaseBranch, VerifyTimeout: cfg.VerifyTimeout},
+		wt:           &WorktreeManager{Repo: cfg.Repo, Root: cfg.WorkspaceRoot, BaseBranch: cfg.BaseBranch, VerifyTimeout: cfg.VerifyTimeout, ArtifactExcludes: cfg.ArtifactExcludes},
 		projects:     map[string]*project{},
 		unconfigured: map[string]bool{},
 		jobs:         map[string]*job{},
@@ -342,8 +357,13 @@ func New(cfg Config) (*Runner, error) {
 		if err := checkDelivery(pc.DeliveryMode, pc.DeliveryHook, pc.BaseBranch); err != nil {
 			return nil, fmt.Errorf("runner: project %q: %w", id, err)
 		}
+		for _, pat := range pc.ArtifactExcludes {
+			if err := ValidArtifactExclude(pat); err != nil {
+				return nil, fmt.Errorf("runner: project %q: %w", id, err)
+			}
+		}
 		r.projects[id] = &project{
-			wt:           &WorktreeManager{Repo: pc.RepoPath, Root: cfg.WorkspaceRoot, BaseBranch: pc.BaseBranch, VerifyTimeout: cfg.VerifyTimeout},
+			wt:           &WorktreeManager{Repo: pc.RepoPath, Root: cfg.WorkspaceRoot, BaseBranch: pc.BaseBranch, VerifyTimeout: cfg.VerifyTimeout, ArtifactExcludes: pc.ArtifactExcludes},
 			verifyCmd:    verify,
 			deliveryMode: pc.DeliveryMode,
 			deliveryHook: pc.DeliveryHook,
@@ -609,7 +629,7 @@ func (r *Runner) taskBusy(taskID string) bool {
 func (r *Runner) stateOf(taskID string, epoch int) *taskState {
 	st := r.state[taskID]
 	if st == nil || st.epoch != epoch {
-		st = &taskState{epoch: epoch, reviews: map[string]map[string]contract.ReviewVerdict{}, seatFails: map[string]int{}}
+		st = &taskState{epoch: epoch, reviews: map[string]map[string]contract.ReviewVerdict{}, seatFails: map[string]int{}, declined: map[string][]string{}}
 		r.state[taskID] = st
 	}
 	return st
@@ -708,8 +728,11 @@ func (r *Runner) track(taskID string, epoch int, label string, sess harness.Sess
 	}
 }
 
-// say writes one curated line to the task's tail under a seat.
+// say writes one curated line to the task's tail under a seat. The line is
+// masked of credentials before it leaves the host: a seat's output, an error a
+// command printed, anything that ends up in a line may carry one.
 func (r *Runner) say(taskID, seatID, kind, line string) {
+	line = redact.Secrets(line)
 	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
 	defer cancel()
 	if err := r.cfg.Core.RecordSeatActivity(ctx, taskID, seatID, kind, line); err != nil {
@@ -728,7 +751,9 @@ func (r *Runner) emitter(taskID, seatID string) func(kind, line string) {
 // reportSeatUsage).
 func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec, epoch int) (string, error) {
 	spec.Model, spec.Thinking = route.Model, route.Thinking
-	spec.Timeout = r.cfg.SeatTimeout
+	if spec.Timeout <= 0 || spec.Timeout > r.cfg.SeatTimeout {
+		spec.Timeout = r.cfg.SeatTimeout // a caller may only shorten this host's cap
+	}
 	spec.Env = map[string]string{
 		"GIT_AUTHOR_NAME": "wolong " + spec.SeatID, "GIT_AUTHOR_EMAIL": "wolong@localhost",
 		"GIT_COMMITTER_NAME": "wolong " + spec.SeatID, "GIT_COMMITTER_EMAIL": "wolong@localhost",
@@ -767,7 +792,7 @@ func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec
 // same report is recorded once.
 func (r *Runner) reportSeatUsage(spec harness.SeatSpec, route Route, epoch int, sess harness.Session, started time.Time) {
 	req := contract.RecordSeatUsageRequest{
-		TaskID: spec.TaskID, LeaseEpoch: epoch, SeatID: spec.SeatID, Role: spec.Role, DriverID: route.DriverID, Model: route.Model,
+		TaskID: spec.TaskID, LeaseEpoch: epoch, SeatID: spec.SeatID, Role: spec.Role, DriverID: route.DriverID, Model: route.modelLabel(),
 		DedupKey:    seatUsageKey(r.cfg.HostID, spec.TaskID, spec.SeatID, epoch, sess.PID(), started),
 		UsageSource: contract.UsageUnavailable,
 	}
@@ -891,14 +916,7 @@ func (r *Runner) flushBlocked(t contract.RunnableTask) {
 	r.say(t.TaskID, contract.LeadSeatID, "blocked", fmt.Sprintf("%s: task parked, decision %s needs a ruling", clip(pb.summary, 160), id))
 }
 
-var (
-	ansiSequence = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
-	// bearerToken and secretAssignment mask what a failing seat's output may echo
-	// of a credential before the excerpt leaves the host.
-	bearerToken      = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	secretAssignment = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|authorization|credential)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)`)
-	keyLikeToken     = regexp.MustCompile(`\b(?:sk|pk|ghp|gho|xox[a-z])-?[A-Za-z0-9_-]{16,}`)
-)
+var ansiSequence = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
 
 // boundExcerpt makes text safe to send to Core as the evidence of a blocked
 // task: terminal escapes and control characters gone, credentials masked, one
@@ -914,9 +932,7 @@ func boundExcerpt(s string) string {
 		}
 		return r
 	}, s)
-	s = bearerToken.ReplaceAllString(s, "$1 [redacted]")
-	s = secretAssignment.ReplaceAllString(s, "$1$2[redacted]")
-	s = keyLikeToken.ReplaceAllString(s, "[redacted]")
+	s = redact.Secrets(s)
 	return clip(s, blockedExcerptRunes)
 }
 

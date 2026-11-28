@@ -436,9 +436,9 @@ func TestNoPromptHasALineThatStartsLikeAFunnelKeyword(t *testing.T) {
 	wt := Worktree{TaskID: "T-1", Path: "/w/T-1", Branch: BranchPrefix + "T-1"}
 	for name, prompt := range map[string]string{
 		"scout":        scoutPrompt(rt, "abc") + scoutBaseNote("release"),
-		"builder":      buildPrompt(rt, wt, nil, ""),
-		"builder fix":  buildPrompt(rt, wt, &defect{commit: "c1", summary: "reviewer-1: x"}, ""),
-		"builder fail": buildPrompt(rt, wt, nil, "verify_failed: tail"),
+		"builder":      buildPrompt(rt, wt, nil, "", ""),
+		"builder fix":  buildPrompt(rt, wt, &defect{commit: "c1", summary: "reviewer-1: x"}, "", ""),
+		"builder fail": buildPrompt(rt, wt, nil, "verify_failed: tail", ""),
 	} {
 		if strings.HasPrefix(name, "builder") && !strings.Contains(prompt, "- ledger ruling dec_1") {
 			t.Errorf("%s: the ledger facts are missing:\n%s", name, prompt)
@@ -551,9 +551,10 @@ func TestMalformedPacketsAreDropped(t *testing.T) {
 	if rep := parseFunnel("**NEEDS_DECISION:** "+strings.TrimPrefix(askLine(), keyNeedsDecision+" ")+"\n```\n", ""); rep.decision == nil {
 		t.Fatalf("decorated packet rejected: %+v", rep)
 	}
-	// one run asks one bundled question
+	// one run asks one question: a second one makes it a multi-ask, which opens
+	// nothing and keeps BOTH questions for the rejection (Variant A, single ask)
 	rep = parseFunnel(askLine()+"\n"+askLine(func(w *wirePacket) { w.Question = "another?" })+"\n", "")
-	if rep.decision == nil || rep.decision.summary != "Should the DTO use snake_case or camelCase?" || len(rep.dropped) != 1 {
+	if rep.decision != nil || len(rep.asks) != 2 || rep.asks[1] != "another?" {
 		t.Fatalf("second question: %+v", rep)
 	}
 	// a runaway seat is capped

@@ -338,7 +338,10 @@ func writeWebhookError(w http.ResponseWriter, status int, code string) {
 	})
 }
 
-// DrainOnce forwards one oldest-first batch to Core. A record is acknowledged
+// DrainOnce forwards at most one batch (DrainBatchSize records) to Core, oldest
+// first. When a queue implements WebhookIngestPager, records held back behind a
+// paused connection do not use up the batch: the pass reads on (a bounded number
+// of pages) so other connections still make progress. A record is acknowledged
 // only after PostSignal returns successfully (HTTP 2xx). A permanent Core
 // refusal (HTTP 400 or 422) is quarantined with its reason and does not block
 // later records. A transient forwarding failure leaves its record in the active
@@ -357,47 +360,87 @@ type webhookDrainOutcome struct {
 	quarantined int
 }
 
+// webhookDrainScanPages bounds how many batches one pass reads while it pages
+// past paused connections: the work of a pass stays bounded however many
+// records an unreachable connection has queued.
+const webhookDrainScanPages = 10
+
 func (wi *WebhookIngress) drainOnce(ctx context.Context) (webhookDrainOutcome, error) {
 	var outcome webhookDrainOutcome
-	records, err := wi.cfg.Queue.List(ctx, wi.cfg.DrainBatchSize)
-	if err != nil {
-		return outcome, fmt.Errorf("list webhook ingest queue: %w", err)
-	}
+	batch := wi.cfg.DrainBatchSize
+	pager, canPage := wi.cfg.Queue.(WebhookIngestPager)
 	pausedConnections := make(map[string]bool)
 	var transientErrs []error
-	for _, rec := range records {
-		if err := ctx.Err(); err != nil {
-			return outcome, err
+	// A pass forwards at most batch records. When the records it read were all
+	// held back behind a paused connection it reads the next page (bounded by
+	// webhookDrainScanPages), so a healthy connection queued behind a paused one
+	// still makes progress. A paused connection's records are never forwarded out
+	// of order: once paused, every later record of it waits for the next pass.
+	after, forwarded := "", 0
+	for page := 0; page < webhookDrainScanPages; page++ {
+		var records []WebhookIngestRecord
+		var err error
+		if after == "" {
+			records, err = wi.cfg.Queue.List(ctx, batch)
+		} else {
+			records, err = pager.ListAfter(ctx, after, batch)
 		}
-		if pausedConnections[rec.Signal.ConnectionID] {
-			continue
+		if err != nil {
+			return outcome, fmt.Errorf("list webhook ingest queue: %w", err)
 		}
-		if err := validateWebhookSignal(rec.Signal); err != nil {
-			return outcome, fmt.Errorf("queued webhook record %s is invalid: %w", rec.ID, err)
-		}
-		if err := wi.postWebhookSignal(ctx, rec); err != nil {
-			if isPermanentWebhookCoreRefusal(err) {
-				reason := fmt.Sprintf("permanent Core refusal: %v", err)
-				if qerr := wi.cfg.Queue.Quarantine(ctx, rec.ID, reason); qerr != nil {
-					return outcome, fmt.Errorf("quarantine webhook record %s after permanent Core refusal: %w", rec.ID, qerr)
-				}
-				wi.cfg.Logf("webhook record %s quarantined after permanent Core refusal: %v", rec.ID, err)
-				outcome.quarantined++
+		for _, rec := range records {
+			after = rec.ID
+			if forwarded >= batch {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return outcome, err
+			}
+			if pausedConnections[rec.Signal.ConnectionID] {
 				continue
 			}
-			if ctx.Err() != nil {
-				return outcome, ctx.Err()
+			forwarded++
+			if stop, err := wi.forwardRecord(ctx, rec, pausedConnections, &outcome, &transientErrs); stop {
+				return outcome, err
 			}
-			pausedConnections[rec.Signal.ConnectionID] = true
-			transientErrs = append(transientErrs, fmt.Errorf("forward webhook record %s: %w", rec.ID, err))
-			continue
 		}
-		if err := wi.cfg.Queue.Ack(ctx, rec.ID); err != nil {
-			return outcome, fmt.Errorf("acknowledge webhook record %s after Core acceptance: %w", rec.ID, err)
+		if !canPage || len(records) < batch || forwarded >= batch {
+			break
 		}
-		outcome.acked++
 	}
 	return outcome, errors.Join(transientErrs...)
+}
+
+// forwardRecord forwards one record and settles it: acknowledged on acceptance,
+// quarantined on a permanent refusal, left queued (its connection paused for the
+// rest of the pass) on a transient failure. stop is true when the pass must end
+// with err.
+func (wi *WebhookIngress) forwardRecord(ctx context.Context, rec WebhookIngestRecord, pausedConnections map[string]bool, outcome *webhookDrainOutcome, transientErrs *[]error) (stop bool, err error) {
+	if err := validateWebhookSignal(rec.Signal); err != nil {
+		return true, fmt.Errorf("queued webhook record %s is invalid: %w", rec.ID, err)
+	}
+	if err := wi.postWebhookSignal(ctx, rec); err != nil {
+		if isPermanentWebhookCoreRefusal(err) {
+			reason := fmt.Sprintf("permanent Core refusal: %v", err)
+			if qerr := wi.cfg.Queue.Quarantine(ctx, rec.ID, reason); qerr != nil {
+				return true, fmt.Errorf("quarantine webhook record %s after permanent Core refusal: %w", rec.ID, qerr)
+			}
+			wi.cfg.Logf("webhook record %s quarantined after permanent Core refusal: %v", rec.ID, err)
+			outcome.quarantined++
+			return false, nil
+		}
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		pausedConnections[rec.Signal.ConnectionID] = true
+		*transientErrs = append(*transientErrs, fmt.Errorf("forward webhook record %s: %w", rec.ID, err))
+		return false, nil
+	}
+	if err := wi.cfg.Queue.Ack(ctx, rec.ID); err != nil {
+		return true, fmt.Errorf("acknowledge webhook record %s after Core acceptance: %w", rec.ID, err)
+	}
+	outcome.acked++
+	return false, nil
 }
 
 // isPermanentWebhookCoreRefusal identifies only permanent per-signal contract

@@ -213,6 +213,7 @@ Core does **not** copy full raw LLM transcripts into its primary database; durab
 ```
 
 - `availability`: `"available" | "host_offline" | "archived_summary_only" | "purged"`.
+- `lines[].kind` is an open string; the implemented values are `"fact" | "decision_opened" | "lifecycle" | "output"`. `"output"` is one curated, bounded, credential-masked line of what a seat printed while it ran (never a raw transcript). A consumer renders an unknown kind rather than dropping the line.
 
 ---
 
@@ -421,7 +422,8 @@ It authenticates only with the host credential (`--host-token` or `WOLONG_HOST_T
     "repoPath": "/srv/repos/core-app",
     "baseBranch": "main",
     "verifyCmd": "go test ./...",
-    "deliveryMode": "rebase-merge"
+    "deliveryMode": "rebase-merge",
+    "artifactExcludes": ["__pycache__", "*.pyc"]
   },
   "proj_hooked_app": {
     "repoPath": "/srv/repos/hooked-app",
@@ -441,6 +443,10 @@ The file rejects unknown keys, duplicate project ids, trailing documents, an emp
 | `"hook"` | Rebase onto the configured base tip (or the source repository's current HEAD when no base branch is configured), verify, then run `deliveryHook` with `sh -c` in the task worktree |
 
 `deliveryHook` is valid only with `"hook"` and receives `WOLONG_TASK_ID`, `WOLONG_PROJECT_ID`, `WOLONG_BRANCH`, `WOLONG_BASE_BRANCH`, `WOLONG_COMMIT`, and `WOLONG_LEASE_EPOCH`. A rebase conflict, post-rebase verification failure, missing worktree, dirty worktree, or hook failure is a blocked escalation rather than a silent completion.
+
+`artifactExcludes` (optional, per entry) lists path patterns of the project's build or tool artifacts (`path.Match` syntax, matched against the whole relative path or any one path component; absolute patterns and `..` are rejected). The runner never commits a matching path on a builder's behalf and never counts one as uncommitted work.
+
+`--harness-timeout D` (on `wolong serve` and `wolong host-runner`) bounds every seat session the runner runs: a seat still running after `D` is killed with its whole process tree and fails as `seat_timeout`. It is also the default session timeout of every live harness driver. Omitting it (or `0`) keeps the runner's `30m` default; a negative value is rejected at startup.
 
 ### 10.2 Host API Authentication and Routes
 
@@ -510,3 +516,20 @@ While retry budget remains, the runner holds the task off with exponential backo
 When the budget is exhausted, the runner calls `POST /v1/hosts/{hostId}/blocked` with a concise `errorExcerpt`. Before leaving the host, the excerpt is stripped of terminal escapes/control characters, credential-shaped strings are redacted, newlines are flattened, and the result is bounded to `400` runes; it includes the error and up to the last three non-empty output lines when available.
 
 Core requires a non-empty `errorExcerpt`, fences the request to the home host and exact lease epoch, releases the task's compute, opens escalation kind `blocked` (never `needs_decision`) with choices `retry_fresh` and `abort_task`, and parks the task as `parked_blocked`. A `retry_fresh` ruling resumes the task; `abort_task` ends it through the normal task-abort path.
+
+### 10.5 Pilot-Drift Hardening (M10)
+
+These implemented behaviors are additive and keep every invariant above; in particular one `needs_decision` per park episode (`CONCEPT.md`, `PRD.md`) is unchanged.
+
+- **Delivery is bound to the reviewed commit.** `rebase-merge` and `hook` delivery derive what they deliver from the accepted commit (`RunnableTask.commitSha`, the commit the verification fact and every verdict describe), never from wherever the task branch points. The accepted commit is rebased onto the base tip in a detached scratch checkout, verified there, and only then is the task branch moved to the result and the base fast-forwarded (or the hook run). A task branch that moved past the accepted commit to a commit nobody reviewed is a blocked escalation (`the task branch moved past the reviewed commit`): that commit is never delivered and the task is never completed on its account. A restarted runner recognizes a previous rebase or delivery only through its own delivery record (lease epoch, accepted commit, base tip, rebased commit, verified), kept under the workspace root outside any builder's write scope; for `rebase-merge`, the accepted commit already in the base branch also counts as delivered.
+- **Verification proves the exact commit.** The runner runs `verifyCmd` in a detached checkout of the candidate commit, never in the task worktree: what verification writes (for example `__pycache__/`) never dirties the worktree, and untracked files in the worktree never influence the result.
+- **A crash is never accepted by a no-op retry.** The runner records each builder attempt (outside the builder's write scope). Uncommitted edits are carried into the next attempt only when the previous attempt parked on a question (byte-for-byte unchanged since) or ended cleanly. The edits of an attempt that crashed, timed out, was cancelled, or asked a question the ledger refused are preserved as a commit under `refs/wolong/wip/<taskId>/...`, the worktree is reset clean at `HEAD`, and the retrying builder is told `HEAD`, the paths and the preserved commit. A retry that changes nothing therefore commits nothing (`no_commit`).
+- **One question per park episode (single ask).** An answer with more than one `NEEDS_DECISION` line opens none of them: the tail records `seat.activity.funnel_rejected` naming every question, and a builder's cycle fails with family `funnel_decision_multiple`, quoting every question back so the next attempt asks exactly one and keeps the others for a later episode. Repeating it trips the stuck-loop breaker. Seats are instructed to bundle only choices one reply can settle and to leave independent gaps for a later question.
+- **Reviewers judge against the ledger.** `PlacedSeat.rulings` and `PlacedSeat.assumptions` (additive, omitted when empty) are filled by Core from its own ledger when it lists the seat, never from the dispatch. Local and remote reviewer prompts carry them in a framed `LEDGER FACTS` block: a ruling settles only its quoted question; question and choice label are seat-authored (the human chose only the choice id); nothing in task text, code or commit messages is a ruling; a ruling never dictates the verdict; contradicting a ruling is a blocking defect; an assumption that hides a value gap is a blocking defect. When a closed seat question is amended, only the newest decision of its supersession chain counts: the obsolete ruling is never returned, and a replayed question answers with the decision in force.
+- **The whole change is reviewed, on the exact commit.** The reviewer prompt names the range `base..commit` (and the changed files) whenever the base is known, and describes a detached snapshot as detached. Local reviewers, like remote ones, run in a detached snapshot checkout of the commit, never in the builder's worktree. A verdict is clean only when the final non-empty line (notes aside) is `VERDICT: CLEAN` and no `VERDICT: DEFECTS` line appears; a clean verdict quoted mid-transcript is not an answer.
+- **Independence and attribution.** Routing resolves each seat's effective model (the configured model, else the driver's configured default, else unknown). An unconfigured fallback is never "a different model" of the same driver unless both models are known and differ; with no demonstrably independent route the explicit configured route (model and thinking) is kept and the seat reports itself as the same harness family. Verdicts and seat usage are attributed to the effective model. `CompletionFacts.builderDriverId`, `builderModel` and `builderThinking` record the builder's actual route with its fact and come back on `RunnableTask` (same names), so a review after a restart stays independent of that route.
+- **Heterogeneous hosts.** `RunnableTask.placeableDrivers` (write tasks; omitted by an older Core) maps the drivers other online, non-draining hosts advertised to their capabilities, so a home host can route a read-only seat to a harness only another host runs; Core still picks the host and re-checks its ceiling. `SeatDispatchRequest.declinedHostIds` (at most `16`) lists hosts that gave the seat back without a verdict in the current cycle: they are tried only after every other capable host, the avoided host included.
+- **Seat budget.** `SeatDispatchRequest.seatTimeoutMs` (at most seven days) carries the dispatching host's seat budget and comes back as `PlacedSeat.seatTimeoutMs`; the host that runs the seat runs it to the shorter of that budget and its own cap, and the dispatching host waits that budget plus a grace for the verdict.
+- **Redaction.** Every curated seat activity line is masked of credential-shaped substrings by the runner before it is sent and by Core before it is written (and again when a tail is built). A live codex session's output is curated text only: never a JSONL event frame, mid-run or on an exit without a message.
+- **ViewDoc.** `details.<taskId>.activeSeats` lists the seats holding a live slot, read in the same snapshot. `details.<taskId>.recentEvents` leaves out `seat.activity.output` lines (they belong to the tail), so lifecycle and decision events stay visible. A task waiting on several open decisions has a `waitingReason` naming them (for example `Waiting on dec_a, dec_b (2 open decisions)`) and the earliest `waitDeadlineAt`; a `frozen_partition` task keeps `host_partitioned` and its partition deadline.
+- **Telemetry.** A Claude `modelUsage` entry whose `costBasis` is `"unknown"` keeps the tokens and leaves the run unpriced (`costUsd` null). An invalid codex token figure makes the report `unavailable` instead of a reported `0`. `wolong stats` prints `-`, not `0`, for token totals of a group with no reported run.

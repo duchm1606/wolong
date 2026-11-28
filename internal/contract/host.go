@@ -200,7 +200,23 @@ type SeatDispatchRequest struct {
 	// the least-used host wins, ties by host ID, and a Lead that yielded its slot
 	// while its commit awaits review leaves the home host as idle as any other.
 	AvoidHostID string `json:"avoidHostId,omitempty"`
+	// DeclinedHostIDs are hosts that already gave this seat back without a result
+	// in the current cycle (they could not run it: no repository for the project,
+	// the commit missing there). Like AvoidHostID it is a soft preference: they
+	// are tried only after every other capable host, AvoidHostID included. At most
+	// MaxDeclinedHosts entries.
+	DeclinedHostIDs []string `json:"declinedHostIds,omitempty"`
+	// SeatTimeoutMS is the seat's execution budget in milliseconds (0: none). It is
+	// stored with the slot so the host that runs the seat honours it (see
+	// PlacedSeat.SeatTimeoutMS). At most MaxSeatTimeoutMS.
+	SeatTimeoutMS int64 `json:"seatTimeoutMs,omitempty"`
 }
+
+// Bounds of a SeatDispatchRequest.
+const (
+	MaxDeclinedHosts = 16
+	MaxSeatTimeoutMS = int64(7 * 24 * 60 * 60 * 1000)
+)
 
 // SeatSlot is one unit of host compute held by a seat.
 type SeatSlot struct {

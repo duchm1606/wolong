@@ -512,6 +512,17 @@ func validateDispatchMetadata(req contract.SeatDispatchRequest) error {
 	if req.LeaseEpoch < 0 {
 		return invalid("bad_lease_epoch", "leaseEpoch must not be negative")
 	}
+	if req.SeatTimeoutMS < 0 || req.SeatTimeoutMS > contract.MaxSeatTimeoutMS {
+		return invalid("bad_seat_timeout", "seatTimeoutMs must be between 0 and %d", contract.MaxSeatTimeoutMS)
+	}
+	if len(req.DeclinedHostIDs) > contract.MaxDeclinedHosts {
+		return invalid("too_many_declined_hosts", "at most %d declinedHostIds", contract.MaxDeclinedHosts)
+	}
+	for _, h := range req.DeclinedHostIDs {
+		if len(h) > maxDispatchLabel || !utf8.ValidString(h) || strings.ContainsRune(h, 0) {
+			return invalid("bad_text", "declinedHostIds entries must be valid text of at most %d bytes", maxDispatchLabel)
+		}
+	}
 	return nil
 }
 
@@ -586,9 +597,26 @@ func (e *Engine) dispatchReadOnlySeat(ctx context.Context, callerHostID string, 
 		if err := rows.Err(); err != nil {
 			return err
 		}
+		declined := map[string]bool{}
+		for _, h := range req.DeclinedHostIDs {
+			declined[h] = true
+		}
+		// Preference classes, tried in order: an ordinary host, the host the
+		// dispatcher asked to avoid, then a host that already gave this seat back
+		// without a result in this cycle. All are soft: a declined host is still
+		// chosen when it is the only one that can take the seat.
+		class := func(id string) int {
+			switch {
+			case declined[id]:
+				return 2
+			case id == req.AvoidHostID:
+				return 1
+			}
+			return 0
+		}
 		sort.SliceStable(cands, func(i, j int) bool {
-			if ai, aj := cands[i].h.ID == req.AvoidHostID, cands[j].h.ID == req.AvoidHostID; ai != aj {
-				return aj // a host the dispatcher asked to avoid is tried last
+			if ci, cj := class(cands[i].h.ID), class(cands[j].h.ID); ci != cj {
+				return ci < cj
 			}
 			return cands[i].used < cands[j].used
 		})
@@ -622,8 +650,8 @@ func (e *Engine) dispatchReadOnlySeat(ctx context.Context, callerHostID string, 
 			id, task.ID, chosen.ID, req.SeatID, req.DriverID, 1, task.Epoch, req.SnapshotRef, "active", t.now); err != nil {
 			return err
 		}
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_dispatches(slot_id, task_id, host_id, role, model, thinking, lease_epoch, review_index, review_total, base_commit, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			id, task.ID, chosen.ID, req.Role, req.Model, req.Thinking, task.Epoch, req.ReviewIndex, req.ReviewTotal, req.BaseCommit, t.now); err != nil {
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_dispatches(slot_id, task_id, host_id, role, model, thinking, lease_epoch, review_index, review_total, base_commit, created_at, seat_timeout_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id, task.ID, chosen.ID, req.Role, req.Model, req.Thinking, task.Epoch, req.ReviewIndex, req.ReviewTotal, req.BaseCommit, t.now, req.SeatTimeoutMS); err != nil {
 			return err
 		}
 		if _, err := t.event(task.ID, task.Project, "seat.dispatched", fmt.Sprintf("Read-only seat %s dispatched to host %s at snapshot %s", req.SeatID, chosen.ID, req.SnapshotRef), w, "ok",

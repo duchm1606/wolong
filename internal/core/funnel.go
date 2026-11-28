@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -263,9 +264,9 @@ func (e *Engine) OpenHostDecision(ctx context.Context, hostID string, in contrac
 		var id string
 		err = t.tx.QueryRowContext(t.ctx, `SELECT decision_id FROM task_host_decisions WHERE task_id=? AND lease_epoch=? AND dedup_key=?`,
 			task.ID, in.LeaseEpoch, in.DedupKey).Scan(&id)
-		if err == nil { // replay
-			d, err := t.loadDecision(id)
-			ref = DecisionRef{DecisionID: id, Revision: d.Revision, Status: d.Status}
+		if err == nil { // replay: answered with the decision in force on that question
+			d, err := t.effectiveDecision(id)
+			ref = DecisionRef{DecisionID: d.ID, Revision: d.Revision, Status: d.Status}
 			return err
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -302,42 +303,83 @@ func (e *Engine) OpenHostDecision(ctx context.Context, hostID string, in contrac
 	return ref, nil
 }
 
-// hostRulings are the seat-opened decisions of a task that a human has closed,
-// oldest first, bounded to the newest contract.MaxRunnableRulings. A decision
-// that was closed without a choice (it has none to carry) is left out.
+// maxSupersessionHops bounds how far a supersession chain is followed.
+const maxSupersessionHops = 64
+
+// effectiveDecision follows the supersession chain from decision id to the
+// decision that is in force now: an amendment of a closed decision opens a new
+// decision that supersedes it, and only the newest one of the chain counts.
+func (t *tc) effectiveDecision(id string) (decisionRow, error) {
+	d, err := t.loadDecision(id)
+	for hops := 0; err == nil && d.SupersededBy.Valid && d.SupersededBy.String != "" && hops < maxSupersessionHops; hops++ {
+		d, err = t.loadDecision(d.SupersededBy.String)
+	}
+	return d, err
+}
+
+// hostRulings are the rulings in force on the questions seats asked about a
+// task: for every seat-opened decision, the newest decision of its supersession
+// chain, when a human has closed it with a choice. A decision that was
+// superseded never counts (its ruling is obsolete), an amendment that is still
+// open has no ruling yet, and a decision closed without a choice (it has none to
+// carry) is left out. Oldest ruling first, bounded to the newest
+// contract.MaxRunnableRulings.
 func (t *tc) hostRulings(taskID string) ([]contract.Ruling, error) {
-	rows, err := t.tx.QueryContext(t.ctx, `SELECT d.decision_id, d.closed_choice_id FROM task_host_decisions h
-		JOIN decisions d ON d.decision_id=h.decision_id
-		WHERE h.task_id=? AND d.status='closed' AND d.closed_choice_id IS NOT NULL AND d.closed_choice_id<>''
-		ORDER BY d.closed_at DESC, h.rowid DESC LIMIT ?`, taskID, contract.MaxRunnableRulings)
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT decision_id FROM task_host_decisions WHERE task_id=? ORDER BY rowid`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	type closed struct{ id, choice string }
-	var cs []closed
+	var roots []string
 	for rows.Next() {
-		var c closed
-		if err := rows.Scan(&c.id, &c.choice); err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		cs = append(cs, c)
+		roots = append(roots, id)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	var out []contract.Ruling
-	for i := len(cs) - 1; i >= 0; i-- { // oldest first
-		d, err := t.loadDecision(cs[i].id)
+	type ruled struct {
+		r        contract.Ruling
+		closedAt int64
+		order    int
+	}
+	var list []ruled
+	seen := map[string]bool{}
+	for i, root := range roots {
+		d, err := t.effectiveDecision(root)
 		if err != nil {
 			return nil, err
 		}
+		if seen[d.ID] || d.Status != "closed" || d.SupersededBy.Valid && d.SupersededBy.String != "" || !d.ClosedChoice.Valid || d.ClosedChoice.String == "" {
+			continue
+		}
+		seen[d.ID] = true
 		rev, err := t.loadRevision(d.ID, d.Revision)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, contract.Ruling{DecisionID: d.ID, Question: rev.Summary, ChoiceID: cs[i].choice, ChoiceLabel: t.choiceLabel(d, cs[i].choice)})
+		var closedAt sql.NullInt64
+		if err := t.tx.QueryRowContext(t.ctx, `SELECT closed_at FROM decisions WHERE decision_id=?`, d.ID).Scan(&closedAt); err != nil {
+			return nil, err
+		}
+		list = append(list, ruled{r: contract.Ruling{DecisionID: d.ID, Question: rev.Summary, ChoiceID: d.ClosedChoice.String, ChoiceLabel: t.choiceLabel(d, d.ClosedChoice.String)}, closedAt: closedAt.Int64, order: i})
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].closedAt != list[j].closedAt {
+			return list[i].closedAt < list[j].closedAt
+		}
+		return list[i].order < list[j].order
+	})
+	if len(list) > contract.MaxRunnableRulings {
+		list = list[len(list)-contract.MaxRunnableRulings:]
+	}
+	var out []contract.Ruling
+	for _, x := range list {
+		out = append(out, x.r)
 	}
 	return out, nil
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -35,8 +36,17 @@ func TestLoadProjectsFile(t *testing.T) {
 	if a := got["proj_a"]; a.RepoPath != filepath.Join(cwd, "repos/a") || a.BaseBranch != "main" || a.VerifyCmd != "make test" {
 		t.Fatalf("proj_a = %+v", a)
 	}
-	if b := got["proj_b"]; b != (runner.ProjectConfig{RepoPath: "/abs/b"}) {
+	if b := got["proj_b"]; !reflect.DeepEqual(b, runner.ProjectConfig{RepoPath: "/abs/b"}) {
 		t.Fatalf("proj_b = %+v", b)
+	}
+	// artifact excludes are read per project, and a pattern that could name a path
+	// outside the worktree is refused
+	ex := writeProjectsFile(t, `{"p":{"repoPath":"/r","artifactExcludes":["__pycache__","*.pyc"]}}`)
+	if got, err := loadProjectsFile(ex); err != nil || !reflect.DeepEqual(got["p"].ArtifactExcludes, []string{"__pycache__", "*.pyc"}) {
+		t.Fatalf("artifactExcludes = %+v %v", got["p"], err)
+	}
+	if _, err := loadProjectsFile(writeProjectsFile(t, `{"p":{"repoPath":"/r","artifactExcludes":["../x"]}}`)); err == nil {
+		t.Fatal("an artifact exclude escaping the worktree was accepted")
 	}
 	for name, body := range map[string]string{
 		"not JSON":        `nope`,

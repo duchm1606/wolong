@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/duchoang/wolong/internal/harness"
+	"github.com/duchoang/wolong/internal/redact"
 )
 
 // Bounds of the curated tail a seat feeds: a seat's raw transcript is never
@@ -24,14 +25,19 @@ type streamer struct {
 	seen    string
 	emitted int
 	capped  bool
+	// sent are the lines already forwarded, so output that changes shape (a
+	// session whose Output is its newest message rather than a growing capture,
+	// or a capture that dropped older bytes) never forwards one line twice.
+	sent map[string]bool
 }
 
 func (s *streamer) feed(out string, final bool) {
 	var fresh string
-	if strings.HasPrefix(out, s.seen) {
+	reshaped := !strings.HasPrefix(out, s.seen)
+	if !reshaped {
 		fresh = out[len(s.seen):]
 	} else {
-		fresh = out // the bounded capture dropped older bytes: treat what is left as new
+		fresh = out // the output changed shape: what is left is new, unless it was already sent
 	}
 	if !final {
 		i := strings.LastIndexByte(fresh, '\n')
@@ -47,9 +53,15 @@ func (s *streamer) feed(out string, final bool) {
 	}
 	for _, line := range strings.Split(fresh, "\n") {
 		line = strings.Join(strings.Fields(line), " ")
-		if line == "" {
+		// A growing capture may repeat a line on purpose; only output that changed
+		// shape (and so replays lines already forwarded) is filtered.
+		if line == "" || reshaped && s.sent[line] {
 			continue
 		}
+		if s.sent == nil {
+			s.sent = map[string]bool{}
+		}
+		s.sent[line] = true
 		if s.emitted >= maxActivityLines {
 			if !s.capped {
 				s.capped = true
@@ -57,6 +69,7 @@ func (s *streamer) feed(out string, final bool) {
 			}
 			return
 		}
+		line = redact.Secrets(line) // before it is clipped, so a credential cut in half is still masked
 		if r := []rune(line); len(r) > activityLineRunes {
 			line = string(r[:activityLineRunes-1]) + "…"
 		}

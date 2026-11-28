@@ -136,18 +136,27 @@ func TestNoUsageEventIsUnreported(t *testing.T) {
 	}
 }
 
-func TestInvalidCodexFiguresAreIgnored(t *testing.T) {
+// An invalid token figure is not a reported 0: a usage object with one cannot be
+// summed without inventing a figure, so the report is unavailable as a whole.
+func TestInvalidCodexTokenFigureMakesTheReportUnavailable(t *testing.T) {
 	bin := codexJSONScript(t, `{"type":"turn.completed","usage":{"input_tokens":-10,"cached_input_tokens":8,"cache_write_input_tokens":2,"output_tokens":3,"cost_usd":1e999}}`, "done", true)
 	seat := launchScriptedCodex(t, bin)
 	u := usageOf(t, seat)
-	if !u.Reported {
-		t.Fatal("an explicit usage object was not reported")
+	if u.Reported {
+		t.Fatalf("an invalid input token count was reported as a figure: %+v", u)
 	}
-	if u.InputTokens != 0 || u.CacheReadTokens != 8 || u.CacheWriteTokens != 2 || u.OutputTokens != 3 {
-		t.Fatalf("invalid figures leaked: %+v", u)
+	if u.InputTokens != 0 || u.OutputTokens != 0 || u.CacheReadTokens != 0 || u.CacheWriteTokens != 0 || u.CostUSD != nil {
+		t.Fatalf("an unavailable report carries figures: %+v", u)
 	}
-	if u.CostUSD != nil {
-		t.Fatalf("overflow cost became %v", *u.CostUSD)
+}
+
+// An invalid cost alone is an unknown cost: the token figures stand.
+func TestInvalidCodexCostIsUnknownNotZero(t *testing.T) {
+	bin := codexJSONScript(t, `{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":3,"cost_usd":1e999}}`, "done", true)
+	seat := launchScriptedCodex(t, bin)
+	u := usageOf(t, seat)
+	if !u.Reported || u.InputTokens != 10 || u.OutputTokens != 3 || u.CostUSD != nil {
+		t.Fatalf("usage = %+v", u)
 	}
 }
 
