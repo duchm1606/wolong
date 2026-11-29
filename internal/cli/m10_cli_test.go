@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -8,6 +9,19 @@ import (
 	"testing"
 	"time"
 )
+
+func TestVersionCommand(t *testing.T) {
+	for _, arg := range []string{"version", "--version", "-v"} {
+		var out, errBuf bytes.Buffer
+		code := Run([]string{arg}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("%s exit=%d stderr=%s", arg, code, errBuf.String())
+		}
+		if !strings.HasPrefix(out.String(), "wolong ") {
+			t.Fatalf("%s unexpected output: %q", arg, out.String())
+		}
+	}
+}
 
 // --harness-timeout is the bound of every seat the runner runs: the compiled
 // daemon with --harness-timeout 300ms kills a hanging builder's whole process

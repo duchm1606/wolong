@@ -13,6 +13,12 @@ import (
 
 const defaultAPIURL = "http://127.0.0.1:7420"
 
+var (
+	Version   = "dev"
+	Commit    = "none"
+	BuildDate = "unknown"
+)
+
 // Main is the cmd/wolong entry point.
 func Main() { os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -25,6 +31,10 @@ type globalOptions struct {
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		usage(stdout)
+		return 0
+	}
+	if len(args) == 1 && (args[0] == "version" || args[0] == "--version" || args[0] == "-version" || args[0] == "-v") {
+		fmt.Fprintf(stdout, "wolong %s (commit %s, built %s)\n", Version, Commit, BuildDate)
 		return 0
 	}
 	rest, globals, err := splitGlobalFlags(args)
@@ -145,6 +155,7 @@ Commands:
                                          runner's first heartbeat arrives)
   host declare-dead <hostId> --reason "..."
                                          revoke the leases of an unreachable host (lease_revoked_unconfirmed)
+  version                                print binary version and build metadata
 
 ingest-signal and worker authenticate with a connector token (the "connector"
 entry of wolong-local-tokens.json); every other command uses an Operator API

@@ -12,17 +12,17 @@ Wolong sits above coding-agent harnesses (Claude Code, Codex, Devin, and others)
   <img src="docs/assets/architecture-overview.svg" alt="Wolong Control Plane Architecture: External Platforms, Shared Connector Worker, Headless Control Plane, External Portal via ViewDoc v1, Break-Glass CLI, and Asymmetric Multi-Host Execution" width="100%">
 </p>
 
-## Implemented Control Plane (through Milestone 9)
+## Implemented Control Plane (through Milestone 10)
 
 The repository now contains a working Go control plane, not only a design baseline:
 
 - **Headless Core and durable ledger:** SQLite-backed state, authority leases, host quotas, effective configuration, decisions, lifecycle state, execution facts, reviews, and usage telemetry.
 - **Three credential-separated HTTP surfaces:** the Operator API (`/v1/view`, `/v1/stats`, decisions, task/host commands, configuration), the connector ingress/outbound API (`/v1/ingress/*`, `/v1/outbound/*`), and the host runner API (`/v1/hosts/{hostId}/...`). Operator, connector, and host tokens are not interchangeable.
-- **Execution runner and remote host runner:** read-only scouts, write-capable builders in per-task git worktrees, independent verifiers/reviewers pinned to exact commits, runner-run verification, host heartbeats, lease fencing, stop confirmation, checkpoints, and the four-tier lifecycle (`ACTIVE → PARKED → ARCHIVED → PURGED`).
+- **Execution runner and remote host runner:** read-only scouts, write-capable builders in per-task git worktrees, independent verifiers/reviewers pinned to exact commits, runner-run detached verification (with opt-in `artifactExcludes`), host heartbeats, lease fencing, stop confirmation, checkpoints, and the four-tier lifecycle (`ACTIVE → PARKED → ARCHIVED → PURGED`).
 - **Adaptive execution evidence:** blast-radius rules select `single`, `builder_verifier`, or `team_of_reviewers`; acceptance requires both runner-observed verification facts and the configured independent-review floor.
-- **M7 ambiguity funnel:** seats record bounded technical assumptions or open structured human decisions; resolved rulings and open assumptions are carried back to resumed builders.
+- **M7/M10 ambiguity funnel:** seats record bounded technical assumptions or open structured human decisions atomically in batches (up to 5 orthogonal axes per turn, with `decision_overflow` alert when capped); resolved and amended rulings plus assumptions are carried back to both builders and reviewers.
 - **M8 multi-host seats:** a host runner heartbeats its real harness capabilities, runs write work homed to it, and executes read-only seats Core places on it; remote-seat verdicts are fenced by host, seat, lease epoch, and commit.
-- **M9 operations:** policy-driven start gates, transient seat retry/backoff with blocked escalation, opt-in post-acceptance delivery (`rebase-merge` or `hook`), per-seat usage reporting, operator telemetry via `GET /v1/stats` and `wolong stats`, and a durable decoupled HTTP webhook ingress building block in `internal/connector`.
+- **M9/M10 operations & hardening:** policy-driven start gates, transient seat retry/backoff with unreachable WIP preservation, opt-in post-acceptance delivery (`rebase-merge` or `hook`) pinned to immutable accepted SHAs with detached delivery checkouts, endless wall-clock seat execution with activity-based idle watchdog (`--harness-idle-timeout`, default `15m`) and non-killing long-running alerts (`--seat-warn-after`, default `30m`), shared secret redaction before ledger/TailView persistence, per-seat usage reporting, operator telemetry via `GET /v1/stats` and `wolong stats`, and a durable decoupled HTTP webhook ingress building block in `internal/connector`.
 - **Connector plane:** a separate `wolong worker` process serves connection-bound outbound work through the Canonical Connector Contract. The tree currently includes the local `fake` adapter and the `beads` adapter; vendor-specific webhook normalizers can use the durable ingress building block without putting vendor logic in Core.
 
 The normative philosophy and product requirements remain in `docs/CONCEPT.md` and `docs/PRD.md`. Implemented wire, CLI, and configuration contracts are documented in `docs/VIEW-PROJECTION.md` and `docs/CONNECTOR-CONTRACT.md`, each with a 1-to-1 Vietnamese mirror under `docs/vi/`.
@@ -41,6 +41,7 @@ wolong/
 │   ├── core/                      # ledger engine, decisions, lifecycle, scheduling, config
 │   ├── harness/                   # harness abstraction plus claude/codex/devin drivers
 │   ├── lifecycle/                 # workspace/process teardown behind checkpoints
+│   ├── redact/                    # shared credential & token redaction for ledger/TailView
 │   ├── runner/                    # execution loop, roles, remote-seat client, delivery
 │   ├── store/                     # SQLite store and migrations
 │   └── view/                      # ViewDoc, TailView, SSE invalidation projection
@@ -64,15 +65,16 @@ The module declares Go `1.25.1` in `go.mod`.
 
 ```sh
 # Run the full test suite
-go test ./...
+go test -race ./...
 
 # Build the single CLI/daemon binary
 go build -o wolong ./cmd/wolong
 
 # Examples of cross-builds (SQLite is the pure-Go modernc.org/sqlite driver)
-CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -o dist/wolong-linux-amd64 ./cmd/wolong
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o dist/wolong-darwin-arm64 ./cmd/wolong
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o dist/wolong-windows-amd64.exe ./cmd/wolong
+CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -o dist/wolong-linux-amd64 ./cmd/wolong
+CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -o dist/wolong-linux-arm64 ./cmd/wolong
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o dist/wolong-darwin-arm64 ./cmd/wolong
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/wolong-windows-amd64.exe ./cmd/wolong
 ```
 
 ## Quickstart: Local Isolated Daemon
@@ -139,6 +141,7 @@ Equivalent live-driver flags exist for Codex (`--codex-bin`) and Devin (`--devin
 | `wolong ingest-signal [--sample|--file PATH|direct flags]` | Submit one canonical signal for local/connector testing | Connector token |
 | `wolong stop|pause|resume|archive|unarchive|reopen <taskId>` | Apply a task lifecycle command | Human operator |
 | `wolong drain|undrain <hostId>` | Stop or resume new placement on a host | Human operator |
+| `wolong version` | Print binary version and build metadata | Local CLI |
 
 Use `./wolong --help` or `./wolong <command> --help` for the exact current flags. The CLI is intentionally break-glass/operator tooling; it is not a replacement for the external portal model described in `docs/VIEW-PROJECTION.md`.
 
