@@ -885,7 +885,13 @@ func (e *Engine) RecordSeatActivity(ctx context.Context, taskID, seatID, kind, s
 			return t.conflict(task.ID, task.Project, who{surface: "core", channel: "seat_activity"}, "seat.activity", "task_purged", "the task was purged")
 		}
 		_, err = t.event(task.ID, task.Project, "seat.activity."+kind, line, who{surface: "core", channel: "seat_activity"}, "ok", map[string]any{"seatId": seatID})
-		return err
+		if err != nil {
+			return err
+		}
+		if kind == "long_running" {
+			return t.alert(task.Project, "warn", "seat_long_running", fmt.Sprintf("%s:%s@%d", task.ID, seatID, task.Epoch), line)
+		}
+		return nil
 	})
 }
 

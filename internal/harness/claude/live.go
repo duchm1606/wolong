@@ -29,6 +29,8 @@ type LiveConfig struct {
 	DefaultModel string
 	// DefaultTimeout bounds a session whose spec.Timeout is 0 (0: no deadline).
 	DefaultTimeout time.Duration
+	// DefaultIdleTimeout bounds silence on a session whose spec.IdleTimeout is 0 (0: none).
+	DefaultIdleTimeout time.Duration
 	// DefaultPermissionMode is the --permission-mode of a seat whose authority
 	// constrains nothing ("" means acceptEdits: edits inside the workdir, and
 	// anything that would need a human answer is denied).
@@ -239,11 +241,17 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 	if timeout == 0 {
 		timeout = l.cfg.DefaultTimeout
 	}
+	idleTimeout := spec.IdleTimeout
+	if idleTimeout == 0 {
+		idleTimeout = l.cfg.DefaultIdleTimeout
+	}
 	sess, err := proc.Start(ctx, proc.Config{
 		Path: bin, Args: argv, Dir: dir,
-		Env:     proc.MergeEnv(proc.Environ(), l.cfg.BaseEnv, spec.Env),
-		Stdin:   strings.NewReader(spec.Prompt),
-		Timeout: timeout, OutputLimit: l.cfg.OutputLimit, Grace: l.cfg.Grace, KillWait: l.cfg.KillWait,
+		Env:         proc.MergeEnv(proc.Environ(), l.cfg.BaseEnv, spec.Env),
+		Stdin:       strings.NewReader(spec.Prompt),
+		Timeout:     timeout,
+		IdleTimeout: idleTimeout,
+		OutputLimit: l.cfg.OutputLimit, Grace: l.cfg.Grace, KillWait: l.cfg.KillWait,
 	})
 	if err != nil {
 		return harness.Seat{}, fmt.Errorf("claude live: %w", err)

@@ -393,10 +393,15 @@ type harnessOptions struct {
 	devinArgs                                   []string
 	devinAutoApprove                            bool
 
-	// timeout bounds every seat session the runner runs (runner.Config.SeatTimeout)
-	// and is the default session timeout of every live driver (0: the runner's
-	// 30 minute default).
+	// timeout is an optional hard wall-clock bound on every seat session (0:
+	// unbounded; active seats run until they finish or go idle).
 	timeout time.Duration
+	// idleTimeout kills a seat that produces no output/activity for this long
+	// (default 15m; 0 disables idle kill).
+	idleTimeout time.Duration
+	// warnAfter emits one soft seat_long_running alert/tail notice when a seat
+	// runs this long without finishing, without killing it (default 30m; 0 disables).
+	warnAfter time.Duration
 
 	// liveOnly registers ONLY the drivers whose binary flag is set: no no-op stub
 	// stands in for an unset one. It is set when the execution loop (--repo) is on,
@@ -465,6 +470,12 @@ func (o harnessOptions) validate() error {
 	if o.timeout < 0 {
 		return errors.New("--harness-timeout must not be negative")
 	}
+	if o.idleTimeout < 0 {
+		return errors.New("--harness-idle-timeout must not be negative")
+	}
+	if o.warnAfter < 0 {
+		return errors.New("--seat-warn-after must not be negative")
+	}
 	for flagName, bin := range map[string]string{"--claude-bin": o.claudeBin, "--codex-bin": o.codexBin, "--devin-bin": o.devinBin} {
 		if bin == "" {
 			continue
@@ -499,7 +510,7 @@ func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error)
 	}
 	var err error
 	if o.claudeBin != "" {
-		cc := claude.LiveConfig{BinaryPath: o.claudeBin, DefaultTimeout: o.timeout}
+		cc := claude.LiveConfig{BinaryPath: o.claudeBin, DefaultTimeout: o.timeout, DefaultIdleTimeout: o.idleTimeout}
 		if o.fullAccessBuilders {
 			cc.DefaultPermissionMode = "bypassPermissions"
 		}
@@ -513,7 +524,7 @@ func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error)
 	if o.codexBin != "" {
 		err = add(codex.NewLive(codex.LiveConfig{
 			BinaryPath: o.codexBin, Model: o.codexModel, Profile: o.codexProfile, Provider: o.codexProvider,
-			ConfigOverrides: o.codexConfig, DefaultTimeout: o.timeout, UnrestrictedWrite: o.fullAccessBuilders,
+			ConfigOverrides: o.codexConfig, DefaultTimeout: o.timeout, DefaultIdleTimeout: o.idleTimeout, UnrestrictedWrite: o.fullAccessBuilders,
 		}), true)
 	} else if !o.liveOnly {
 		err = add(codex.New(), false)
@@ -527,7 +538,7 @@ func buildHarnessRegistry(o harnessOptions) (*harness.Registry, []string, error)
 	if o.devinBin != "" {
 		err = add(devin.NewLive(devin.LiveConfig{
 			BinaryPath: o.devinBin, Args: o.devinArgs, ReadOnlyMode: o.devinReadOnlyMode, WriteMode: o.devinWriteMode,
-			AutoApprove: o.devinAutoApprove || o.fullAccessBuilders, DefaultTimeout: o.timeout,
+			AutoApprove: o.devinAutoApprove || o.fullAccessBuilders, DefaultTimeout: o.timeout, DefaultIdleTimeout: o.idleTimeout,
 		}), true)
 		if err != nil {
 			return nil, nil, err
@@ -650,7 +661,9 @@ func prepareDaemon(ctx context.Context, dbPath string, opts daemonOptions) (*dae
 			DeliveryMode: opts.runner.deliveryMode, DeliveryHook: opts.runner.deliveryHook,
 			Projects: opts.runner.projects, UnrestrictedBuilders: opts.runner.fullAccessBuilders, WorkspaceRoot: opts.hosts.workspaceRoot,
 			VerifyCmd: opts.runner.verifyCmd, Interval: opts.runner.interval, Log: opts.log,
-			SeatTimeout: opts.harnesses.timeout, // 0 (omitted): the runner's 30 minute default
+			SeatTimeout:     opts.harnesses.timeout,
+			SeatIdleTimeout: runnerDurationOpt(opts.harnesses.idleTimeout),
+			SeatWarnAfter:   runnerDurationOpt(opts.harnesses.warnAfter),
 		})
 		if err != nil {
 			return fail(err)
@@ -767,8 +780,20 @@ func addHarnessFlags(fs *flag.FlagSet, ho *harnessOptions) (devinArgs *string) {
 	fs.StringVar(&ho.devinReadOnlyMode, "devin-read-only-mode", "", "ACP session mode id that makes a devin seat read-only; without it devin cannot enforce read-only; needs --devin-bin")
 	fs.StringVar(&ho.devinWriteMode, "devin-write-mode", "", "ACP session mode id applied to devin seats that are not read-only; needs --devin-bin")
 	fs.BoolVar(&ho.devinAutoApprove, "devin-auto-approve", false, "grant the devin agent's permission requests for seats that are not read-only (default: deny); needs --devin-bin")
-	fs.DurationVar(&ho.timeout, "harness-timeout", 0, "bound of every seat session (a seat still running then is killed, process tree and all, and fails as seat_timeout); also the default session timeout of every live harness driver; 0 or omitted: the runner's 30m default")
+	fs.DurationVar(&ho.timeout, "harness-timeout", 0, "optional hard wall-clock bound of every seat session (0: unbounded; active seats run until done or idle-killed)")
+	fs.DurationVar(&ho.idleTimeout, "harness-idle-timeout", 15*time.Minute, "kill a seat whose process produces no output/activity for this long (0: disable idle kill)")
+	fs.DurationVar(&ho.warnAfter, "seat-warn-after", 30*time.Minute, "emit one soft seat_long_running alert/tail notice when a seat runs this long without finishing, never killing it (0: disable)")
 	return devinArgs
+}
+
+// runnerDurationOpt converts a CLI duration flag whose default is positive and
+// whose explicit 0 means "disabled" into runner.Config's convention (0: default,
+// negative: disabled, positive: that bound).
+func runnerDurationOpt(d time.Duration) time.Duration {
+	if d == 0 {
+		return -1
+	}
+	return d
 }
 
 // addRunnerFlags registers the execution-loop flags `wolong serve` and `wolong

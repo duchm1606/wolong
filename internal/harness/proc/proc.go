@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/duchoang/wolong/internal/harness"
@@ -32,6 +33,11 @@ const (
 
 // ErrTimeout is returned by Wait when the session's deadline ended it.
 var ErrTimeout = errors.New("proc: session timed out")
+
+// ErrIdleTimeout is returned by Wait when the session produced no output for
+// IdleTimeout. It wraps ErrTimeout so callers checking errors.Is(err, ErrTimeout)
+// classify both under timeout handling.
+var ErrIdleTimeout = fmt.Errorf("%w (no output)", ErrTimeout)
 
 // Config describes one child process.
 type Config struct {
@@ -53,8 +59,13 @@ type Config struct {
 	// buffer (stderr is always captured). An *os.File is handled like Stdin: it
 	// is the child's own descriptor and Start closes the parent's copy.
 	Stdout io.Writer
-	// Timeout bounds the whole session; 0 means no deadline.
+	// Timeout bounds the whole session; 0 means no wall-clock deadline.
 	Timeout time.Duration
+	// IdleTimeout bounds how long the session may produce no output before its
+	// process tree is killed; 0 means no idle deadline. Every byte written to
+	// captured output (or Touch() for a driver using a custom Stdout pipe) resets
+	// the timer.
+	IdleTimeout time.Duration
 	// OutputLimit bounds the captured output in bytes (0: DefaultOutputLimit).
 	// Only the newest bytes are kept.
 	OutputLimit int
@@ -75,8 +86,29 @@ type Session struct {
 	err  error // set before done closes
 	pid  int
 
-	timedOut bool // guarded by mu
-	stopping bool // guarded by mu
+	lastActivity atomic.Int64 // unix nanos of last observed output/activity
+	timedOut     bool         // guarded by mu
+	idleTimedOut bool         // guarded by mu
+	stopping     bool         // guarded by mu
+}
+
+// Touch records fresh activity on the session, resetting the idle watchdog.
+// Drivers that capture stdout through their own pipe (such as ACP over stdio)
+// call Touch whenever bytes arrive from the child.
+func (s *Session) Touch() {
+	s.lastActivity.Store(time.Now().UnixNano())
+}
+
+type activityWriter struct {
+	w     io.Writer
+	touch func()
+}
+
+func (a activityWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		a.touch()
+	}
+	return a.w.Write(p)
 }
 
 var _ harness.Session = (*Session)(nil)
@@ -99,15 +131,26 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		limit = DefaultOutputLimit
 	}
 	s := &Session{out: newRing(limit), cfg: cfg, done: make(chan struct{})}
+	s.Touch()
 
-	runCtx, cancel := ctx, context.CancelFunc(func() {})
+	wallCtx, wallCancel := ctx, context.CancelFunc(func() {})
 	if cfg.Timeout > 0 {
-		runCtx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		wallCtx, wallCancel = context.WithTimeout(ctx, cfg.Timeout)
+	}
+	runCtx, runCancel := wallCtx, wallCancel
+	var idleCancel context.CancelFunc
+	if cfg.IdleTimeout > 0 {
+		runCtx, idleCancel = context.WithCancel(wallCtx)
+		runCancel = func() {
+			idleCancel()
+			wallCancel()
+		}
 	}
 	cmd := exec.CommandContext(runCtx, cfg.Path, cfg.Args...)
 	cmd.Dir = cfg.Dir
 	cmd.Env = cfg.Env
-	cmd.Stdout, cmd.Stderr = s.out, s.out
+	aw := activityWriter{w: s.out, touch: s.Touch}
+	cmd.Stdout, cmd.Stderr = aw, aw
 	if cfg.Stdout != nil {
 		cmd.Stdout = cfg.Stdout
 	}
@@ -134,22 +177,50 @@ func Start(ctx context.Context, cfg Config) (*Session, error) {
 		_ = f.Close()
 	}
 	if err != nil {
-		cancel()
+		runCancel()
 		return nil, fmt.Errorf("proc: start %s: %w", cfg.Path, err)
 	}
 	s.pid = cmd.Process.Pid
+	if cfg.IdleTimeout > 0 {
+		go func() {
+			timer := time.NewTimer(cfg.IdleTimeout)
+			defer timer.Stop()
+			for {
+				select {
+				case <-s.done:
+					return
+				case <-runCtx.Done():
+					return
+				case <-timer.C:
+					elapsed := time.Since(time.Unix(0, s.lastActivity.Load()))
+					if elapsed >= cfg.IdleTimeout {
+						s.mu.Lock()
+						s.idleTimedOut = true
+						s.mu.Unlock()
+						idleCancel()
+						return
+					}
+					timer.Reset(cfg.IdleTimeout - elapsed)
+				}
+			}
+		}()
+	}
 	go func() {
-		defer cancel()
+		defer runCancel()
 		err := cmd.Wait()
 		// The leader is gone; anything it left behind in the group must go too.
 		// The tree is only walked while the group still has members.
 		_, _ = lifecycle.KillTree(context.Background(), s.pid, cfg.Grace, cfg.KillWait)
 		s.mu.Lock()
-		if cfg.Timeout > 0 && errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		switch {
+		case s.stopping && err != nil:
+			err = nil // an ended-by-Stop session is a clean end
+		case cfg.Timeout > 0 && errors.Is(wallCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
 			s.timedOut = true
 			err = ErrTimeout
-		} else if s.stopping && err != nil {
-			err = nil // an ended-by-Stop session is a clean end
+		case s.idleTimedOut && ctx.Err() == nil:
+			s.timedOut = true
+			err = ErrIdleTimeout
 		}
 		s.err = err
 		s.pid = 0

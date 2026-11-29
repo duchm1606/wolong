@@ -92,7 +92,7 @@ func (d *fixtureDriver) Launch(ctx context.Context, spec harness.SeatSpec) (harn
 	d.mu.Unlock()
 	s, err := proc.Start(ctx, proc.Config{
 		Path: fixtureBin, Args: d.args(spec), Dir: spec.Workdir, Stdin: strings.NewReader(spec.Prompt),
-		Env: proc.MergeEnv(proc.Environ(), extra, spec.Env), Timeout: spec.Timeout, Grace: 300 * time.Millisecond, KillWait: 3 * time.Second,
+		Env: proc.MergeEnv(proc.Environ(), extra, spec.Env), Timeout: spec.Timeout, IdleTimeout: spec.IdleTimeout, Grace: 300 * time.Millisecond, KillWait: 3 * time.Second,
 	})
 	if err != nil {
 		return harness.Seat{}, err

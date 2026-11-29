@@ -47,8 +47,14 @@ const (
 
 // Defaults.
 const (
-	defaultInterval    = 2 * time.Second
-	defaultSeatTimeout = 30 * time.Minute
+	defaultInterval = 2 * time.Second
+	// defaultSeatIdleTimeout kills a seat that produces zero output/activity for
+	// this long (hung socket, deadlocked subprocess). Wall-clock SeatTimeout
+	// defaults to 0 (unbounded) so long active tasks never get cut mid-work.
+	defaultSeatIdleTimeout = 15 * time.Minute
+	// defaultSeatWarnAfter emits a single soft seat_long_running alert/tail line
+	// when a seat has been running this long without finishing (never kills it).
+	defaultSeatWarnAfter = 30 * time.Minute
 	// maxBuildFailures bounds how often one lease epoch's builder is retried
 	// when its failures alternate between families (which the breaker, by
 	// design, does not catch). The runner then escalates durably through Core:
@@ -152,11 +158,20 @@ type Config struct {
 	// Interval paces the poll loop (0: 2s).
 	Interval time.Duration
 	// RemoteSeatTimeout bounds how long this host waits for the verdict of a
-	// review seat another host runs (0: SeatTimeout plus a minute). When it runs
-	// out the seat's slot is released and the review is asked for again.
+	// review seat another host runs (0: SeatTimeout plus a minute when SeatTimeout
+	// is set, or unbounded when SeatTimeout is 0, relying on slot release and host
+	// heartbeats). When it runs out the seat's slot is released and retried.
 	RemoteSeatTimeout time.Duration
-	// SeatTimeout bounds one seat session (0: 30 minutes).
+	// SeatTimeout is an optional hard wall-clock bound on one seat session
+	// (0: unbounded; active seats may run as long as they keep producing output).
 	SeatTimeout time.Duration
+	// SeatIdleTimeout kills a seat that produces no output/activity for this long
+	// (0: default 15 minutes; negative: disabled).
+	SeatIdleTimeout time.Duration
+	// SeatWarnAfter emits one soft seat_long_running notice/alert when a seat has
+	// been running this long without finishing, without killing it (0: default 30
+	// minutes; negative: disabled).
+	SeatWarnAfter time.Duration
 	// SeatRetryMax is how many times a seat that failed for a transient reason
 	// (launch, timeout, crash) is retried, with exponential backoff, before the
 	// task is parked as blocked (0: 3, negative: no retry).
@@ -298,8 +313,20 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.Interval <= 0 {
 		cfg.Interval = defaultInterval
 	}
-	if cfg.SeatTimeout <= 0 {
-		cfg.SeatTimeout = defaultSeatTimeout
+	if cfg.SeatTimeout < 0 {
+		cfg.SeatTimeout = 0
+	}
+	switch {
+	case cfg.SeatIdleTimeout == 0:
+		cfg.SeatIdleTimeout = defaultSeatIdleTimeout
+	case cfg.SeatIdleTimeout < 0:
+		cfg.SeatIdleTimeout = 0
+	}
+	switch {
+	case cfg.SeatWarnAfter == 0:
+		cfg.SeatWarnAfter = defaultSeatWarnAfter
+	case cfg.SeatWarnAfter < 0:
+		cfg.SeatWarnAfter = 0
 	}
 	switch {
 	case cfg.SeatRetryMax == 0:
@@ -751,8 +778,11 @@ func (r *Runner) emitter(taskID, seatID string) func(kind, line string) {
 // reportSeatUsage).
 func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec, epoch int) (string, error) {
 	spec.Model, spec.Thinking = route.Model, route.Thinking
-	if spec.Timeout <= 0 || spec.Timeout > r.cfg.SeatTimeout {
+	if r.cfg.SeatTimeout > 0 && (spec.Timeout <= 0 || spec.Timeout > r.cfg.SeatTimeout) {
 		spec.Timeout = r.cfg.SeatTimeout // a caller may only shorten this host's cap
+	}
+	if r.cfg.SeatIdleTimeout > 0 && (spec.IdleTimeout <= 0 || spec.IdleTimeout > r.cfg.SeatIdleTimeout) {
+		spec.IdleTimeout = r.cfg.SeatIdleTimeout
 	}
 	spec.Env = map[string]string{
 		"GIT_AUTHOR_NAME": "wolong " + spec.SeatID, "GIT_AUTHOR_EMAIL": "wolong@localhost",
@@ -768,6 +798,15 @@ func (r *Runner) runSeat(ctx context.Context, route Route, spec harness.SeatSpec
 	}
 	untrack := r.track(spec.TaskID, epoch, spec.SeatID, seat.Session)
 	defer untrack()
+	if r.cfg.SeatWarnAfter > 0 {
+		warnAfter := r.cfg.SeatWarnAfter
+		wt := time.AfterFunc(warnAfter, func() {
+			r.say(spec.TaskID, spec.SeatID, "long_running",
+				fmt.Sprintf("seat %s (%s) has been running for %s without finishing (still running; not killed — inspect with `wolong tail` or stop with `wolong stop`)",
+					spec.SeatID, spec.Role, warnAfter))
+		})
+		defer wt.Stop()
+	}
 	// Deferred, so it runs once the session has ended on every path out (it is
 	// stopped below when ctx ended first) and before the seat is untracked.
 	defer r.reportSeatUsage(spec, route, epoch, seat.Session, started)

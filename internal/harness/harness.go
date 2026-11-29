@@ -129,8 +129,11 @@ type SeatSpec struct {
 	// Env is extra environment (KEY -> value) added to the driver's base
 	// environment. A driver must not log values.
 	Env map[string]string
-	// Timeout bounds the whole session; 0 means no deadline.
+	// Timeout bounds the whole session; 0 means no wall-clock deadline.
 	Timeout time.Duration
+	// IdleTimeout bounds how long the session may produce no output before its
+	// process tree is killed; 0 means driver default (or none).
+	IdleTimeout time.Duration
 }
 
 // Seat is a launched seat handle.

@@ -903,11 +903,15 @@ func (r *Runner) awaitRemoteReview(ctx context.Context, t contract.RunnableTask,
 		every = 20 * time.Millisecond
 	}
 	timeout := r.cfg.RemoteSeatTimeout
-	if timeout <= 0 {
+	if timeout <= 0 && r.cfg.SeatTimeout > 0 {
 		timeout = r.cfg.SeatTimeout + remoteSeatGrace
 	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	var deadlineC <-chan time.Time
+	if timeout > 0 {
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		deadlineC = deadline.C
+	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	logged := false
@@ -962,7 +966,7 @@ func (r *Runner) awaitRemoteReview(ctx context.Context, t contract.RunnableTask,
 		select {
 		case <-ctx.Done():
 			return reviewResult{}, false
-		case <-deadline.C:
+		case <-deadlineC:
 			r.say(t.TaskID, seatID, "review_timeout", fmt.Sprintf("no verdict from %s within %s: the seat is released and the review is asked for again", seatID, timeout))
 			// The other host never answered: the seat failed there, whatever the reason.
 			r.seatFailed(t, reviewRetryKey(commit, seatID), seatID, FamilySeatTimeout, fmt.Sprintf("no verdict from %s within %s", seatID, timeout))

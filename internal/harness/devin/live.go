@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -51,6 +52,8 @@ type LiveConfig struct {
 	DefaultThinking string
 	// DefaultTimeout bounds a session whose spec.Timeout is 0 (0: no deadline).
 	DefaultTimeout time.Duration
+	// DefaultIdleTimeout bounds silence on a session whose spec.IdleTimeout is 0 (0: none).
+	DefaultIdleTimeout time.Duration
 	// ReadOnlyMode is the ACP session mode id that makes the agent read-only
 	// ("" means the driver cannot enforce read-only and does not claim it).
 	ReadOnlyMode string
@@ -162,6 +165,10 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 	if timeout == 0 {
 		timeout = l.cfg.DefaultTimeout
 	}
+	idleTimeout := spec.IdleTimeout
+	if idleTimeout == 0 {
+		idleTimeout = l.cfg.DefaultIdleTimeout
+	}
 	var modelEnv map[string]string
 	if model != "" {
 		modelEnv = map[string]string{"DEVIN_MODEL": model}
@@ -181,9 +188,11 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 	}
 	sess, err := proc.Start(ctx, proc.Config{
 		Path: bin, Args: args, Dir: dir,
-		Env:   proc.MergeEnv(proc.Environ(), l.cfg.BaseEnv, modelEnv, spec.Env),
-		Stdin: inR, Stdout: outW,
-		Timeout: timeout, OutputLimit: l.cfg.OutputLimit, Grace: l.cfg.Grace, KillWait: l.cfg.KillWait,
+		Env:         proc.MergeEnv(proc.Environ(), l.cfg.BaseEnv, modelEnv, spec.Env),
+		Stdin:       inR, Stdout: outW,
+		Timeout:     timeout,
+		IdleTimeout: idleTimeout,
+		OutputLimit: l.cfg.OutputLimit, Grace: l.cfg.Grace, KillWait: l.cfg.KillWait,
 	})
 	if err != nil { // Start closed inR and outW
 		inW.Close()
@@ -191,7 +200,7 @@ func (l *Live) Launch(ctx context.Context, spec harness.SeatSpec) (harness.Seat,
 		return harness.Seat{}, fmt.Errorf("devin live: %w", err)
 	}
 	s.proc, s.stdin = sess, inW
-	c := newConn(outR, inW, s)
+	c := newConn(touchReader{r: outR, touch: sess.Touch}, inW, s)
 	s.conn = c
 	go func() {
 		// Normally the reader ends by itself (EOF) once the process and its tree
@@ -688,6 +697,19 @@ func (s *Session) junk(line []byte) { s.diag.WriteString(string(line) + "\n") }
 
 func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+type touchReader struct {
+	r     io.Reader
+	touch func()
+}
+
+func (t touchReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 && t.touch != nil {
+		t.touch()
+	}
+	return n, err
 }
 
 // buffer is a bounded newest-bytes text buffer, safe for concurrent use.

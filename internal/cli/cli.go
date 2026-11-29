@@ -114,7 +114,7 @@ Commands:
   host-runner [--api URL] --host-id ID [--host-token TOKEN] --workspace-root DIR
         (--repo DIR --verify-cmd CMD [--base-branch REF] | --projects-file PATH)
         [--runner-interval D] [--heartbeat-interval D] [--full-access-builders]
-        [--claude-bin PATH] [--codex-bin PATH] [--devin-bin PATH] [--harness-timeout D] ...
+        [--claude-bin PATH] [--codex-bin PATH] [--devin-bin PATH] [--harness-timeout D] [--harness-idle-timeout D] [--seat-warn-after D] ...
                                          the runner of ONE host in a separate process (alias: runner): it heartbeats
                                          to Core (advertising the harnesses it can enforce and the write leases it
                                          holds), runs the tasks homed on it, and runs the independent read-only
