@@ -118,10 +118,10 @@ Because Wolong operates asynchronously on external signals (where no human is si
 2. **Phase 2 — Classify Remaining Gaps (Fact vs. Internal Technical vs. Value/Commitment):**
    - **Fact gap** (checkable in repo/logs/CI) → resolve through evidence; do not wake a human.
    - **Internal technical gap** (naming, internal decomposition, reversible implementation detail with zero externally observable change) → choose the smallest reversible path, record the explicit assumption in the ledger immediately, and continue. Close the assumption before downstream work or external effects depend on it.
-   - **Value / Policy / External Commitment gap** (two readings build different observable behaviors, break backward compatibility, alter API/UX contracts, or cross authority limits) → **stop the dependent branch**, continue any independent branch, and emit one crisp `needs_decision` packet.
-3. **Phase 3 — Ask Once, Yield Quota, Resume Cleanly:**
-   - Bundle all value gaps found by the Scout into **one `needs_decision`** with observed evidence (`path:line`), the exact branching question, a default recommendation, and the cost of waiting.
-   - The Lead ends its turn and **immediately yields its host quota** (`PARKED`), sleeping with zero token burn until a valid structured reply arrives or the visible TTL expires (expiry raises an alert and **never** auto-applies the default choice).
+   - **Value / Policy / External Commitment gap** (two readings build different observable behaviors, break backward compatibility, alter API/UX contracts, or cross authority limits) → **stop the dependent branch**, continue any independent branch, and emit one crisp `needs_decision` packet per independent gap.
+3. **Phase 3 — Ask Once per Park Episode, Yield Quota, Resume Cleanly:**
+   - Emit **one structured `needs_decision` per independent value gap** — never cross-couple orthogonal choices into one choice list — each with observed evidence (`path:line`), the exact branching question, a default recommendation, and the cost of waiting. All of a seat run's questions are opened together, in **one park episode**, bounded by Core's cap on open seat decisions per task; a question beyond the cap is never silently dropped: it raises a visible alert and is asked again once the open ones are ruled.
+   - The Lead ends its turn and **immediately yields its host quota** (`PARKED`), sleeping with zero token burn until **every** open decision has a valid structured reply (the task resumes only once all of them are closed) or the visible TTL expires (expiry raises an alert and **never** auto-applies the default choice).
    - Late-discovered ambiguity during implementation follows the exact same rule via peer `ask` / `CHALLENGE` — builders are forbidden from bending tests to make CI green.
 
 ---

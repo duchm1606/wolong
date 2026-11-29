@@ -237,6 +237,12 @@ func (c *HTTPClient) OpenHostDecision(ctx context.Context, in contract.HostDecis
 	return out, err
 }
 
+func (c *HTTPClient) OpenHostDecisions(ctx context.Context, in contract.HostDecisionBatch) (contract.HostDecisionBatchResponse, error) {
+	var out contract.HostDecisionBatchResponse
+	err := c.do(ctx, http.MethodPost, "/decisions/batch", nil, in, &out)
+	return out, err
+}
+
 func (c *HTTPClient) EffectiveRouting(ctx context.Context) (contract.RoutingConfig, error) {
 	var out contract.RoutingConfig
 	err := c.do(ctx, http.MethodGet, "/routing", nil, nil, &out)

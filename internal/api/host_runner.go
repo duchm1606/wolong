@@ -147,6 +147,9 @@ func (s *Server) registerHostRoutes(mux *http.ServeMux) {
 		ref, err := s.engine.OpenHostDecision(r.Context(), host, req)
 		return contract.HostDecisionResponse{DecisionID: ref.DecisionID, Revision: ref.Revision, Status: ref.Status}, err
 	})))
+	mux.HandleFunc("POST /v1/hosts/{hostId}/decisions/batch", h(hostCall(s, func(r *http.Request, host string, req contract.HostDecisionBatch) (contract.HostDecisionBatchResponse, error) {
+		return s.engine.OpenHostDecisions(r.Context(), host, req)
+	})))
 	mux.HandleFunc("GET /v1/hosts/{hostId}/routing", h(hostRead(s, func(r *http.Request, _ string) (contract.RoutingConfig, error) {
 		return s.engine.EffectiveRouting(r.Context())
 	})))

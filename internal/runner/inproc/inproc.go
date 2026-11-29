@@ -146,6 +146,11 @@ func (c *Client) OpenHostDecision(ctx context.Context, in contract.HostDecisionI
 	return contract.HostDecisionResponse{DecisionID: ref.DecisionID, Revision: ref.Revision, Status: ref.Status}, wire(err)
 }
 
+func (c *Client) OpenHostDecisions(ctx context.Context, in contract.HostDecisionBatch) (contract.HostDecisionBatchResponse, error) {
+	out, err := c.e.OpenHostDecisions(ctx, c.host, in)
+	return out, wire(err)
+}
+
 func (c *Client) EffectiveRouting(ctx context.Context) (contract.RoutingConfig, error) {
 	r, err := c.e.EffectiveRouting(ctx)
 	return r, wire(err)

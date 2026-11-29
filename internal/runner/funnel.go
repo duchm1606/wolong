@@ -39,6 +39,9 @@ const (
 	// size there. They are copied, not imported, because the runner never imports Core.
 	maxPacketChoices  = 10
 	maxPacketEvidence = 20
+	// maxOpenSeatDecisions is Core's cap on the seat decisions one task may hold
+	// open at once: a run asks at most that many independent questions.
+	maxOpenSeatDecisions = 5
 
 	maxAssumptionBytes    = 2000
 	maxSummaryBytes       = 1000
@@ -51,12 +54,6 @@ const (
 	// stuck-loop breaker instead of being relaunched forever.
 	FamilyDecisionRejected = "funnel_decision_rejected"
 	FamilyDecisionReasked  = "funnel_decision_reasked"
-	// FamilyDecisionMultiple: the seat asked more than one question in one
-	// answer. A park episode asks exactly one, so none was opened.
-	FamilyDecisionMultiple = "funnel_decision_multiple"
-
-	// maxQuotedQuestions bounds the questions a multi-ask rejection quotes back.
-	maxQuotedQuestions = 5
 )
 
 var choiceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -68,14 +65,12 @@ var reservedChoiceIDs = []string{"abort_task", "grant_write", "keep_read_only", 
 // funnelReport is what a seat's answer asked of the ledger.
 type funnelReport struct {
 	assumptions []string
-	// decision is THE question of the run: the one well-formed packet of an
-	// answer that has exactly one NEEDS_DECISION line; nil otherwise.
-	decision *packet
-	// asks are every NEEDS_DECISION line of the answer, in order, as a short
-	// description of the question each one asked. More than one is a multi-ask:
-	// one park episode asks exactly one question, so none of them is opened and
-	// the caller rejects the answer instead of silently keeping the first.
-	asks []string
+	// decisions are the well-formed packets, one per independent value gap, in
+	// the order they were asked (an exact repeat is kept once), at most
+	// contract.MaxHostDecisionBatch of them.
+	decisions []*packet
+	// overflow counts the well-formed questions beyond what one request carries.
+	overflow int
 	// dropped says, for each reported item that was not accepted, why.
 	dropped []string
 	// badDecisions says why each NEEDS_DECISION line that was not a valid packet
@@ -115,6 +110,7 @@ func parseFunnel(out, prompt string) funnelReport {
 	out = dropTruncatedPartialLine(out)
 	out, own := stripEchoedPrompt(out, prompt)
 	seen := map[string]bool{}
+	asked := map[string]bool{}
 	for _, line := range strings.Split(out, "\n") {
 		l := strings.TrimSpace(line)
 		if own[l] {
@@ -143,36 +139,16 @@ func parseFunnel(out, prompt string) funnelReport {
 				why := "a NEEDS_DECISION line that is not a valid packet: " + err.Error()
 				rep.dropped = append(rep.dropped, why)
 				rep.badDecisions = append(rep.badDecisions, why)
-				rep.asks = append(rep.asks, "(malformed) "+clip(funnelText(candidate[len(keyNeedsDecision):]), 160))
+			case asked[p.canonical()]:
+			case len(rep.decisions) >= contract.MaxHostDecisionBatch:
+				rep.overflow++
 			default:
-				rep.asks = append(rep.asks, clip(p.summary, 160))
-				if rep.decision == nil {
-					rep.decision = p
-				}
+				asked[p.canonical()] = true
+				rep.decisions = append(rep.decisions, p)
 			}
 		}
 	}
-	if len(rep.asks) > 1 {
-		rep.decision = nil // a multi-ask opens nothing: see consumeFunnel
-	}
 	return rep
-}
-
-// quotedAsks renders the questions of a multi-ask, numbered and bounded.
-func quotedAsks(asks []string) string {
-	shown := asks
-	if len(shown) > maxQuotedQuestions {
-		shown = shown[:maxQuotedQuestions]
-	}
-	parts := make([]string, len(shown))
-	for i, q := range shown {
-		parts[i] = fmt.Sprintf("%d) %q", i+1, q)
-	}
-	out := strings.Join(parts, " ")
-	if n := len(asks) - len(shown); n > 0 {
-		out += fmt.Sprintf(" and %d more", n)
-	}
-	return out
 }
 
 // hasKeyword reports whether line starts with key, ASCII letter case ignored.
@@ -202,9 +178,21 @@ func validFunnelText(s string, max int) bool {
 }
 
 // funnelText folds a reported sentence to one line with the markdown decoration
-// a model wraps around a label removed.
+// a model wraps around a label removed (without stripping an opening backtick
+// that begins an inline code span like "`init_repo` ...").
 func funnelText(s string) string {
-	return strings.Join(strings.Fields(strings.TrimLeft(s, "*` \t")), " ")
+	for {
+		switch {
+		case strings.HasPrefix(s, "**"):
+			s = strings.TrimPrefix(s, "**")
+		case strings.HasPrefix(s, "*"):
+			s = strings.TrimPrefix(s, "*")
+		case strings.HasPrefix(s, "` ") || strings.HasPrefix(s, "`\t") || s == "`":
+			s = s[1:]
+		default:
+			return strings.Join(strings.Fields(s), " ")
+		}
+	}
 }
 
 // parsePacket validates one NEEDS_DECISION payload the way Core will, so a
@@ -300,9 +288,11 @@ func (p *packet) canonical() string {
 
 // funnelOutcome is what consuming a seat's answer did to the task.
 type funnelOutcome struct {
-	// parked: a decision was opened (or was already open for this very packet),
-	// so Core parked the task and the caller must stop its cycle.
+	// parked: at least one decision was opened (or was already open for this very
+	// packet), so Core parked the task and the caller must stop its cycle.
 	parked bool
+	// opened counts the decisions open for this run's questions.
+	opened int
 	// fenced: Core refused because this runner no longer holds the task.
 	fenced bool
 	// rejected, when set, says why the seat asked a question the ledger did not
@@ -315,11 +305,11 @@ type funnelOutcome struct {
 	family   string
 }
 
-// consumeFunnel records the assumptions a seat reported and opens the one
-// decision it asked, at the lease epoch the seat ran under (0: a read-only
-// scout). Nothing here fails the seat's cycle by itself: a refusal from Core is
-// logged and written to the tail, and the outcome tells the caller what it was
-// (a builder fails its cycle on a rejected question; a scout just moves on).
+// consumeFunnel records the assumptions a seat reported and opens the
+// independent decisions it asked, at the lease epoch the seat ran under (0: a
+// read-only scout). Several questions in one answer are opened together in a
+// single transaction (up to Core's cap), so the first one parking the task never
+// refuses the second; overflow beyond the cap is reported and alerted by Core.
 func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, prompt string) funnelOutcome {
 	taskID := t.TaskID
 	say := r.emitter(taskID, seatID)
@@ -346,30 +336,44 @@ func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, 
 		}
 		say("assumption", fmt.Sprintf("%s: %s", a.ID, clip(a.Text, 200)))
 	}
-	if len(rep.asks) > 1 {
-		// One park episode asks exactly one question. Opening the first and dropping
-		// the rest would lose a gap without anyone noticing, so nothing is opened: the
-		// operator sees every question on the tail, and a builder's cycle fails with
-		// all of them quoted back, so the next attempt asks one and keeps the others.
-		say("funnel_rejected", fmt.Sprintf("the seat asked %d questions in one answer; one park episode asks exactly one, so none was opened: %s", len(rep.asks), quotedAsks(rep.asks)))
-		res.rejected = fmt.Sprintf("you wrote %d NEEDS_DECISION lines in one answer, so NO question was asked: a run asks exactly one. Your questions were: %s. Ask again with exactly one NEEDS_DECISION line, bundling into its choices only what one reply can settle; keep every independent question for a later run, after this one is ruled", len(rep.asks), quotedAsks(rep.asks))
-		res.family = FamilyDecisionMultiple
-		return res
+	if rep.overflow > 0 {
+		say("funnel_overflow", fmt.Sprintf("%d question(s) beyond the %d one answer may carry were not sent: they must be asked again once the open ones are ruled", rep.overflow, contract.MaxHostDecisionBatch))
 	}
-	if rep.decision == nil {
+	if len(rep.decisions) == 0 {
 		if len(rep.badDecisions) > 0 {
-			res.rejected = "your NEEDS_DECISION was not accepted, so no question was asked: " + rep.badDecisions[0] + ". Write it as ONE line: the keyword, a colon and a single-line JSON object within the size limits"
+			res.rejected = "your NEEDS_DECISION was not accepted, so no question was asked: " + rep.badDecisions[0] + ". Write each question as ONE line: the keyword, a colon and a single-line JSON object within the size limits"
 			res.family = FamilyDecisionRejected
 		}
 		return res
 	}
-	p := rep.decision
+	inputs := make([]contract.HostDecisionInput, 0, len(rep.decisions))
+	byKey := map[string]*packet{}
+	for _, p := range rep.decisions {
+		key := funnelKey("dec", taskID, epoch, p.canonical())
+		byKey[key] = p
+		inputs = append(inputs, contract.HostDecisionInput{
+			TaskID: taskID, LeaseEpoch: epoch, DedupKey: key,
+			Summary: p.summary, Evidence: p.evidence, Choices: p.choices, DefaultChoiceID: p.def, CostOfWaiting: p.cost,
+		})
+	}
 	c, cancel := bg()
 	defer cancel()
-	ref, err := r.cfg.Core.OpenHostDecision(c, contract.HostDecisionInput{
-		TaskID: taskID, LeaseEpoch: epoch, DedupKey: funnelKey("dec", taskID, epoch, p.canonical()),
-		Summary: p.summary, Evidence: p.evidence, Choices: p.choices, DefaultChoiceID: p.def, CostOfWaiting: p.cost,
-	})
+	var refs []contract.HostDecisionResponse
+	var overflow int
+	var err error
+	if len(inputs) == 1 && rep.overflow == 0 {
+		// One question: the single open every Core answers.
+		var ref contract.HostDecisionResponse
+		ref, err = r.cfg.Core.OpenHostDecision(c, inputs[0])
+		ref.DedupKey = inputs[0].DedupKey
+		refs = []contract.HostDecisionResponse{ref}
+	} else {
+		// Several independent questions: opened together, in one park episode, so
+		// the first one parking the task never refuses the second.
+		var resp contract.HostDecisionBatchResponse
+		resp, err = r.cfg.Core.OpenHostDecisions(c, contract.HostDecisionBatch{TaskID: taskID, LeaseEpoch: epoch, Decisions: inputs, Dropped: rep.overflow})
+		refs, overflow = resp.Decisions, resp.Overflow
+	}
 	if err != nil {
 		if fenced(err) {
 			r.logf("funnel %s: the lease no longer allows a decision: %v", taskID, err)
@@ -382,15 +386,32 @@ func (r *Runner) consumeFunnel(t contract.RunnableTask, epoch int, seatID, out, 
 		res.family = FamilyDecisionRejected
 		return res
 	}
-	if ref.Status != "open" {
-		// The same question, already ruled: nothing is parked, and the ruling is
-		// in the ledger facts the builder was given. Say so, and do not park.
-		say("funnel_dropped", fmt.Sprintf("decision %s was already ruled: not asked again", ref.DecisionID))
-		res.rejected = fmt.Sprintf("the question you asked is already ruled (decision %s): the ruling is in the ledger facts, act on it and do not ask it again", ref.DecisionID)
-		res.family = FamilyDecisionReasked
+	if overflow > 0 {
+		say("funnel_overflow", fmt.Sprintf("%d question(s) were NOT opened: the task may hold at most %d open decisions (an alert was raised); they must be asked again once the open ones are ruled", overflow, maxOpenSeatDecisions))
+	}
+	var ruled []string
+	for _, ref := range refs {
+		summary := ""
+		if p := byKey[ref.DedupKey]; p != nil {
+			summary = p.summary
+		}
+		if ref.Status != "open" {
+			// The same question, already ruled: nothing is parked for it, and the
+			// ruling is in the ledger facts the builder was given.
+			say("funnel_dropped", fmt.Sprintf("decision %s was already ruled: not asked again", ref.DecisionID))
+			ruled = append(ruled, ref.DecisionID)
+			continue
+		}
+		say("needs_decision", fmt.Sprintf("decision %s opened: %s", ref.DecisionID, clip(summary, 200)))
+		res.opened++
+	}
+	if res.opened > 0 {
+		res.parked = true
 		return res
 	}
-	say("needs_decision", fmt.Sprintf("decision %s opened: %s", ref.DecisionID, clip(p.summary, 200)))
-	res.parked = true
+	if len(ruled) > 0 {
+		res.rejected = fmt.Sprintf("the question you asked is already ruled (decision %s): the ruling is in the ledger facts, act on it and do not ask it again", strings.Join(ruled, ", "))
+		res.family = FamilyDecisionReasked
+	}
 	return res
 }

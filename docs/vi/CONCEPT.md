@@ -118,10 +118,10 @@ Vì Wolong chạy bất đồng bộ trên tín hiệu bên ngoài (không có n
 2. **Pha 2 — Phân loại Khoảng mờ còn lại (Sự kiện vs Kỹ thuật nội bộ vs Giá trị/Cam kết):**
    - **Mơ hồ về sự kiện (Fact)** (kiểm được từ repo/log/CI) → tự giải bằng bằng chứng; không gọi người.
    - **Mơ hồ kỹ thuật nội bộ** (đặt tên, tách hàm, chi tiết cài đặt đảo ngược được và không đổi bất kỳ hành vi quan sát được nào từ bên ngoài) → chọn hướng gọn và đảo ngược được nhất, ghi giả định tường minh vào sổ ngay lập tức rồi chạy tiếp. Phải khép giả định trước khi việc khác xây lên nó hoặc trước external effect.
-   - **Mơ hồ về Giá trị / Chính sách / Cam kết ngoài** (hai cách hiểu tạo ra hai hành vi quan sát được khác nhau, ảnh hưởng tương thích ngược, đổi hợp đồng API/UX, hoặc vượt thẩm quyền) → **dừng nhánh phụ thuộc**, chạy tiếp nhánh độc lập, và phát một gói `needs_decision` sắc nét.
-3. **Pha 3 — Hỏi 1 lần, Nhường Quota, Thức dậy Gọn gàng:**
-   - Gom toàn bộ điểm mờ giá trị mà Scout tìm thấy thành **1 `needs_decision` duy nhất** kèm bằng chứng (`path:line`), đúng câu hỏi phân nhánh, đề xuất mặc định và cái giá của việc chờ.
-   - Lead kết thúc turn và **nhường ngay host quota** (`PARKED`), ngủ yên với 0 token cho đến khi có câu trả lời có cấu trúc hợp lệ hoặc hết hạn TTL hiển thị (hết hạn phát cảnh báo và **không bao giờ** tự áp đề xuất mặc định).
+   - **Mơ hồ về Giá trị / Chính sách / Cam kết ngoài** (hai cách hiểu tạo ra hai hành vi quan sát được khác nhau, ảnh hưởng tương thích ngược, đổi hợp đồng API/UX, hoặc vượt thẩm quyền) → **dừng nhánh phụ thuộc**, chạy tiếp nhánh độc lập, và phát một gói `needs_decision` sắc nét cho mỗi điểm mờ độc lập.
+3. **Pha 3 — Hỏi 1 lần mỗi Đợt Park, Nhường Quota, Thức dậy Gọn gàng:**
+   - Phát **một `needs_decision` có cấu trúc cho mỗi điểm mờ giá trị độc lập** — không bao giờ ghép các lựa chọn trực giao vào cùng một danh sách lựa chọn — mỗi gói kèm bằng chứng (`path:line`), đúng câu hỏi phân nhánh, đề xuất mặc định và cái giá của việc chờ. Mọi câu hỏi của một lượt chạy seat được mở cùng lúc, trong **một đợt park**, giới hạn bởi trần số quyết định seat được mở cùng lúc của Core cho mỗi task; câu hỏi vượt trần không bao giờ bị bỏ lặng lẽ: nó phát cảnh báo hiển thị và được hỏi lại sau khi các quyết định đang mở được phán quyết.
+   - Lead kết thúc turn và **nhường ngay host quota** (`PARKED`), ngủ yên với 0 token cho đến khi **mọi** quyết định đang mở đều có câu trả lời có cấu trúc hợp lệ (task chỉ chạy lại khi tất cả đã đóng) hoặc hết hạn TTL hiển thị (hết hạn phát cảnh báo và **không bao giờ** tự áp đề xuất mặc định).
    - Mơ hồ phát hiện muộn lúc đang code đi theo đúng luật này qua `ask` / `CHALLENGE` từ Peer — Builder bị cấm bẻ test để làm CI xanh.
 
 ---

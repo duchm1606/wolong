@@ -74,8 +74,12 @@ type CoreClient interface {
 
 	// RecordAssumption records an assumption a seat made instead of asking a human.
 	RecordAssumption(ctx context.Context, in contract.AssumptionInput) (contract.Assumption, error)
-	// OpenHostDecision opens the one structured question a seat asks a human.
+	// OpenHostDecision opens one structured question a seat asks a human.
 	OpenHostDecision(ctx context.Context, in contract.HostDecisionInput) (contract.HostDecisionResponse, error)
+	// OpenHostDecisions opens the independent questions of one seat run together,
+	// atomically and in one park episode, up to the task's cap of open seat
+	// decisions; the rest is reported as Overflow (and alerted on by Core).
+	OpenHostDecisions(ctx context.Context, in contract.HostDecisionBatch) (contract.HostDecisionBatchResponse, error)
 
 	// EffectiveRouting and EffectivePolicy are the configuration in force.
 	EffectiveRouting(ctx context.Context) (contract.RoutingConfig, error)

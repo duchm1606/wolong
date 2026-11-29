@@ -303,6 +303,135 @@ func (e *Engine) OpenHostDecision(ctx context.Context, hostID string, in contrac
 	return ref, nil
 }
 
+// MaxOpenHostDecisions is the most seat-opened decisions one task may hold open
+// at once: the cap a seat's independent questions are bounded by.
+const MaxOpenHostDecisions = maxOpenHostDecisions
+
+// OpenHostDecisions opens the independent questions of one seat run together:
+// one structured needs_decision per value gap, in ONE park episode. Every new
+// question is opened in a single transaction, before the task's slots are
+// released by the park, so the second question of a run is never refused because
+// the first one already parked the task, and a refusal leaves no question opened.
+//
+// Items already opened under their dedup key are replayed (nothing is opened
+// twice). New items are opened while the task's cap of open seat decisions
+// (MaxOpenHostDecisions) leaves room; the rest, and the batch's Dropped, are the
+// Overflow, which is never silent: a decision_overflow alert and a
+// decision.overflow event name it. When nothing at all could be opened or
+// replayed the batch is refused (too_many_open_decisions), like OpenHostDecision.
+// The task resumes only once every open decision is closed (see closeDecision).
+func (e *Engine) OpenHostDecisions(ctx context.Context, hostID string, in contract.HostDecisionBatch) (contract.HostDecisionBatchResponse, error) {
+	out := contract.HostDecisionBatchResponse{Decisions: []contract.HostDecisionResponse{}, Cap: maxOpenHostDecisions}
+	switch {
+	case len(in.Decisions) == 0:
+		return out, invalid("missing_fields", "decisions is required: a batch opens at least one question")
+	case len(in.Decisions) > contract.MaxHostDecisionBatch:
+		return out, invalid("packet_too_large", "a batch carries at most %d questions", contract.MaxHostDecisionBatch)
+	case in.Dropped < 0 || in.Dropped > 1000:
+		return out, invalid("bad_dropped", "dropped must be between 0 and 1000")
+	}
+	items := make([]contract.HostDecisionInput, 0, len(in.Decisions))
+	keys := map[string]bool{}
+	for _, d := range in.Decisions {
+		if (d.TaskID != "" && d.TaskID != in.TaskID) || (d.LeaseEpoch != 0 && d.LeaseEpoch != in.LeaseEpoch) {
+			return out, invalid("batch_mismatch", "every question of a batch is about the batch's task and lease epoch")
+		}
+		d.TaskID, d.LeaseEpoch = in.TaskID, in.LeaseEpoch
+		if err := validateHostDecision(d); err != nil {
+			return out, err
+		}
+		if keys[d.DedupKey] {
+			continue // the same question twice in one run is asked once
+		}
+		keys[d.DedupKey] = true
+		items = append(items, d)
+	}
+	err := e.run(ctx, func(t *tc) error {
+		const action = "decision.open_host"
+		out.Decisions, out.Overflow = []contract.HostDecisionResponse{}, 0
+		task, err := e.seatTask(t, hostID, in.TaskID, in.LeaseEpoch, action)
+		if err != nil {
+			return err
+		}
+		var fresh []contract.HostDecisionInput
+		replayed := map[string]contract.HostDecisionResponse{}
+		for _, d := range items {
+			var id string
+			err := t.tx.QueryRowContext(t.ctx, `SELECT decision_id FROM task_host_decisions WHERE task_id=? AND lease_epoch=? AND dedup_key=?`,
+				task.ID, in.LeaseEpoch, d.DedupKey).Scan(&id)
+			switch {
+			case err == nil:
+				dr, err := t.loadDecision(id)
+				if err != nil {
+					return err
+				}
+				replayed[d.DedupKey] = contract.HostDecisionResponse{DecisionID: id, Revision: dr.Revision, Status: dr.Status, DedupKey: d.DedupKey}
+			case errors.Is(err, sql.ErrNoRows):
+				fresh = append(fresh, d)
+			default:
+				return err
+			}
+		}
+		w := who{surface: SurfaceHost, channel: hostID}
+		room := 0
+		if len(fresh) > 0 {
+			if err := t.requireActive(task, hostID, in.LeaseEpoch, action); err != nil {
+				return err
+			}
+			var open int
+			if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, task.ID).Scan(&open); err != nil {
+				return err
+			}
+			room = max(maxOpenHostDecisions-open, 0)
+		}
+		opened := map[string]contract.HostDecisionResponse{}
+		for i, d := range fresh {
+			if i >= room {
+				break
+			}
+			id, err := t.openDecision(decisionSpec{
+				TaskID: task.ID, ProjectID: task.Project, Escalation: contract.EscalationNeedsDecision, Tier: contract.TierRoutine, Purpose: "generic",
+				Summary: d.Summary, Evidence: d.Evidence, Choices: d.Choices, DefaultChoiceID: d.DefaultChoiceID, CostOfWaiting: d.CostOfWaiting,
+			}, w)
+			if err != nil {
+				return err
+			}
+			if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_host_decisions(task_id, lease_epoch, dedup_key, decision_id, created_at) VALUES (?,?,?,?,?)`,
+				task.ID, in.LeaseEpoch, d.DedupKey, id, t.now); err != nil {
+				return err
+			}
+			opened[d.DedupKey] = contract.HostDecisionResponse{DecisionID: id, Revision: 1, Status: "open", DedupKey: d.DedupKey}
+		}
+		for _, d := range items {
+			if r, ok := replayed[d.DedupKey]; ok {
+				out.Decisions = append(out.Decisions, r)
+			} else if r, ok := opened[d.DedupKey]; ok {
+				out.Decisions = append(out.Decisions, r)
+			}
+		}
+		out.Overflow = max(len(fresh)-room, 0) + in.Dropped
+		if out.Overflow > 0 {
+			msg := fmt.Sprintf("a seat asked %d more independent question(s) than task %s may hold open (cap %d): they were NOT opened and must be asked again once the open ones are ruled",
+				out.Overflow, task.ID, maxOpenHostDecisions)
+			if err := t.alert(task.Project, "warn", "decision_overflow", fmt.Sprintf("%s@%d", task.ID, in.LeaseEpoch), msg); err != nil {
+				return err
+			}
+			if _, err := t.event(task.ID, task.Project, "decision.overflow", msg, w, "info",
+				map[string]any{"overflow": out.Overflow, "cap": maxOpenHostDecisions, "leaseEpoch": in.LeaseEpoch, "hostId": hostID}); err != nil {
+				return err
+			}
+		}
+		if len(out.Decisions) == 0 {
+			return t.conflict(task.ID, task.Project, w, action, "too_many_open_decisions", fmt.Sprintf("task already has %d open decisions (cap %d): no question was opened", maxOpenHostDecisions-room, maxOpenHostDecisions))
+		}
+		return nil
+	})
+	if err != nil {
+		return contract.HostDecisionBatchResponse{Decisions: []contract.HostDecisionResponse{}, Cap: maxOpenHostDecisions}, err
+	}
+	return out, nil
+}
+
 // maxSupersessionHops bounds how far a supersession chain is followed.
 const maxSupersessionHops = 64
 

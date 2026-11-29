@@ -443,7 +443,7 @@ func TestNoPromptHasALineThatStartsLikeAFunnelKeyword(t *testing.T) {
 		if strings.HasPrefix(name, "builder") && !strings.Contains(prompt, "- ledger ruling dec_1") {
 			t.Errorf("%s: the ledger facts are missing:\n%s", name, prompt)
 		}
-		if rep := parseFunnel(prompt, ""); len(rep.assumptions) != 0 || rep.decision != nil || len(rep.dropped) != 0 {
+		if rep := parseFunnel(prompt, ""); len(rep.assumptions) != 0 || len(rep.decisions) != 0 || len(rep.dropped) != 0 {
 			t.Errorf("%s: the prompt parses as an answer: %+v", name, rep)
 		}
 		// echoed whole, then a real answer
@@ -510,8 +510,8 @@ func TestMalformedPacketsAreDropped(t *testing.T) {
 	}
 	for name, line := range cases {
 		rep := parseFunnel("scout: ok\n"+line+"\n", "")
-		if rep.decision != nil {
-			t.Errorf("%s: a decision was accepted: %+v", name, rep.decision)
+		if len(rep.decisions) != 0 {
+			t.Errorf("%s: a decision was accepted: %+v", name, rep.decisions)
 		}
 		if len(rep.dropped) != 1 || len(rep.badDecisions) != 1 {
 			t.Errorf("%s: dropped = %v badDecisions = %v, want exactly one reason each", name, rep.dropped, rep.badDecisions)
@@ -524,15 +524,15 @@ func TestMalformedPacketsAreDropped(t *testing.T) {
 		w.Choices[0].Label = strings.Repeat("l", core.MaxChoiceLabelBytes)
 		w.Evidence = []string{strings.Repeat("e", core.MaxEvidenceBytes)}
 	})+"\n", "")
-	if at.decision == nil {
+	if len(at.decisions) != 1 {
 		t.Fatalf("a packet exactly at Core's bounds was dropped: %v", at.dropped)
 	}
 	// an over-long assumption is dropped (it never fails a builder: it is not a question)
 	if rep := parseFunnel(keyAssumption+" "+strings.Repeat("a", core.MaxAssumptionBytes+1)+"\n", ""); len(rep.assumptions) != 0 || len(rep.dropped) != 1 || len(rep.badDecisions) != 0 {
 		t.Fatalf("over-long assumption: %+v", rep)
 	}
-	// list markers and quotes before the keyword are tolerated; a unicode look-alike is not the keyword
-	if rep := parseFunnel("- "+keyAssumption+" listed\n> "+keyAssumption+" quoted\n", ""); len(rep.assumptions) != 2 {
+	// list markers and quotes before the keyword are tolerated; inline-code backticks inside the assumption text are preserved; a unicode look-alike is not the keyword
+	if rep := parseFunnel("- "+keyAssumption+" listed\n> "+keyAssumption+" quoted\n"+keyAssumption+" `init_repo` creates .minigit\n", ""); len(rep.assumptions) != 3 || rep.assumptions[2] != "`init_repo` creates .minigit" {
 		t.Fatalf("decorated lines: %+v", rep)
 	}
 	if rep := parseFunnel("ASſUMPTION: look-alike\n", ""); len(rep.assumptions) != 0 {
@@ -540,21 +540,20 @@ func TestMalformedPacketsAreDropped(t *testing.T) {
 	}
 	// the accepted shape, and summary as the name of the question
 	rep := parseFunnel(askLine()+"\n", "")
-	if rep.decision == nil || rep.decision.def != "snake" || len(rep.decision.choices) != 2 || len(rep.dropped) != 0 {
+	if len(rep.decisions) != 1 || rep.decisions[0].def != "snake" || len(rep.decisions[0].choices) != 2 || len(rep.dropped) != 0 {
 		t.Fatalf("a good packet was not accepted: %+v", rep)
 	}
 	alias := keyNeedsDecision + ` {"summary":"which?","choices":[{"id":"a","label":"A"},{"id":"b","label":"B"}],"default":"b","costOfWaiting":"c","evidence":["e:1"]}`
-	if rep := parseFunnel(alias, ""); rep.decision == nil || rep.decision.summary != "which?" {
+	if rep := parseFunnel(alias, ""); len(rep.decisions) != 1 || rep.decisions[0].summary != "which?" {
 		t.Fatalf("summary is the question's other name: %+v", rep)
 	}
 	// markdown decoration around the label is tolerated; a code fence line is not a packet
-	if rep := parseFunnel("**NEEDS_DECISION:** "+strings.TrimPrefix(askLine(), keyNeedsDecision+" ")+"\n```\n", ""); rep.decision == nil {
+	if rep := parseFunnel("**NEEDS_DECISION:** "+strings.TrimPrefix(askLine(), keyNeedsDecision+" ")+"\n```\n", ""); len(rep.decisions) != 1 {
 		t.Fatalf("decorated packet rejected: %+v", rep)
 	}
-	// one run asks one question: a second one makes it a multi-ask, which opens
-	// nothing and keeps BOTH questions for the rejection (Variant A, single ask)
-	rep = parseFunnel(askLine()+"\n"+askLine(func(w *wirePacket) { w.Question = "another?" })+"\n", "")
-	if rep.decision != nil || len(rep.asks) != 2 || rep.asks[1] != "another?" {
+	// multiple independent questions in one run are all kept (exact duplicates kept once)
+	rep = parseFunnel(askLine()+"\n"+askLine()+"\n"+askLine(func(w *wirePacket) { w.Question = "another?" })+"\n", "")
+	if len(rep.decisions) != 2 || rep.decisions[1].summary != "another?" {
 		t.Fatalf("second question: %+v", rep)
 	}
 	// a runaway seat is capped

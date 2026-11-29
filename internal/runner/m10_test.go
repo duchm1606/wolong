@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,31 +240,167 @@ func TestParkResumeKeepsTheBuildersEdits(t *testing.T) {
 	}
 }
 
-// ---- P1: Variant A, one question per park episode --------------------------------------
+// ---- P1: Multi-ask funnel (one decision per independent gap, up to Core's cap) ---------
 
-// Two NEEDS_DECISION lines in one answer: neither is opened (the first is never
-// opened while the second is silently lost), the tail names both, and the
-// builder's cycle fails with both quoted back so the next attempt asks one.
-func TestTwoQuestionsInOneAnswerOpenNeitherAndLoseNeither(t *testing.T) {
+// hostDecisions are the seat-opened decisions of a task, in the order they were opened.
+func (g *rig) hostDecisions(task string) []string {
+	g.t.Helper()
+	rows, err := g.env.St.DB().Query(`SELECT decision_id FROM task_host_decisions WHERE task_id=? ORDER BY rowid`, task)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			g.t.Fatal(err)
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// Two independent NEEDS_DECISION lines in one builder run open TWO distinct
+// decisions atomically in one park episode; resolving only the first keeps the
+// task parked; resolving both resumes it with both rulings in LEDGER FACTS.
+func TestTwoIndependentQuestionsOpenTwoDecisionsInOnePass(t *testing.T) {
 	g := newRig(t)
-	g.builder.set("FIXTURE_BUILD", "ask")
-	g.builder.set("FIXTURE_BUILD_SAY", askLine()+"\n"+askLine(func(w *wirePacket) { w.Question = "Should errors be retried?" }))
+	g.builder.set("FIXTURE_BUILD", "ask_until_ruled")
+	g.builder.set("FIXTURE_BUILD_SAY", askLine()+"\n"+askLine(func(w *wirePacket) {
+		w.Question = "Should the export endpoint page by cursor or by offset?"
+		w.Choices = []wireChoice{{ID: "cursor", Label: "cursor paging"}, {ID: "offset", Label: "offset paging"}}
+		w.Default = "cursor"
+		w.Evidence = []string{"api/export.go:40 has no paging yet"}
+	}))
 	task := g.task("M10-F1", "plain change")
 
-	g.step(func() bool {
-		return g.count(`SELECT COUNT(*) FROM task_cycles WHERE task_id=? AND family_key=?`, task, FamilyDecisionMultiple) >= 1 && len(g.builder.launched()) >= 2
-	})
+	g.step(func() bool { return len(g.hostDecisions(task)) > 0 })
+	g.step(func() bool { return true })
 
-	if n := g.count(`SELECT COUNT(*) FROM task_host_decisions WHERE task_id=?`, task); n != 0 {
-		t.Fatalf("%d host decision(s) opened from a multi-ask", n)
+	ids := g.hostDecisions(task)
+	if len(ids) != 2 || ids[0] == ids[1] {
+		t.Fatalf("decisions opened = %v, want two distinct ones\nlog:\n%s", ids, g.log.String())
 	}
-	lines := strings.Join(g.events(task, "seat.activity.funnel_rejected"), "\n")
-	if !strings.Contains(lines, "snake_case or camelCase") || !strings.Contains(lines, "Should errors be retried?") {
-		t.Fatalf("the operator signal does not name both questions: %q", lines)
+	if n := len(g.builder.launched()); n != 1 {
+		t.Fatalf("both questions must come from ONE builder run; launches = %d", n)
 	}
-	p := g.builder.launched()[1].Prompt
-	if !strings.Contains(p, "snake_case or camelCase") || !strings.Contains(p, "Should errors be retried?") || !strings.Contains(p, "exactly one") {
-		t.Fatal("the next attempt is not told both questions and to ask exactly one")
+	if st := g.status(task); st != "parked_needs_decision" {
+		t.Fatalf("status = %q", st)
+	}
+	if n := g.count(`SELECT COUNT(*) FROM task_cycles WHERE task_id=?`, task); n != 0 {
+		t.Fatalf("asking cost %d failed cycles", n)
+	}
+
+	// ruling only #1 keeps the task parked
+	g.resolve(ids[0], "snake")
+	for i := 0; i < 3; i++ {
+		g.step(func() bool { return true })
+	}
+	if st := g.status(task); st != "parked_needs_decision" {
+		t.Fatalf("status after ruling one of two = %q, want still parked", st)
+	}
+	if n := len(g.builder.launched()); n != 1 {
+		t.Fatalf("a builder ran with a question still open: %d launches", n)
+	}
+
+	// ruling #2 too resumes the builder with both rulings in LEDGER FACTS
+	g.resolve(ids[1], "offset")
+	g.step(func() bool { return g.status(task) == "done" })
+	ls := g.builder.launched()
+	if len(ls) != 2 {
+		t.Fatalf("builder launches = %d, want 2", len(ls))
+	}
+	for _, want := range []string{
+		`- ledger ruling ` + ids[0] + `: the question "Should the DTO use snake_case or camelCase?" was answered by a human with the choice "snake"`,
+		`- ledger ruling ` + ids[1] + `: the question "Should the export endpoint page by cursor or by offset?" was answered by a human with the choice "offset"`,
+	} {
+		if !strings.Contains(ls[1].Prompt, want) {
+			t.Errorf("the resumed builder prompt lacks %q", want)
+		}
+	}
+}
+
+// A read-only Scout that finds two orthogonal gaps opens both atomically in one
+// pass alongside the start gate.
+func TestScoutOpensTwoIndependentDecisionsInOnePass(t *testing.T) {
+	g := newRig(t)
+	g.checker.set("FIXTURE_SCOUT_SAY", askLine()+"\n"+askLine(func(w *wirePacket) {
+		w.Question = "Should expired keys return None or raise KeyExpiredError?"
+		w.Choices = []wireChoice{{ID: "none", Label: "Return None"}, {ID: "raise", Label: "Raise error"}}
+		w.Default = "none"
+		w.Evidence = []string{"store.py:8"}
+	}))
+	task, _ := g.gatedTask("M10-FS1")
+	g.step(g.scouted(task))
+
+	ids := g.hostDecisions(task)
+	if len(ids) != 2 || ids[0] == ids[1] {
+		t.Fatalf("scout opened %v, want 2 distinct decisions", ids)
+	}
+	if open := g.count(`SELECT COUNT(*) FROM decisions WHERE task_id=? AND status='open'`, task); open != 3 {
+		t.Fatalf("open decisions (start_gate + 2 scout) = %d, want 3", open)
+	}
+}
+
+// Overflow beyond Core's cap is never silent: what fits is opened, the rest is
+// reported on the tail and raised as a decision_overflow alert.
+func TestQuestionsBeyondTheCapAreOpenedUpToItAndAlerted(t *testing.T) {
+	g := newRig(t)
+	g.builder.set("FIXTURE_BUILD", "ask")
+	var say strings.Builder
+	for i := 0; i < maxOpenSeatDecisions+2; i++ {
+		say.WriteString(askLine(func(w *wirePacket) { w.Question = fmt.Sprintf("independent gap %d?", i) }) + "\n")
+	}
+	g.builder.set("FIXTURE_BUILD_SAY", say.String())
+	task := g.task("M10-F2", "plain change")
+
+	g.step(func() bool { return len(g.hostDecisions(task)) > 0 })
+	g.step(func() bool { return true })
+
+	if n := len(g.hostDecisions(task)); n != core.MaxOpenHostDecisions {
+		t.Fatalf("decisions opened = %d, want the cap %d", n, core.MaxOpenHostDecisions)
+	}
+	if st := g.status(task); st != "parked_needs_decision" {
+		t.Fatalf("status = %q", st)
+	}
+	if msg := g.str(`SELECT COALESCE(MAX(message),'') FROM alerts WHERE kind='decision_overflow'`); !strings.Contains(msg, "2 more independent question(s)") {
+		t.Fatalf("overflow alert = %q", msg)
+	}
+	if got := strings.Join(g.events(task, "decision.overflow"), "\n"); got == "" {
+		t.Fatal("no decision.overflow event")
+	}
+	if got := strings.Join(g.events(task, "seat.activity.funnel_overflow"), "\n"); !strings.Contains(got, "2 question(s) were NOT opened") {
+		t.Fatalf("the tail does not say what overflowed: %q", got)
+	}
+}
+
+// The batch is atomic and idempotent at Core: a replay opens nothing twice, and a
+// later batch on a parked task is fenced.
+func TestCoreBatchOpenIsIdempotentAndBounded(t *testing.T) {
+	g := newRig(t)
+	task := g.task("M10-F3", "plain change")
+	epoch := g.count(`SELECT lease_epoch FROM tasks WHERE task_id=?`, task)
+	item := func(i int) contract.HostDecisionInput {
+		return contract.HostDecisionInput{
+			DedupKey: fmt.Sprintf("k%d", i), Summary: fmt.Sprintf("gap %d?", i), Evidence: []string{"a.go:1"},
+			Choices: []contract.Choice{{ChoiceID: "a", Label: "A"}, {ChoiceID: "b", Label: "B"}}, DefaultChoiceID: "a", CostOfWaiting: "parked",
+		}
+	}
+	batch := contract.HostDecisionBatch{TaskID: task, LeaseEpoch: epoch, Decisions: []contract.HostDecisionInput{item(1), item(2)}}
+	first, err := g.env.E.OpenHostDecisions(context.Background(), "host_local", batch)
+	if err != nil || len(first.Decisions) != 2 || first.Overflow != 0 {
+		t.Fatalf("first batch: %+v %v", first, err)
+	}
+	again, err := g.env.E.OpenHostDecisions(context.Background(), "host_local", batch)
+	if err != nil || len(again.Decisions) != 2 || again.Decisions[0].DecisionID != first.Decisions[0].DecisionID || again.Decisions[1].DecisionID != first.Decisions[1].DecisionID {
+		t.Fatalf("replay: %+v %v", again, err)
+	}
+	if n := g.count(`SELECT COUNT(*) FROM decisions WHERE task_id=?`, task); n != 2 {
+		t.Fatalf("decisions = %d after a replay", n)
+	}
+	if _, err := g.env.E.OpenHostDecisions(context.Background(), "host_local", contract.HostDecisionBatch{TaskID: task, LeaseEpoch: epoch, Decisions: []contract.HostDecisionInput{item(3)}}); err == nil {
+		t.Fatal("a later batch opened a question on a parked task")
 	}
 }
 

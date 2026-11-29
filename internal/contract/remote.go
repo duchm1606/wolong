@@ -343,4 +343,7 @@ type HostDecisionResponse struct {
 	DecisionID string `json:"decisionId"`
 	Revision   int    `json:"revision"`
 	Status     string `json:"status"`
+	// DedupKey echoes the request item's key in a batch answer, so the caller can
+	// tell which of its questions each decision is ("" for a single open).
+	DedupKey string `json:"dedupKey,omitempty"`
 }
