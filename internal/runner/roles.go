@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/duchoang/wolong/internal/contract"
@@ -733,10 +734,17 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 	// remembers: after a restart, or when another host's seat finished meanwhile.
 	found := r.reconcileVerdicts(ctx, t, st)
 
+	reviewCtx, cancelReview := context.WithCancel(ctx)
+	defer cancelReview()
+	var dispatchDone atomic.Bool
+
 	var wg sync.WaitGroup
 	results := make(chan reviewResult, n)
 	waiting := false
 	for i := 1; i <= n; i++ {
+		if reviewCtx.Err() != nil {
+			break
+		}
 		seatID := fmt.Sprintf("%s-%d", role, i)
 		r.mu.Lock()
 		done := st.reviews[commit][seatID] != ""
@@ -755,7 +763,7 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 		declined := slices.Clone(st.declined[retryKey])
 		r.mu.Unlock()
 		release := r.claimSeat(t.TaskID, seatID) // from before Core places it: the placed-seat poll must not also run it
-		slot, err := eng.DispatchReadOnlySeat(ctx, contract.SeatDispatchRequest{
+		slot, err := eng.DispatchReadOnlySeat(reviewCtx, contract.SeatDispatchRequest{
 			TaskID: t.TaskID, SeatID: seatID, DriverID: route.DriverID, SnapshotRef: commit,
 			Role: role, Model: route.Model, Thinking: route.Thinking, ReviewIndex: i, ReviewTotal: n,
 			LeaseEpoch: epoch, BaseCommit: base, AvoidHostID: r.cfg.HostID, DeclinedHostIDs: declined,
@@ -763,6 +771,9 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 		})
 		if err != nil {
 			release()
+			if reviewCtx.Err() != nil {
+				break
+			}
 			switch {
 			case noCapacity(err):
 				waiting = true
@@ -789,8 +800,11 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 							r.logf("review %s: release %s: %v", t.TaskID, seatID, err)
 						}
 					}()
-					if res, ok := r.awaitRemoteReview(ctx, t, seatID, ""); ok {
+					if res, ok := r.awaitRemoteReview(reviewCtx, t, seatID, ""); ok {
 						results <- res
+						if res.verdict == contract.VerdictDefectsFound && r.reviewSlotsRevoked(t, seatID, false, dispatchDone.Load()) {
+							cancelReview()
+						}
 					}
 				}()
 				continue
@@ -818,8 +832,11 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 						r.logf("review %s: release %s: %v", t.TaskID, slot.SlotID, err)
 					}
 				}()
-				if res, ok := r.awaitRemoteReview(ctx, t, seatID, host); ok {
+				if res, ok := r.awaitRemoteReview(reviewCtx, t, seatID, host); ok {
 					results <- res
+					if res.verdict == contract.VerdictDefectsFound && r.reviewSlotsRevoked(t, seatID, false, dispatchDone.Load()) {
+						cancelReview()
+					}
 				}
 			}()
 			continue
@@ -836,11 +853,15 @@ func (r *Runner) review(ctx context.Context, t contract.RunnableTask) {
 					r.logf("review %s: release %s: %v", t.TaskID, slot.SlotID, err)
 				}
 			}()
-			if res, ok := r.reviewSeat(ctx, t, proj, target, slot.SlotID, role, seatID, i, n, route, independent, avoid); ok {
+			if res, ok := r.reviewSeat(reviewCtx, t, proj, target, slot.SlotID, role, seatID, i, n, route, independent, avoid); ok {
 				results <- res
+				if res.verdict == contract.VerdictDefectsFound && r.reviewSlotsRevoked(t, seatID, true, dispatchDone.Load()) {
+					cancelReview()
+				}
 			}
 		}()
 	}
+	dispatchDone.Store(true)
 	wg.Wait()
 	close(results)
 	r.flushBlocked(t) // a reviewer seat that spent its retries parks the task
@@ -991,6 +1012,31 @@ func (r *Runner) seatSlotReleased(ctx context.Context, t contract.RunnableTask, 
 		}
 	}
 	return false
+}
+
+// reviewSlotsRevoked reports whether Core has already revoked this review
+// round's slots (e.g. a defects_found verdict tripped the stuck-loop breaker
+// and parked the task, releasing every seat even if a human immediately
+// resolved retry_fresh at the same lease epoch).
+func (r *Runner) reviewSlotsRevoked(t contract.RunnableTask, seatID string, stillHeldLocally, allDispatched bool) bool {
+	c, cancel := bg()
+	defer cancel()
+	tasks, err := r.cfg.Core.ListRunnableTasks(c)
+	if err != nil {
+		return false
+	}
+	for _, rt := range tasks {
+		if rt.TaskID == t.TaskID && rt.LeaseEpoch == t.LeaseEpoch {
+			if rt.ActiveReadOnlySeats == nil {
+				return false
+			}
+			if stillHeldLocally {
+				return !slices.Contains(rt.ActiveReadOnlySeats, seatID)
+			}
+			return allDispatched && len(rt.ActiveReadOnlySeats) == 0
+		}
+	}
+	return true
 }
 
 // reviewSeat runs one reviewer this host was placed, against a detached
