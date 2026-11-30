@@ -77,6 +77,7 @@ export function createProxyHandler({ target, upstreamTimeoutMs = 30_000 }) {
         headers,
       },
       (up) => {
+        upstream.setTimeout(0);
         const out = {};
         for (const [name, value] of Object.entries(up.headers)) {
           if (!HOP_BY_HOP.has(name.toLowerCase()) && value !== undefined) out[name] = value;

@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { gotoSection, mountApp } from "./test/render";
 import { statsResponse, tailView, viewDoc, row, inboxItem } from "./test/fixtures";
@@ -68,6 +68,25 @@ describe("ViewDoc v1 rendering", () => {
     expect(within(screen.getByRole("region", { name: "Done column" })).getByText("Empty")).toBeInTheDocument();
   });
 
+  it("hides done rows by default so active tab counts match, with an explicit show-done toggle", async () => {
+    const doc = viewDoc();
+    doc.board.rows.push(row({ taskId: "task_DONE-1", title: "Completed migration", status: "done", lifecycleTier: "ACTIVE", allowedActions: [] }));
+    const { user } = await mountApp(doc);
+    await gotoSection(user, /Task Board/);
+
+    expect(screen.queryByText("Completed migration")).toBeNull();
+    expect(within(screen.getByRole("region", { name: "Done column" })).getByText("Empty")).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /All Active/ })).toHaveTextContent("2");
+
+    await user.click(screen.getByRole("radio", { name: /core-app/ }));
+    expect(screen.queryByText("Completed migration")).toBeNull();
+    const toggle = screen.getByRole("button", { name: "Show done (1)" });
+    await user.click(toggle);
+    expect(screen.getByText("Completed migration")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Hide done (1)" })).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Done column" })).queryByText("Empty")).toBeNull();
+  });
+
   it("never drops a task whose status the UI does not know", async () => {
     const doc = viewDoc();
     doc.board.rows.push(row({ taskId: "task_new", title: "Brand-new status task", status: "quarantined_review", allowedActions: [] }));
@@ -108,6 +127,31 @@ describe("ViewDoc v1 rendering", () => {
     const tail = daemon.callsTo("GET", "/v1/tasks/task_CORE-184/tail")[0]!;
     expect(tail.headers.get("Authorization")).toMatch(/^Bearer /);
     expect(tail.search).toBe("");
+  });
+
+  it("resets a non-default seat selection when switching tasks", async () => {
+    const doc = viewDoc();
+    doc.board.rows.push(row({ taskId: "task_CORE-200", title: "Task B", status: "active", lifecycleTier: "ACTIVE", allowedActions: [] }));
+    doc.details["task_CORE-200"] = { activeSeats: ["seat_builder"], recordedAssumptions: [], recentEvents: [] };
+    doc.tabs = doc.tabs.map((t) => (t.id === "archived" ? t : { ...t, count: 3 }));
+    const { user, daemon } = await mountApp(doc, (d) => {
+      d.state.tail = (call) => {
+        const taskId = decodeURIComponent(call.path.split("/")[3]!);
+        const seat = new URLSearchParams(call.search).get("seat") ?? "seat_lead";
+        return tailView({ taskId, seatId: seat, lines: [] });
+      };
+    });
+    await gotoSection(user, /Task Board/);
+    await user.click(screen.getByRole("button", { name: "Migrate webhook payload to v2" }));
+    expect(await screen.findByTestId("task-detail")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "seat_builder" }));
+    await waitFor(() => expect(daemon.callsTo("GET", "/v1/tasks/task_CORE-184/tail").some((c) => c.search.includes("seat=seat_builder"))).toBe(true));
+
+    await user.click(screen.getByRole("button", { name: "Task B" }));
+    await waitFor(() => expect(daemon.callsTo("GET", "/v1/tasks/task_CORE-200/tail").length).toBeGreaterThan(0));
+    expect(daemon.callsTo("GET", "/v1/tasks/task_CORE-200/tail")[0]!.search).toBe("");
+    expect(daemon.callsTo("GET", "/v1/tasks/task_CORE-200/tail").every((c) => !c.search.includes("seat_builder"))).toBe(true);
   });
 
   it("renders unknown tail line kinds instead of dropping them, and follows with afterSeq", async () => {
@@ -176,13 +220,25 @@ describe("Stats / telemetry", () => {
     expect(Number(q.get("since"))).toBeGreaterThan(0);
   });
 
-  it("does not render partial cost as exact: shows a lower bound and how many runs priced", async () => {
+  it("does not render partial cost as exact: shows a lower bound and how many reported runs priced", async () => {
     await stats({});
     const usage = screen.getByRole("region", { name: "Usage" });
     const cell = usage.querySelector('[data-cost-kind="partial"]') as HTMLElement;
     expect(cell).toHaveTextContent("≥ $1.25");
-    expect(cell).toHaveTextContent("partial 4/10");
-    expect(within(usage).getByRole("note")).toHaveTextContent("Only 4 of 10 runs reported a cost; the total is a lower bound.");
+    expect(cell).toHaveTextContent("partial 4/8");
+    expect(within(usage).getByRole("note")).toHaveTextContent("Only 4 of 8 reported runs reported a cost; the total is a lower bound.");
+  });
+
+  it("reports usage run counts net of unavailable records without double-counting them", async () => {
+    await stats({});
+    const usage = screen.getByRole("region", { name: "Usage" });
+    expect(usage).toHaveTextContent("8 runs reported usage, 2 of 10 total had none");
+
+    const byProject = screen.getByRole("region", { name: "By project" });
+    const projectRow = within(byProject).getByText("proj_core_app").closest("tr")!;
+    expect(projectRow).toHaveTextContent("8");
+    expect(projectRow).toHaveTextContent("(2 unavailable)");
+    expect(projectRow).not.toHaveTextContent("+2");
   });
 
   it("does not render unknown cost (runs but zero costRecords) as $0.00 or free", async () => {
@@ -193,7 +249,7 @@ describe("Stats / telemetry", () => {
   });
 
   it("shows a known cost plainly, and no cost when there were no runs", async () => {
-    await stats({ usage: { ...statsResponse().usage, records: 3, costRecords: 3, costUsd: 2.5 }, byProject: [], byHost: [], byDriverModel: [] });
+    await stats({ usage: { ...statsResponse().usage, records: 3, unavailableRecords: 0, costRecords: 3, costUsd: 2.5 }, byProject: [], byHost: [], byDriverModel: [] });
     expect(screen.getByRole("region", { name: "Usage" }).querySelector('[data-cost-kind="known"]')).toHaveTextContent("$2.50");
   });
 

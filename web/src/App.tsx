@@ -67,7 +67,7 @@ function Dashboard({ doc }: { doc: ViewDoc }) {
         </div>
         {op.selectedTaskId && (
           <aside aria-label="Task detail" className="min-w-0">
-            <TaskDetail doc={doc} taskId={op.selectedTaskId} />
+            <TaskDetail key={op.selectedTaskId} doc={doc} taskId={op.selectedTaskId} />
           </aside>
         )}
       </div>
@@ -75,8 +75,8 @@ function Dashboard({ doc }: { doc: ViewDoc }) {
   );
 }
 
-function Session({ client, onAuthError, onSignOut, viewOptions }: { client: WolongClient; onAuthError: (e: ApiError) => void; onSignOut: () => void; viewOptions?: Partial<UseViewOptions> }) {
-  const view = useView(client, { onAuthError, ...viewOptions });
+function Session({ client, onSignOut, viewOptions }: { client: WolongClient; onSignOut: () => void; viewOptions?: Partial<UseViewOptions> }) {
+  const view = useView(client, { ...viewOptions });
   const [theme, setTheme] = useTheme();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -150,14 +150,6 @@ export function App({ viewOptions }: { viewOptions?: Partial<UseViewOptions> }) 
   const [token, setToken] = useState<string | null>(() => loadStoredToken()?.token ?? null);
   const [authMessage, setAuthMessage] = useState<string | null>(null);
 
-  const client = useMemo(() => (token ? new WolongClient({ token }) : null), [token]);
-
-  const connect = useCallback((t: string, mode: StorageMode) => {
-    persistToken(t, mode);
-    setAuthMessage(null);
-    setToken(t);
-  }, []);
-
   const signOut = useCallback((message: string | null = null) => {
     clearStoredToken();
     setToken(null);
@@ -169,7 +161,15 @@ export function App({ viewOptions }: { viewOptions?: Partial<UseViewOptions> }) 
     [signOut],
   );
 
+  const client = useMemo(() => (token ? new WolongClient({ token, onAuthError }) : null), [token, onAuthError]);
+
+  const connect = useCallback((t: string, mode: StorageMode) => {
+    persistToken(t, mode);
+    setAuthMessage(null);
+    setToken(t);
+  }, []);
+
   if (!client) return <TokenGate onSubmit={connect} message={authMessage} />;
   // Remount per token so no state or in-flight request outlives a sign-out.
-  return <Session key={token} client={client} onAuthError={onAuthError} onSignOut={() => signOut()} viewOptions={viewOptions} />;
+  return <Session key={token} client={client} onSignOut={() => signOut()} viewOptions={viewOptions} />;
 }

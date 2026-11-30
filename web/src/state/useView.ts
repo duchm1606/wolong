@@ -17,7 +17,6 @@ export interface ViewState {
 }
 
 export interface UseViewOptions {
-  onAuthError: (err: ApiError) => void;
   /** Test seam: SSE reconnect tuning. */
   sse?: { baseBackoffMs?: number; maxBackoffMs?: number; idleTimeoutMs?: number; stableMs?: number };
 }
@@ -26,7 +25,7 @@ export interface UseViewOptions {
  * Owns the ViewDoc: initial GET /v1/view, conditional refreshes
  * (If-None-Match, 304 keeps the current state) and the SSE-driven refetch loop.
  */
-export function useView(client: WolongClient, { onAuthError, sse }: UseViewOptions): ViewState {
+export function useView(client: WolongClient, { sse }: UseViewOptions = {}): ViewState {
   const [doc, setDoc] = useState<ViewDoc | null>(null);
   const [load, setLoad] = useState<LoadState>("loading");
   const [error, setError] = useState<string | null>(null);
@@ -39,8 +38,6 @@ export function useView(client: WolongClient, { onAuthError, sse }: UseViewOptio
   const alive = useRef(true);
   const lifetime = useRef<AbortController | null>(null);
   const authFailed = useRef(false);
-  const authCb = useRef(onAuthError);
-  authCb.current = onAuthError;
 
   const refresh = useCallback((): Promise<void> => {
     // Coalesce: one fetch at a time; a request arriving meanwhile triggers exactly one follow-up.
@@ -68,9 +65,8 @@ export function useView(client: WolongClient, { onAuthError, sse }: UseViewOptio
           setLoad("ready");
         } catch (e) {
           if (!alive.current || lifetime.current?.signal.aborted) return;
-          if (e instanceof ApiError && e.isAuth) {
+          if (e instanceof ApiError && e.isCredentialAuth) {
             authFailed.current = true;
-            authCb.current(e);
             return;
           }
           const msg = e instanceof Error ? e.message : String(e);
@@ -100,7 +96,6 @@ export function useView(client: WolongClient, { onAuthError, sse }: UseViewOptio
         getEtag: () => etag.current,
         onRefresh: () => void refresh(),
         onState: (s) => alive.current && setStream(s),
-        onAuthError: (e) => authCb.current(e),
         ...sse,
       });
     });

@@ -2,8 +2,8 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { createMockDaemon, TOKEN } from "./test/daemon";
-import { mountApp } from "./test/render";
+import { apiError, createMockDaemon, TOKEN } from "./test/daemon";
+import { gotoSection, mountApp } from "./test/render";
 import { inboxItem, viewDoc } from "./test/fixtures";
 
 describe("live view over fetch-based SSE", () => {
@@ -45,11 +45,14 @@ describe("live view over fetch-based SSE", () => {
   it("coalesces a burst of events into at most one in-flight fetch plus one follow-up", async () => {
     const { daemon } = await mountApp();
     const before = daemon.callsTo("GET", "/v1/view").length;
-    for (let i = 2; i < 12; i++) daemon.viewChanged(`etag_${i}`, i);
+    const burst = Array.from({ length: 10 }, (_, i) => {
+      const seq = i + 2;
+      return `id: ${seq}\nevent: view_changed\ndata: ${JSON.stringify({ version: 1, snapshotEtag: `etag_${seq}`, seq })}\n\n`;
+    }).join("");
+    daemon.sse(burst); // one chunk: every event arrives while the first refetch is in flight
     await new Promise((r) => setTimeout(r, 120));
     const made = daemon.callsTo("GET", "/v1/view").length - before;
-    expect(made).toBeGreaterThanOrEqual(1);
-    expect(made).toBeLessThan(10);
+    expect(made).toBe(2);
   });
 
   it("reconnects after the stream drops, shows the pause, and refetches on reconnect", async () => {
@@ -146,6 +149,19 @@ describe("authentication", () => {
     expect(window.localStorage.getItem("wolong.operatorToken")).toBeNull();
     await new Promise((r) => setTimeout(r, 50));
     expect(daemon.callsTo("GET", "/v1/view/events").length).toBeLessThanOrEqual(1); // no retry storm
+  });
+
+  it("a 401 from /v1/stats signs out and clears the stored token", async () => {
+    const { user, daemon } = await mountApp();
+    const orig = daemon.fetch.getMockImplementation()!;
+    daemon.fetch.mockImplementation(async (i, init) => {
+      if (String(i).includes("/v1/stats")) return apiError(401, "invalid_token", "bearer token is not valid for this daemon");
+      return orig(i, init);
+    });
+    await gotoSection(user, /Stats/);
+    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/rejected this token \(401\)/);
+    expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
   });
 
   it("a 403 (e.g. unknown principal) is reported distinctly", async () => {

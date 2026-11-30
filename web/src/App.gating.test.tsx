@@ -16,6 +16,7 @@ describe("allowedActions gating", () => {
     await gotoSection(user, /Task Board/);
     const t1 = screen.getByRole("group", { name: "Actions for task_CORE-184" });
     expect(buttons(t1)).toEqual(["Decide", "Pause", "Stop"]);
+    await user.click(screen.getByRole("button", { name: "Show done (1)" }));
     expect(buttons(screen.getByRole("group", { name: "Actions for t2" }))).toEqual(["Archive", "Reopen"]);
 
     await gotoSection(user, /Hosts & Connections/);

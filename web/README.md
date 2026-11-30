@@ -16,7 +16,7 @@ npm run preview                                   # vite preview, /v1/* proxied
 npm run typecheck && npm test
 ```
 
-`WOLONG_API` defaults to `http://127.0.0.1:7420`. `serve` binds `127.0.0.1:5173` by
+`WOLONG_API` defaults to `http://127.0.0.1:7420`. `serve` binds `127.0.0.1:4173` by
 default (`HOST`, `PORT`). The browser only talks to its own origin; the same-origin
 `/v1/*` proxy (`proxy.mjs`, used by `server.mjs` and the Vite dev/preview servers)
 forwards `Authorization`, `If-None-Match`, `ETag`/`304`, and streams SSE unbuffered,
@@ -27,8 +27,9 @@ so `wolong serve` needs no CORS changes.
 Paste an Operator API token on the sign-in screen and pick where it lives: this tab's
 memory (default), `sessionStorage`, or `localStorage`. It is sent only as
 `Authorization: Bearer ...` (SSE uses `fetch()` streaming because `EventSource` cannot
-set headers, and `?token=` is rejected by the daemon). Nothing is hardcoded. A 401/403
-returns to the sign-in screen and clears the stored token.
+set headers, and `?token=` is rejected by the daemon). Nothing is hardcoded. A 401 or a
+credential-level 403 (`unknown_principal`, `wrong_credential_type`) returns to the sign-in
+screen and clears the stored token; resource-level 403s render where they happen.
 
 ## Behaviour notes
 
@@ -37,8 +38,9 @@ returns to the sign-in screen and clears the stored token.
   not rendered. `declare_dead` and `stop` require confirmation (`declare_dead` also a reason).
 - Untrusted text (titles, evidence, amendments, assumptions, tail lines, `externalRef`)
   is rendered as plain React text and framed as untrusted; only `http(s)` URLs become links.
-- Cost is never shown as `$0.00` when unknown: `costRecords < records` is shown as a
-  lower bound with "partial n/m", and `costRecords == 0` as "unknown".
+- Cost is never shown as `$0.00` when unknown: `costRecords` below the reported-run count
+  (`records - unavailableRecords`) is shown as a lower bound with "partial n/m", and
+  `costRecords == 0` as "unknown".
 
 ## Components and licensing
 

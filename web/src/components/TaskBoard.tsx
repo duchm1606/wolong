@@ -130,10 +130,13 @@ export function TaskBoard({ doc }: { doc: ViewDoc }) {
   // With the detail panel open the board only has half the width: stack the columns instead of squeezing cards.
   const compact = op.selectedTaskId !== null;
   const [tab, setTab] = useState("all");
+  const [showDone, setShowDone] = useState(false);
   const { columns, rows } = doc.board;
-  const tabs = doc.tabs.length > 0 ? doc.tabs : [{ id: "all", label: "All", count: rows.length }];
+  const tabs = doc.tabs.length > 0 ? doc.tabs : [{ id: "all", label: "All", count: rows.filter((r) => r.status !== "done").length }];
 
-  const visible = useMemo(() => (tab === "all" ? rows : tab === "archived" ? [] : rows.filter((r) => r.projectId === tab)), [rows, tab]);
+  const scoped = useMemo(() => (tab === "all" ? rows : tab === "archived" ? [] : rows.filter((r) => r.projectId === tab)), [rows, tab]);
+  const doneCount = scoped.filter((r) => r.status === "done").length;
+  const visible = useMemo(() => (showDone ? scoped : scoped.filter((r) => r.status !== "done")), [scoped, showDone]);
 
   // Columns come from the server; a status it did not list still gets a column (never drop tasks).
   const known = new Set(columns.map((c) => c.status));
@@ -142,7 +145,13 @@ export function TaskBoard({ doc }: { doc: ViewDoc }) {
 
   return (
     <section aria-labelledby="board-title" className="flex flex-col gap-3">
-      <SectionTitle id="board-title" title="Task Board" count={visible.length} />
+      <SectionTitle id="board-title" title="Task Board" count={visible.length}>
+        {doneCount > 0 && (
+          <Button size="sm" variant="secondary" aria-pressed={showDone} onClick={() => setShowDone((v) => !v)}>
+            {showDone ? "Hide done" : "Show done"} ({doneCount})
+          </Button>
+        )}
+      </SectionTitle>
       <SegmentedControl
         aria-label="Project filter"
         variant="underline"

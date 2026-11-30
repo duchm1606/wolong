@@ -77,7 +77,7 @@ export interface WatchOptions {
   /** A `view_changed` event, or a (re)connect after a drop: refetch GET /v1/view. */
   onRefresh: (reason: "view_changed" | "reconnected", payload?: ViewChangedPayload) => void;
   onState?: (state: StreamState, detail?: { attempt: number; error?: ApiError | Error }) => void;
-  /** 401/403: the token is not usable. The watcher stops and does not retry. */
+  /** 401/credential-level 403: the token is not usable. The watcher stops and does not retry. */
   onAuthError?: (err: ApiError) => void;
   signal: AbortSignal;
   /** First retry delay; doubles per consecutive failure up to maxBackoffMs. Default 1000. */
@@ -136,16 +136,7 @@ export async function watchViewEvents(opts: WatchOptions): Promise<void> {
       knownAtConnect = Boolean(etag);
       arm();
       const res = await client.request("/v1/view/events", { headers, signal: conn.signal });
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        let parsed: { error?: { kind?: string; code?: string; message?: string } } = {};
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          /* non-JSON error body */
-        }
-        throw new ApiError({ status: res.status, kind: parsed.error?.kind, code: parsed.error?.code, message: parsed.error?.message || `HTTP ${res.status}` });
-      }
+      if (!res.ok) throw await client.responseError(res);
       if (!res.body) throw new ApiError({ status: 0, code: "no_stream", message: "response has no readable body" });
       openedAt = Date.now();
       opts.onState?.("live", { attempt: failures });
@@ -173,7 +164,7 @@ export async function watchViewEvents(opts: WatchOptions): Promise<void> {
       // Clean end of stream (server restart, proxy cut): fall through and reconnect.
     } catch (e) {
       if (signal.aborted) break;
-      if (e instanceof ApiError && e.isAuth) {
+      if (e instanceof ApiError && e.isCredentialAuth) {
         opts.onAuthError?.(e);
         break;
       }

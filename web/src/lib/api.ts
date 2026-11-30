@@ -30,6 +30,11 @@ export class ApiError extends Error {
   get isAuth(): boolean {
     return this.status === 401 || this.status === 403;
   }
+
+  /** True only when the credential itself cannot use this API, not when it lacks authority over one resource. */
+  get isCredentialAuth(): boolean {
+    return this.status === 401 || (this.status === 403 && (this.code === "unknown_principal" || this.code === "wrong_credential_type"));
+  }
 }
 
 export type ViewResult = { status: "ok"; doc: ViewDoc; etag: string } | { status: "not_modified"; etag: string };
@@ -46,6 +51,8 @@ export interface ClientOptions {
   /** Origin prefix; "" (default) = same-origin, reached through the /v1 reverse proxy. */
   baseUrl?: string;
   fetchImpl?: typeof fetch;
+  /** Called once when any endpoint rejects the credential itself (401, or credential-level 403). */
+  onAuthError?: (err: ApiError) => void;
 }
 
 /** ETags are unquoted on the wire, but tolerate quotes and weak validators. */
@@ -74,11 +81,26 @@ export class WolongClient {
   readonly baseUrl: string;
   private readonly token: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly onAuthError?: (err: ApiError) => void;
+  private authErrorReported = false;
 
   constructor(opts: ClientOptions) {
     this.token = opts.token;
     this.baseUrl = (opts.baseUrl ?? "").replace(/\/+$/, "");
     this.fetchImpl = opts.fetchImpl ?? ((...a) => fetch(...a));
+    this.onAuthError = opts.onAuthError;
+  }
+
+  private reportAuthError(err: ApiError) {
+    if (!err.isCredentialAuth || this.authErrorReported) return;
+    this.authErrorReported = true;
+    this.onAuthError?.(err);
+  }
+
+  async responseError(res: Response): Promise<ApiError> {
+    const err = await toApiError(res);
+    this.reportAuthError(err);
+    return err;
   }
 
   /** Raw request with the bearer header. Network failures become ApiError(status 0). */
@@ -97,7 +119,7 @@ export class WolongClient {
 
   private async json<T>(path: string, init: RequestInit & { auth?: boolean } = {}): Promise<T> {
     const res = await this.request(path, init);
-    if (!res.ok) throw await toApiError(res);
+    if (!res.ok) throw await this.responseError(res);
     return (await res.json()) as T;
   }
 
@@ -112,7 +134,7 @@ export class WolongClient {
     if (opts.etag) headers["If-None-Match"] = opts.etag;
     const res = await this.request("/v1/view", { headers, signal: opts.signal });
     if (res.status === 304) return { status: "not_modified", etag: normalizeEtag(res.headers.get("ETag")) || (opts.etag ?? "") };
-    if (!res.ok) throw await toApiError(res);
+    if (!res.ok) throw await this.responseError(res);
     const doc = (await res.json()) as ViewDoc;
     return { status: "ok", doc, etag: normalizeEtag(res.headers.get("ETag")) || doc.snapshotEtag };
   }

@@ -6,7 +6,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createProxyHandler, resolveApiTarget } from "../proxy.mjs";
-import { createAppServer } from "../server.mjs";
+import { createAppServer, DEFAULT_PORT } from "../server.mjs";
 
 // A local stand-in for `wolong serve`. It records what reached it and speaks the real wire shapes.
 interface Seen {
@@ -66,8 +66,8 @@ afterEach(() => {
   sseRes = null;
 });
 
-async function withProxy<T>(fn: (base: string) => Promise<T>): Promise<T> {
-  const proxy = http.createServer(createProxyHandler({ target: resolveApiTarget(upstreamUrl), upstreamTimeoutMs: 2000 }));
+async function withProxy<T>(fn: (base: string) => Promise<T>, upstreamTimeoutMs = 2000): Promise<T> {
+  const proxy = http.createServer(createProxyHandler({ target: resolveApiTarget(upstreamUrl), upstreamTimeoutMs }));
   const base = await listen(proxy);
   try {
     return await fn(base);
@@ -192,6 +192,23 @@ describe("proxy: unbuffered SSE", () => {
     });
   });
 
+  it("keeps an idle open SSE stream alive past upstreamTimeoutMs and delivers later chunks", async () => {
+    await withProxy(async (base) => {
+      const ac = new AbortController();
+      const res = await fetch(`${base}/v1/view/events`, { headers: { Authorization: "Bearer good" }, signal: ac.signal });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(": hello\n\n");
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(sseClosed).toBe(false);
+      sseRes!.write(": after-idle\n\n");
+      const next = await Promise.race([reader.read(), new Promise<never>((_, reject) => setTimeout(() => reject(new Error("idle SSE stream was timed out")), 1000))]);
+      expect(new TextDecoder().decode(next.value)).toBe(": after-idle\n\n");
+      ac.abort();
+    }, 60);
+  });
+
   it("drops the upstream stream when the browser disconnects (no leaked SSE subscriptions)", async () => {
     await withProxy(async (base) => {
       const ac = new AbortController();
@@ -227,6 +244,10 @@ describe("resolveApiTarget", () => {
 });
 
 describe("server.mjs: static files + /v1 proxy", () => {
+  it("defaults the production server to the documented vite-preview port", () => {
+    expect(DEFAULT_PORT).toBe(4173);
+  });
+
   let dist: string;
   beforeAll(() => {
     dist = fs.mkdtempSync(path.join(os.tmpdir(), "wolong-web-dist-"));
@@ -267,6 +288,26 @@ describe("server.mjs: static files + /v1 proxy", () => {
       expect(await (await fetch(`${base}/some/route`)).text()).toContain("<title>app</title>");
       expect((await fetch(`${base}/assets/missing.js`)).status).toBe(404);
       expect((await fetch(`${base}/missing.png`)).status).toBe(404);
+    });
+  });
+
+  it("returns a security-headered 404 for a decoded NUL byte instead of crashing", async () => {
+    await withApp(async (base) => {
+      const port = Number(new URL(base).port);
+      const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port, path: "/%00", method: "GET" }, resolve);
+        req.on("error", reject);
+        req.end();
+      });
+      expect(res.statusCode).toBe(404);
+      expect(res.headers["content-security-policy"]).toContain("default-src 'self'");
+      expect(res.headers["x-content-type-options"]).toBe("nosniff");
+      res.resume();
+      await new Promise((resolve) => res.on("end", resolve));
+
+      // The same server process is still serving after the hostile request.
+      const after = await fetch(`${base}/`);
+      expect(after.status).toBe(200);
     });
   });
 

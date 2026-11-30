@@ -69,6 +69,28 @@ describe("decision resolution", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "2. Drop v1, update failing tests" })).toBeEnabled());
     expect(posts(daemon)).toHaveLength(1);
   });
+
+  it("a 401 while resolving a decision signs out and clears the stored token", async () => {
+    const { user } = await mountApp(viewDoc(), (d) => {
+      d.state.post = () => apiError(401, "invalid_token", "bearer token is not valid for this daemon");
+    });
+    await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
+    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/rejected this token \(401\)/);
+    expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
+  });
+
+  it("a decision-level 403 no_authority stays signed in and renders the refusal on the card", async () => {
+    const { user } = await mountApp(viewDoc(), (d) => {
+      d.state.post = () => apiError(403, "no_authority", "principal has no authority over this decision");
+    });
+    await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
+    const card = screen.getByRole("article", { name: /Keep legacy v1/ });
+    expect(await within(card).findByText("Not permitted to resolve this decision")).toBeInTheDocument();
+    expect(within(card).getByText(/no_authority/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Signed in principal")).toHaveTextContent("usr_alice");
+    expect(window.sessionStorage.getItem("wolong.operatorToken")).toBe("tok-test-123");
+  });
 });
 
 describe("task commands", () => {

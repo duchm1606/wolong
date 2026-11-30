@@ -1,7 +1,7 @@
 // Standalone production server: serves web/dist and reverse-proxies /v1/* to
 // `wolong serve` (WOLONG_API, default http://127.0.0.1:7420) with unbuffered SSE.
 //
-//   WOLONG_API=http://127.0.0.1:7420 HOST=127.0.0.1 PORT=5173 node server.mjs
+//   WOLONG_API=http://127.0.0.1:7420 HOST=127.0.0.1 PORT=4173 node server.mjs
 //
 // It is deliberately tiny and dependency-free. It binds to loopback by default;
 // set HOST=0.0.0.0 only when you accept that anyone who can reach this port can
@@ -28,6 +28,8 @@ const TYPES = {
   ".map": "application/json; charset=utf-8",
 };
 
+export const DEFAULT_PORT = 4173;
+
 const SECURITY_HEADERS = {
   "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
@@ -44,8 +46,16 @@ export function createAppServer({ distDir = path.join(here, "dist"), api } = {})
   const root = path.resolve(distDir);
   const proxy = createProxyHandler({ target: resolveApiTarget(api ?? process.env.WOLONG_API) });
 
+  function statFile(file, callback) {
+    try {
+      fs.stat(file, callback);
+    } catch (err) {
+      callback(err, null);
+    }
+  }
+
   function sendFile(req, res, file, immutable) {
-    fs.stat(file, (err, st) => {
+    statFile(file, (err, st) => {
       if (err || !st.isFile()) return notFound(res);
       res.writeHead(200, {
         ...SECURITY_HEADERS,
@@ -76,10 +86,11 @@ export function createAppServer({ distDir = path.join(here, "dist"), api } = {})
     } catch {
       return notFound(res);
     }
+    if (pathname.includes("\0")) return notFound(res);
     const file = path.resolve(root, "." + path.posix.normalize("/" + pathname));
     if (file !== root && !file.startsWith(root + path.sep)) return notFound(res);
     const asset = pathname.startsWith("/assets/");
-    fs.stat(file, (err, st) => {
+    statFile(file, (err, st) => {
       if (!err && st.isFile()) return sendFile(req, res, file, asset);
       // Missing asset -> 404; any other unknown path is a client-side route -> index.html.
       if (asset || path.extname(pathname)) return notFound(res);
@@ -91,7 +102,7 @@ export function createAppServer({ distDir = path.join(here, "dist"), api } = {})
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const host = process.env.HOST || "127.0.0.1";
-  const port = Number(process.env.PORT || 5173);
+  const port = Number(process.env.PORT || DEFAULT_PORT);
   let server;
   try {
     server = createAppServer({});

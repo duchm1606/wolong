@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ApiError } from "../lib/api";
-import { compact, costLabel, duration, humanize, type CostLabel } from "../lib/format";
+import { compact, costLabel, duration, humanize, reportedRunCount, type CostLabel } from "../lib/format";
 import type { StatsResponse, UsageGroup, UsageTotals } from "../lib/types";
 import { describeError, useOperator } from "../state/operator";
 import { Badge } from "./confluence/badge";
@@ -18,15 +18,16 @@ const WINDOWS = [
 ] as const;
 
 /** Renders cost without ever passing "unknown" off as "free". */
-export function CostCell({ usage }: { usage: Pick<UsageTotals, "records" | "costRecords" | "costUsd"> }) {
+export function CostCell({ usage }: { usage: Pick<UsageTotals, "records" | "unavailableRecords" | "costRecords" | "costUsd"> }) {
   const c: CostLabel = costLabel(usage);
+  const reported = reportedRunCount(usage);
   const tone = c.kind === "known" ? "text-ink" : c.kind === "none" ? "text-muted" : "text-warning";
   return (
     <span className="inline-flex flex-wrap items-center gap-1" data-cost-kind={c.kind}>
       <span className={tone}>{c.text}</span>
       {(c.kind === "partial" || c.kind === "unknown") && (
         <Badge tone="warning" title={c.note}>
-          {c.kind === "partial" ? `partial ${usage.costRecords}/${usage.records}` : "not reported"}
+          {c.kind === "partial" ? `partial ${usage.costRecords}/${reported}` : "not reported"}
         </Badge>
       )}
     </span>
@@ -55,7 +56,7 @@ function GroupTable({ title, groups, name }: { title: string; groups: UsageGroup
               <thead>
                 <tr className="text-muted">
                   <th className="py-1 pr-3 font-medium">Name</th>
-                  <th className="py-1 pr-3 font-medium">Runs</th>
+                  <th className="py-1 pr-3 font-medium">Reported runs</th>
                   <th className="py-1 pr-3 font-medium">Tokens in / out</th>
                   <th className="py-1 pr-3 font-medium">Time</th>
                   <th className="py-1 font-medium">Cost</th>
@@ -66,8 +67,8 @@ function GroupTable({ title, groups, name }: { title: string; groups: UsageGroup
                   <tr key={`${name(g)}-${i}`} className="border-t border-line">
                     <td className="py-1 pr-3 font-mono">{name(g) || "—"}</td>
                     <td className="py-1 pr-3 tabular-nums">
-                      {g.records}
-                      {g.unavailableRecords > 0 && <span className="text-muted"> (+{g.unavailableRecords} no usage)</span>}
+                      {reportedRunCount(g)}
+                      {g.unavailableRecords > 0 && <span className="text-muted"> ({g.unavailableRecords} unavailable)</span>}
                     </td>
                     <td className="py-1 pr-3 tabular-nums">
                       {compact(g.inputTokens)} / {compact(g.outputTokens)}
@@ -89,10 +90,11 @@ function GroupTable({ title, groups, name }: { title: string; groups: UsageGroup
 
 export function StatsView({ stats }: { stats: StatsResponse }) {
   const u = stats.usage;
+  const reported = reportedRunCount(u);
   return (
     <div className="flex flex-col gap-3" data-testid="stats-view">
       <Card as="section" aria-label="Usage">
-        <CardHeader titleAs="h3" title="Usage" description={`${u.records} runs reported usage${u.unavailableRecords ? `, ${u.unavailableRecords} had none` : ""}`} />
+        <CardHeader titleAs="h3" title="Usage" description={`${reported} runs reported usage${u.unavailableRecords ? `, ${u.unavailableRecords} of ${u.records} total had none` : ""}`} />
         <CardContent>
           <div className="flex flex-wrap gap-x-8 gap-y-3">
             <Tile label="Cost">
@@ -104,11 +106,11 @@ export function StatsView({ stats }: { stats: StatsResponse }) {
             <Tile label="Cache write">{compact(u.cacheWriteTokens)}</Tile>
             <Tile label="Run time">{duration(u.durationMs)}</Tile>
           </div>
-          {u.records > 0 && u.costRecords < u.records && (
+          {u.records > 0 && (reported === 0 || u.costRecords < reported) && (
             <div className="rounded-md bg-warning-soft px-3 py-1.5 text-warning" role="note">
               {u.costRecords === 0
                 ? "No run reported a cost, so spend is unknown — not zero."
-                : `Only ${u.costRecords} of ${u.records} runs reported a cost; the total is a lower bound.`}
+                : `Only ${u.costRecords} of ${reported} reported runs reported a cost; the total is a lower bound.`}
             </div>
           )}
         </CardContent>
