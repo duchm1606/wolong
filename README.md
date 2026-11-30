@@ -54,6 +54,7 @@ wolong/
 │   ├── examples/
 │   │   └── trustsoft-adoption.md  # reference adopter integration blueprint
 │   └── vi/                        # Vietnamese 1-to-1 bilingual mirrors
+├── web/                           # standalone reference ops/monitoring UI
 ├── go.mod
 ├── go.sum
 └── WORKSPACE_PROTOCOL.md
@@ -118,6 +119,65 @@ To execute code rather than only exercise the ledger, run `serve` with the opt-i
 ```
 
 Equivalent live-driver flags exist for Codex (`--codex-bin`) and Devin (`--devin-bin`); see `./wolong serve --help` for their driver-specific options. For multi-project execution, use `--projects-file` with per-project `repoPath`, `baseBranch`, `verifyCmd`, and optional delivery settings as documented in `docs/VIEW-PROJECTION.md`.
+
+## Reference Web UI (`web/`)
+
+`web/` is an optional, standalone Reference Ops/Monitoring UI. It is not embedded in the `wolong` Go binary; it consumes `ViewDoc v1` and the Operator API through a local `/v1/*` proxy, so `wolong serve` needs no CORS weakening. Enter the Operator bearer token in the browser UI at runtime; do not bake it into the build or commit it.
+
+Install dependencies once:
+
+```sh
+cd web && npm install
+```
+
+For a local daemon, start the Vite dev server:
+
+```sh
+npm run dev
+```
+
+The UI is served at `http://127.0.0.1:5173`; `/v1/*` requests, including unbuffered SSE, are proxied to `WOLONG_API` (default `http://127.0.0.1:7420`). To set the target explicitly:
+
+```sh
+WOLONG_API=http://127.0.0.1:7420 npm run dev
+```
+
+For a production build plus the standalone proxy server:
+
+```sh
+npm run build && WOLONG_API=http://127.0.0.1:7420 npm run serve
+```
+
+This serves the UI at `http://127.0.0.1:4173`. `npm run preview` also proxies `/v1/*`:
+
+```sh
+WOLONG_API=http://127.0.0.1:7420 npm run preview
+```
+
+To connect from a Mac Air to a remote Linux host running `wolong serve`, prefer an SSH tunnel over plain HTTP so bearer tokens stay off unencrypted networks:
+
+```sh
+ssh -N -L 7420:127.0.0.1:7420 <user>@<remote-host>
+WOLONG_API=http://127.0.0.1:7420 npm run dev
+# or, after npm run build:
+WOLONG_API=http://127.0.0.1:7420 npm run serve
+```
+
+On Tailscale or another trusted private network, connect directly to the remote daemon:
+
+```sh
+WOLONG_API=http://<tailscale-ip>:7420 npm run dev
+# or
+WOLONG_API=http://<tailscale-ip>:7420 npm run serve
+```
+
+Verification commands for `web/` are:
+
+```sh
+npm run typecheck
+npm run build
+npm test
+```
 
 ## CLI Command Overview
 

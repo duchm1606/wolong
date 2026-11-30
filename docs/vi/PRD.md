@@ -52,7 +52,7 @@ Mục tiêu sản phẩm là chuyển đội ngũ kỹ thuật từ việc trôn
 8. **Main Bot (Giao diện ngữ nghĩa chế độ Pull)** tóm tắt trạng thái dự án từ sổ, làm rõ ý định, trả lời follow-up chỉ đọc, áp dụng điều chỉnh routing ngang trong bao con người đặt sẵn, và đề xuất các thay đổi vượt ngoài bao đó.
 
 ### Ngoài Phạm vi (Explicit Non-Goals) của v1
-- **Không xây Product Web UI tích hợp sẵn** trong repo lõi Wolong (portal ngoài vẽ từ `ViewDoc v1`).
+- **Không có Product Web UI gắn kèm trong Lõi Headless** (lõi vẫn hoàn toàn không chứa product UI; Reference Ops/Monitoring UI độc lập, tùy chọn tại `web/` nằm trong repository này nhưng ở ngoài binary lõi và tiêu thụ `ViewDoc v1` + Operator API như mọi portal bên ngoài).
 - **Không có bộ phân loại độ khó bằng AI ở cửa vào** trước khi đọc mã nguồn.
 - **Chưa bật `Best of N`, `Council of Models`, và tách nhiều lane ghi song song** trong v1 (để sau khi dữ liệu pilot v1 chứng minh nhu cầu thực; điểm mở rộng contract vẫn giữ sạch).
 - **Chưa đưa LLM Observer Judge hay vòng lặp calibration thống kê** vào v1 (giữ v1 tối giản; sổ sự kiện bền vững tạo sẵn điểm cắm sạch cho plugin observer sau này).

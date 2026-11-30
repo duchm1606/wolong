@@ -52,7 +52,7 @@ Its product goal is to shift engineering teams from babysitting individual agent
 8. **Main Bot (Pull-Based Semantic Interface)** capable of summarizing project state from the ledger, shaping intent, handling read-only follow-ups, applying lateral routing adjustments within a human-defined envelope, and proposing changes beyond that envelope.
 
 ### Explicit Non-Goals for v1
-- **No built-in product Web UI** inside the Wolong core repository (external portals consume `ViewDoc v1`).
+- **No coupled product Web UI inside the Headless Core** (the core stays free of product UI; the optional, standalone Reference Ops/Monitoring UI under `web/` lives in this repository but remains outside the core binary and consumes `ViewDoc v1` + the Operator API like any external portal).
 - **No upfront AI difficulty classifier** predicting task complexity before inspecting code.
 - **No `Best of N`, `Council of Models`, or multi-write-lane splitting** in v1 (deferred until v1 pilot data demonstrates concrete failure modes requiring them; contract extension points remain clean).
 - **No LLM-based Observer Judge or statistical calibration loop** in v1 (keep v1 minimal; durable ledger events provide a clean seam for future observer plugins).
