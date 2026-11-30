@@ -118,23 +118,31 @@ function deriveOverlays(row: Row): Overlay[] {
 export function deriveOrchestration(row: Row, detail: TaskDetail | undefined, tail?: TailSignal): TaskOrchestration {
   const seats: SeatInfo[] = (detail?.activeSeats ?? []).map((id) => ({ id, role: seatRole(id) }));
   const has = (r: SeatRole) => seats.some((s) => s.role === r);
-  const eventKinds = new Set<string>([...(detail?.recentEvents ?? []).map((e) => e.kind), ...(tail?.lines ?? []).map((l) => l.kind)]);
+  const detailEvents = detail?.recentEvents ?? [];
+  let reopenedSeq: number | null = null;
+  for (const e of detailEvents) {
+    if (e.kind === "task.reopened" && (reopenedSeq === null || e.seq > reopenedSeq)) reopenedSeq = e.seq;
+  }
+  const epochEvents = reopenedSeq === null ? detailEvents : detailEvents.filter((e) => e.seq > reopenedSeq);
+  const eventKinds = new Set<string>([...epochEvents.map((e) => e.kind), ...(tail?.lines ?? []).map((l) => l.kind)]);
   const floorStatus = row.evidenceFloorStatus ?? "";
+  const floorSatisfied = floorStatus === "satisfied" && (reopenedSeq === null || eventKinds.has("task.facts_recorded"));
+  const resumedLead = reopenedSeq !== null && row.status === "active" && has("lead") && !has("reviewer") && floorStatus !== "pending_before_acceptance";
 
   let stage: StageId;
   let signal: string;
-  if (row.status === "done" || eventKinds.has("task.completed")) {
+  if (row.status === "done") {
     stage = "delivery";
-    signal = row.status === "done" ? "status=done" : "event=task.completed";
+    signal = "status=done";
   } else if (floorStatus === "pending_before_acceptance" || has("reviewer") || eventKinds.has("seat.review_recorded")) {
     stage = "review";
     signal = floorStatus === "pending_before_acceptance" ? "evidenceFloorStatus=pending_before_acceptance" : has("reviewer") ? "activeSeats=reviewer" : "event=seat.review_recorded";
-  } else if (floorStatus === "satisfied" || eventKinds.has("task.facts_recorded")) {
+  } else if (floorSatisfied || eventKinds.has("task.facts_recorded")) {
     stage = "verify";
-    signal = floorStatus === "satisfied" ? "evidenceFloorStatus=satisfied" : "event=task.facts_recorded";
-  } else if (row.writeAuthority) {
+    signal = floorSatisfied ? "evidenceFloorStatus=satisfied" : "event=task.facts_recorded";
+  } else if (row.writeAuthority || resumedLead) {
     stage = "builder";
-    signal = "writeAuthority=true";
+    signal = row.writeAuthority ? "writeAuthority=true" : "event=task.reopened activeSeats=lead";
   } else if (has("scout") || tail?.seatId === SCOUT) {
     stage = "scout";
     signal = has("scout") ? "activeSeats=scout" : "tail.seatId=scout";

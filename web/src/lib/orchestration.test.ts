@@ -73,12 +73,35 @@ describe("deriveOrchestration: stage", () => {
     expect(stage(bare({ writeAuthority: true }), detail([], ["task.facts_recorded", "seat.review_recorded"]))).toBe("review");
   });
 
-  it("Delivery/Done: status done or task.completed, outranking everything else", () => {
+  it("Delivery/Done: status done alone is authoritative; task.completed never overrides a live row", () => {
     expect(stage(bare({ status: "done", writeAuthority: true, evidenceFloorStatus: "pending_before_acceptance" }), detail())).toBe("delivery");
-    const o = deriveOrchestration(bare({ writeAuthority: true }), detail([], ["task.completed", "seat.review_recorded"]));
-    expect(o.stage).toBe("delivery");
-    expect(o.activity).toBe("done");
-    expect(o.stageIndex).toBe(5);
+    const done = deriveOrchestration(bare({ status: "done" }), detail());
+    expect(done.activity).toBe("done");
+    expect(done.stageIndex).toBe(5);
+    expect(stage(bare({ writeAuthority: true }), detail([], ["task.completed"]))).toBe("builder");
+    expect(stage(bare({ writeAuthority: false }), detail([], ["task.completed"]))).toBe("intake");
+  });
+
+  it("a reopened parked task ignores completion, review and fact events from before the latest reopen", () => {
+    const d = detail([], ["task.facts_recorded", "seat.review_recorded", "task.completed", "task.reopened"]);
+    const o = deriveOrchestration(bare({ status: "parked_waiting", writeAuthority: false, evidenceFloorStatus: "satisfied" }), d);
+    expect(o.stage).toBe("intake");
+    expect(o.overlays[0]).toMatchObject({ kind: "waiting" });
+  });
+
+  it("a resumed active lead after reopen stages as builder despite stale completion/review/fact events and satisfied floor", () => {
+    const d = detail(["lead"], ["task.facts_recorded", "seat.review_recorded", "task.completed", "task.reopened"]);
+    const o = deriveOrchestration(bare({ status: "active", writeAuthority: true, evidenceFloorStatus: "satisfied" }), d);
+    expect(o.stage).toBe("builder");
+    expect(o.activity).toBe("running");
+    expect(o.activeSeatRole).toBe("lead");
+  });
+
+  it("events after the latest reopen still count toward verify and review", () => {
+    const before = ["task.completed", "task.reopened"];
+    expect(stage(bare({ status: "active", writeAuthority: true, evidenceFloorStatus: "satisfied" }), detail(["lead"], [...before, "task.facts_recorded"]))).toBe("verify");
+    expect(stage(bare({ status: "active", writeAuthority: true }), detail(["lead"], [...before, "seat.review_recorded"]))).toBe("review");
+    expect(stage(bare({ status: "active", writeAuthority: true }), detail(["lead"], ["task.reopened", "task.facts_recorded", "task.reopened"]))).toBe("builder");
   });
 
   it("never reads free text: a hostile summary or tail text cannot move the stage", () => {

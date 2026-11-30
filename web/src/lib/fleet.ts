@@ -7,7 +7,7 @@ import { humanize } from "./format";
 import { deriveOrchestration, seatRoleLabel, type TaskOrchestration } from "./orchestration";
 import type { Host, Row, ViewDoc } from "./types";
 
-export const UNPLACED_HOST_ID = "host:-";
+export const UNPLACED_HOST_ID = "unplaced";
 
 export interface TaskPicture {
   row: Row;

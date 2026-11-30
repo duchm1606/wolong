@@ -41,6 +41,18 @@ describe("buildFleet", () => {
     expect(buildFleet(d).some((a) => a.id === UNPLACED_HOST_ID)).toBe(false);
   });
 
+  it("does not collide with a real host whose hostId is '-'", () => {
+    const d = viewDoc();
+    d.hosts = [host({ hostId: "-", label: "dash host" })];
+    d.board.rows = [row({ taskId: "homed", status: "active", homeHostId: "-" }), row({ taskId: "unplaced", status: "active", homeHostId: undefined })];
+    d.details = { homed: seats(), unplaced: seats() };
+    const f = buildFleet(d);
+    expect(UNPLACED_HOST_ID).not.toBe("host:-");
+    expect(byId(f, "host:-").children!.map((t) => t.taskId)).toEqual(["homed"]);
+    expect(byId(f, UNPLACED_HOST_ID).children!.map((t) => t.taskId)).toEqual(["unplaced"]);
+    expect(new Set(f.map((a) => a.id)).size).toBe(f.length);
+  });
+
   it("maps wire states to status + wording without inventing anything", () => {
     const f = buildFleet(doc());
     expect(byId(f, "host:h1")).toMatchObject({ status: "running", label: "Online", model: "2/4 seat slots", task: "4/8 open tasks" });

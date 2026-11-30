@@ -101,6 +101,35 @@ describe("decision-card (adapted)", () => {
     expect(onDecide).toHaveBeenCalledExactlyOnceWith("d1", "k");
   });
 
+  it("keeps aria-selected and keyboard focus aligned when the parent passes a fresh options array", async () => {
+    const user = userEvent.setup();
+    const fresh = () => ({ ...item, options: item.options.map((o) => ({ ...o })) });
+    const { rerender } = render(<DecisionCard decisions={[fresh()]} onDecide={() => {}} />);
+    const keep = () => screen.getByRole("option", { name: /Keep/ });
+    const drop = () => screen.getByRole("option", { name: /Drop/ });
+
+    drop().focus();
+    await user.keyboard("{ArrowUp}");
+    expect(keep()).toHaveFocus();
+    expect(keep()).toHaveAttribute("aria-selected", "true");
+    expect(drop()).toHaveAttribute("aria-selected", "false");
+
+    rerender(<DecisionCard decisions={[fresh()]} onDecide={() => {}} />);
+    expect(keep()).toHaveFocus();
+    expect(keep()).toHaveAttribute("aria-selected", "true");
+    expect(drop()).toHaveAttribute("aria-selected", "false");
+
+    await user.keyboard("{ArrowDown}");
+    expect(drop()).toHaveFocus();
+    expect(drop()).toHaveAttribute("aria-selected", "true");
+    expect(keep()).toHaveAttribute("aria-selected", "false");
+
+    rerender(<DecisionCard decisions={[fresh()]} onDecide={() => {}} />);
+    expect(drop()).toHaveFocus();
+    expect(drop()).toHaveAttribute("aria-selected", "true");
+    expect(keep()).toHaveAttribute("aria-selected", "false");
+  });
+
   it("read-only options are plain text; busy disables every option", () => {
     const { rerender } = render(<DecisionCard decisions={[{ ...item, readOnly: true }]} onDecide={() => {}} />);
     expect(screen.queryAllByRole("button")).toHaveLength(0);

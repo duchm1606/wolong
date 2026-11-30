@@ -60,6 +60,7 @@ export function DecisionCard({ decisions, onDecide, badge = "Needs you", classNa
   const labelId = `ui-dcc-q-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const rows = useRef<HTMLDivElement>(null);
   const [selected, setSelected] = useState(0);
+  const optionsKey = current?.options.map((o) => o.id).join("\0") ?? "";
 
   useEffect(() => {
     if (index > decisions.length - 1) setIndex(Math.max(0, decisions.length - 1));
@@ -67,7 +68,7 @@ export function DecisionCard({ decisions, onDecide, badge = "Needs you", classNa
   useEffect(() => {
     const rec = current?.options.findIndex((o) => o.recommended) ?? -1;
     setSelected(Math.max(0, rec));
-  }, [current?.id, current?.options]);
+  }, [current?.id, optionsKey]);
 
   if (!current) return null;
   const options = current.options;
