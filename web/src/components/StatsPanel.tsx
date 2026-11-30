@@ -20,14 +20,13 @@ const WINDOWS = [
 /** Renders cost without ever passing "unknown" off as "free". */
 export function CostCell({ usage }: { usage: Pick<UsageTotals, "records" | "unavailableRecords" | "costRecords" | "costUsd"> }) {
   const c: CostLabel = costLabel(usage);
-  const reported = reportedRunCount(usage);
   const tone = c.kind === "known" ? "text-ink" : c.kind === "none" ? "text-muted" : "text-warning";
   return (
     <span className="inline-flex flex-wrap items-center gap-1" data-cost-kind={c.kind}>
       <span className={tone}>{c.text}</span>
       {(c.kind === "partial" || c.kind === "unknown") && (
         <Badge tone="warning" title={c.note}>
-          {c.kind === "partial" ? `partial ${usage.costRecords}/${reported}` : "not reported"}
+          {c.kind === "partial" ? `partial ${usage.costRecords}/${usage.records}` : "not reported"}
         </Badge>
       )}
     </span>
@@ -106,11 +105,11 @@ export function StatsView({ stats }: { stats: StatsResponse }) {
             <Tile label="Cache write">{compact(u.cacheWriteTokens)}</Tile>
             <Tile label="Run time">{duration(u.durationMs)}</Tile>
           </div>
-          {u.records > 0 && (reported === 0 || u.costRecords < reported) && (
+          {u.records > 0 && u.costRecords < u.records && (
             <div className="rounded-md bg-warning-soft px-3 py-1.5 text-warning" role="note">
               {u.costRecords === 0
                 ? "No run reported a cost, so spend is unknown — not zero."
-                : `Only ${u.costRecords} of ${reported} reported runs reported a cost; the total is a lower bound.`}
+                : `Only ${u.costRecords} of ${u.records} runs reported a cost; the total is a lower bound.`}
             </div>
           )}
         </CardContent>

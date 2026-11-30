@@ -60,18 +60,18 @@ export function reportedRunCount(u: Pick<UsageTotals, "records" | "unavailableRe
 }
 
 /**
- * Wolong's usage cost is only a sum over runs that reported a cost. A run
- * without usage or cost adds nothing, so a naive $costUsd would pass "unknown"
- * off as "free". This keeps the distinction.
+ * Wolong's usage cost is only a sum over runs that reported a cost. Every run
+ * without a cost record, including a run whose usage is unavailable, leaves the
+ * total unknown; a naive $costUsd would pass that "unknown" off as "free".
  */
 export function costLabel(u: Pick<UsageTotals, "records" | "unavailableRecords" | "costRecords" | "costUsd">): CostLabel {
   const reported = reportedRunCount(u);
   if (u.records <= 0) return { kind: "none", text: "—", note: "no runs recorded" };
   if (reported <= 0) return { kind: "unknown", text: "unknown", note: "no run reported usage" };
-  if (u.costRecords <= 0) return { kind: "unknown", text: "unknown", note: `cost not reported for any of ${reported} reported runs` };
+  if (u.costRecords <= 0) return { kind: "unknown", text: "unknown", note: `cost not reported for any of ${u.records} runs` };
   const usd = `$${u.costUsd.toFixed(2)}`;
-  if (u.costRecords < reported) {
-    return { kind: "partial", text: `≥ ${usd}`, note: `partial: cost reported for ${u.costRecords} of ${reported} reported runs` };
+  if (u.costRecords < u.records) {
+    return { kind: "partial", text: `≥ ${usd}`, note: `partial: cost reported for ${u.costRecords} of ${u.records} runs` };
   }
   return { kind: "known", text: usd };
 }

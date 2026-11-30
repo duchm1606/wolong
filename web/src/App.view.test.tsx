@@ -220,13 +220,13 @@ describe("Stats / telemetry", () => {
     expect(Number(q.get("since"))).toBeGreaterThan(0);
   });
 
-  it("does not render partial cost as exact: shows a lower bound and how many reported runs priced", async () => {
+  it("does not render partial cost as exact: shows a lower bound and how many runs priced", async () => {
     await stats({});
     const usage = screen.getByRole("region", { name: "Usage" });
     const cell = usage.querySelector('[data-cost-kind="partial"]') as HTMLElement;
     expect(cell).toHaveTextContent("≥ $1.25");
-    expect(cell).toHaveTextContent("partial 4/8");
-    expect(within(usage).getByRole("note")).toHaveTextContent("Only 4 of 8 reported runs reported a cost; the total is a lower bound.");
+    expect(cell).toHaveTextContent("partial 4/10");
+    expect(within(usage).getByRole("note")).toHaveTextContent("Only 4 of 10 runs reported a cost; the total is a lower bound.");
   });
 
   it("reports usage run counts net of unavailable records without double-counting them", async () => {

@@ -38,9 +38,9 @@ screen and clears the stored token; resource-level 403s render where they happen
   not rendered. `declare_dead` and `stop` require confirmation (`declare_dead` also a reason).
 - Untrusted text (titles, evidence, amendments, assumptions, tail lines, `externalRef`)
   is rendered as plain React text and framed as untrusted; only `http(s)` URLs become links.
-- Cost is never shown as `$0.00` when unknown: `costRecords` below the reported-run count
-  (`records - unavailableRecords`) is shown as a lower bound with "partial n/m", and
-  `costRecords == 0` as "unknown".
+- Cost is never shown as `$0.00` when unknown: `costRecords < records` is shown as a
+  lower bound with "partial n/m" (runs whose usage is unavailable also have unknown cost),
+  and `costRecords == 0` as "unknown".
 
 ## Components and licensing
 
