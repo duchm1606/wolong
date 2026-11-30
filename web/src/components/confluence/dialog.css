@@ -1,0 +1,275 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-dlgc {
+  @apply [--ui-dlgc-scrim:rgba(0,_0,_0,_0.16)];
+  @apply [--ui-dlgc-surface:var(--aui-overlay,_var(--aui-surface,_#ffffff))];
+  @apply [--ui-dlgc-strong:var(--aui-ink,_#000000)];
+  @apply [--ui-dlgc-ink:var(--aui-ink,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-dlgc-text:rgba(0,_0,_0,_0.61)];
+  @apply [--ui-dlgc-icon:var(--aui-muted,_rgba(0,_0,_0,_0.45))];
+  @apply [--ui-dlgc-line:var(--aui-border,_rgba(0,_0,_0,_0.07))];
+  @apply [--ui-dlgc-wash:rgba(0,_0,_0,_0.04)];
+  @apply [--ui-dlgc-shadow:var(--aui-shadow-popover,_0_0_0_0.5px_var(--aui-border-strong,_rgba(0,_0,_0,_0.1)),_0_24px_48px_-12px_rgba(0,_0,_0,_0.22),_0_4px_12px_-4px_rgba(0,_0,_0,_0.06))];
+  @apply [--ui-dlgc-btn:var(--aui-surface,_#ffffff)];
+  @apply [--ui-dlgc-btn-shadow:0_0_0_0.5px_var(--aui-border,_rgba(0,_0,_0,_0.06)),_0_1px_1px_-1px_rgba(0,_0,_0,_0.1),_0_1px_2px_0_rgba(0,_0,_0,_0.05)];
+  @apply [--ui-dlgc-btn-shadow-hover:0_0_0_0.5px_var(--aui-border-strong,_rgba(0,_0,_0,_0.1)),_0_1px_1px_-1px_rgba(0,_0,_0,_0.12),_0_1px_3px_0_rgba(0,_0,_0,_0.07)];
+  @apply [--ui-dlgc-solid:var(--aui-primary,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-dlgc-solid-hover:rgba(0,_0,_0,_0.8)];
+  @apply [--ui-dlgc-on-solid:var(--aui-on-primary,_#fcfcfc)];
+  @apply [--ui-dlgc-danger:var(--aui-danger,_#c4320a)];
+  @apply [--ui-dlgc-danger-bg:rgba(240,_68,_56,_0.08)];
+  @apply [--ui-dlgc-danger-bg-hover:rgba(240,_68,_56,_0.13)];
+  @apply [--ui-dlgc-focus:var(--aui-focus,_rgba(0,_96,_226,_0.7))];
+  @apply [--ui-dlgc-ease:var(--aui-ease,_cubic-bezier(0.22,_1,_0.36,_1))];
+
+  /* The layer: the whole window (or its frame when contained), dimmed, the card in the middle */
+  @apply [position:fixed];
+  @apply [inset:0];
+  @apply [z-index:1000];
+  @apply [display:flex];
+  @apply [align-items:center];
+  @apply [justify-content:center];
+  @apply [box-sizing:border-box];
+  @apply [width:100%];
+  @apply [height:100%];
+  @apply [max-width:none];
+  @apply [max-height:none];
+  @apply [margin:0];
+  @apply [padding:24px_16px];
+  @apply [border:0];
+  @apply [background:var(--ui-dlgc-scrim)];
+  @apply [color:var(--ui-dlgc-ink)];
+  @apply [overflow:hidden];
+  @apply [overscroll-behavior:contain];
+  @apply [container:ui-dlgc_/_size];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:13px];
+  @apply [line-height:20px];
+  @apply [font-weight:400];
+  @apply [text-align:start];
+  @apply [-webkit-font-smoothing:antialiased];
+  @apply [animation:ui-dlgc-scrim_180ms_ease_both];
+}
+.ui-dlgc:not([open]) { @apply [display:none]; }
+.ui-dlgc::backdrop { @apply [background:transparent]; }
+.ui-dlgc[data-contained] { @apply [position:absolute]; @apply [z-index:70]; }
+.ui-dlgc *, .ui-dlgc *::before, .ui-dlgc *::after { @apply [box-sizing:border-box]; }
+
+/* The card: white with a 0.5px edge and a soft drop; the header and the actions stay, the content scrolls */
+.ui-dlgc__panel {
+  @apply [--ui-dlgc-w:480px];
+  @apply [position:relative];
+  @apply [display:flex];
+  @apply [flex-direction:column];
+  @apply [width:var(--ui-dlgc-w)];
+  @apply [max-width:100%];
+  @apply [max-height:100%];
+  @apply [min-height:0];
+  @apply [border-radius:calc(var(--aui-radius-lg,_10px)_+_4px)];
+  @apply [background:var(--ui-dlgc-surface)];
+  @apply [box-shadow:var(--ui-dlgc-shadow)];
+  /* Normally only the content scrolls; when even the title and the actions don't fit (a short frame, a phone on its
+     side) the whole card scrolls, so the actions stay reachable */
+  @apply [overflow:hidden_auto];
+  @apply [animation:ui-dlgc-in_240ms_var(--ui-dlgc-ease)_both];
+}
+.ui-dlgc__panel[data-size="sm"] { @apply [--ui-dlgc-w:400px]; }
+.ui-dlgc__panel[data-size="lg"] { @apply [--ui-dlgc-w:720px]; }
+.ui-dlgc__panel:focus { @apply [outline:none]; }
+
+/* Title and quiet line; the × sits on the title's first line */
+.ui-dlgc__head {
+  @apply [display:flex];
+  @apply [flex:none];
+  @apply [align-items:flex-start];
+  @apply [gap:12px];
+  @apply [padding-block:16px_0];
+  @apply [padding-inline:20px_12px];
+}
+.ui-dlgc__head:not(:has(.ui-dlgc__close)) { @apply [padding-inline-end:20px]; }
+.ui-dlgc__head:last-child { @apply [padding-bottom:20px]; }
+.ui-dlgc__panel[data-alert] .ui-dlgc__head { @apply [padding-top:20px]; }
+.ui-dlgc__heading { @apply [display:grid]; @apply [flex:1]; @apply [gap:4px]; @apply [min-width:0]; }
+.ui-dlgc__title { @apply [margin:0]; @apply [font-size:15px]; @apply [line-height:22px]; @apply [font-weight:500]; @apply [letter-spacing:-0.005em]; @apply [color:var(--ui-dlgc-strong)]; @apply [overflow-wrap:anywhere]; }
+.ui-dlgc__desc { @apply [margin:0]; @apply [color:var(--ui-dlgc-text)]; @apply [overflow-wrap:anywhere]; }
+
+.ui-dlgc__close {
+  @apply [position:relative];
+  @apply [display:grid];
+  @apply [flex:none];
+  @apply [place-items:center];
+  @apply [width:28px];
+  @apply [height:28px];
+  @apply [margin:-3px_0_0];
+  @apply [padding:0];
+  @apply [border:0];
+  @apply [border-radius:var(--aui-radius,_6px)];
+  @apply [background:transparent];
+  @apply [color:var(--ui-dlgc-icon)];
+  @apply [cursor:pointer];
+  @apply [-webkit-tap-highlight-color:transparent];
+  @apply [transition:background-color_140ms_ease,_color_140ms_ease,_transform_160ms_var(--ui-dlgc-ease)];
+}
+.ui-dlgc__close svg { @apply [display:block]; @apply [width:15px]; @apply [height:15px]; }
+.ui-dlgc__close:hover { @apply [background:var(--ui-dlgc-wash)]; @apply [color:var(--ui-dlgc-ink)]; }
+.ui-dlgc__close:active { @apply [transform:scale(0.94)]; }
+
+/*
+ * The content scrolls between the fixed header and footer. A hairline shows at the top once it is scrolled and at
+ * the bottom while there is more – drawn by covers that scroll along with the content, so no script is needed
+ */
+.ui-dlgc__body {
+  @apply [flex:1_1_auto];
+  @apply [min-height:0];
+  @apply [padding:12px_20px_20px];
+  @apply [overflow:auto];
+  @apply [overscroll-behavior:contain];
+  @apply [overflow-wrap:anywhere];
+  @apply [background:linear-gradient(var(--ui-dlgc-surface)_0_0)_top_/_100%_2px_no-repeat_local,_linear-gradient(var(--ui-dlgc-surface)_0_0)_bottom_/_100%_2px_no-repeat_local,_linear-gradient(var(--ui-dlgc-line)_0_0)_top_/_100%_1px_no-repeat_scroll,_linear-gradient(var(--ui-dlgc-line)_0_0)_bottom_/_100%_1px_no-repeat_scroll,_var(--ui-dlgc-surface)];
+}
+
+/* The actions, aligned to the end; they wrap onto a second line rather than squeezing */
+.ui-dlgc__foot {
+  @apply [display:flex];
+  @apply [flex:none];
+  @apply [flex-wrap:wrap];
+  @apply [align-items:center];
+  @apply [justify-content:flex-end];
+  @apply [gap:8px];
+  @apply [padding:0_16px_16px];
+}
+.ui-dlgc__body + .ui-dlgc__foot { @apply [padding-top:0]; }
+.ui-dlgc__head + .ui-dlgc__foot { @apply [padding-top:20px]; }
+
+/* AlertDialog's own two buttons – the clean Button's secondary, dark chip and red fill */
+.ui-dlgc__btn {
+  @apply [position:relative];
+  @apply [display:inline-flex];
+  @apply [align-items:center];
+  @apply [justify-content:center];
+  @apply [height:28px];
+  @apply [min-width:0];
+  @apply [max-width:100%];
+  @apply [margin:0];
+  @apply [padding:0_10px];
+  @apply [border:0];
+  @apply [border-radius:var(--aui-radius,_6px)];
+  @apply [background:var(--ui-dlgc-btn)];
+  @apply [box-shadow:var(--ui-dlgc-btn-shadow)];
+  @apply [color:var(--ui-dlgc-strong)];
+  @apply [font:inherit];
+  @apply [font-weight:500];
+  @apply [white-space:nowrap];
+  @apply [cursor:pointer];
+  @apply [-webkit-tap-highlight-color:transparent];
+  @apply [transition:background-color_140ms_ease,_box-shadow_140ms_ease,_color_140ms_ease,_transform_160ms_var(--ui-dlgc-ease),_opacity_140ms_ease];
+}
+.ui-dlgc__btn:hover:not(:disabled) { @apply [box-shadow:var(--ui-dlgc-btn-shadow-hover)]; }
+.ui-dlgc__btn[data-tone="primary"] { @apply [background:var(--ui-dlgc-solid)]; @apply [box-shadow:none]; @apply [color:var(--ui-dlgc-on-solid)]; }
+.ui-dlgc__btn[data-tone="primary"]:hover { @apply [background:var(--ui-dlgc-solid-hover)]; @apply [box-shadow:none]; }
+.ui-dlgc__btn[data-tone="danger"] { @apply [background:var(--ui-dlgc-danger-bg)]; @apply [box-shadow:none]; @apply [color:var(--ui-dlgc-danger)]; }
+.ui-dlgc__btn[data-tone="danger"]:hover { @apply [background:var(--ui-dlgc-danger-bg-hover)]; @apply [box-shadow:none]; }
+.ui-dlgc__btn:active:not(:disabled):not([data-busy]) { @apply [transform:scale(0.97)]; }
+.ui-dlgc__btn:disabled { @apply [opacity:0.4]; @apply [cursor:default]; }
+.ui-dlgc__btn-label { @apply [overflow:hidden]; @apply [text-overflow:ellipsis]; }
+/* Busy: the label keeps the width, a small arc turns in its place */
+.ui-dlgc__btn[data-busy] { @apply [cursor:progress]; }
+.ui-dlgc__btn[data-busy] .ui-dlgc__btn-label { @apply [visibility:hidden]; }
+.ui-dlgc__spin {
+  @apply [position:absolute];
+  @apply [inset:0];
+  @apply [width:14px];
+  @apply [height:14px];
+  @apply [margin:auto];
+  @apply [border:1.5px_solid_currentColor];
+  @apply [border-inline-end-color:transparent];
+  @apply [border-radius:50%];
+  @apply [animation:ui-dlgc-turn_700ms_linear_infinite];
+}
+
+.ui-dlgc :is(.ui-dlgc__close, .ui-dlgc__btn):focus-visible {
+  @apply [outline:2px_solid_var(--ui-dlgc-focus)];
+  @apply [outline-offset:2px];
+}
+
+/* The way out: the backdrop fades, the card shrinks a little as it goes */
+.ui-dlgc[data-leaving] { @apply [pointer-events:none]; @apply [animation:ui-dlgc-scrim-out_200ms_ease_both]; }
+.ui-dlgc[data-leaving] .ui-dlgc__panel { @apply [animation:ui-dlgc-out_150ms_ease-in_both]; }
+
+/*
+ * Phones (or a narrow frame): a sheet from the bottom – full width, the actions within the thumb's reach and above
+ * the home bar, the content scrolling under the title
+ */
+@container ui-dlgc (max-width: 520px) {
+  .ui-dlgc__panel {
+    /* Out over the layer's padding to the edges and the bottom; at least 40px of backdrop stay above it */
+    @apply [width:calc(100%_+_32px)];
+    @apply [max-width:none];
+    @apply [max-height:calc(100%_+_8px)];
+    @apply [margin:auto_-16px_-24px];
+    @apply [border-end-start-radius:0];
+    @apply [border-end-end-radius:0];
+    @apply [animation:ui-dlgc-sheet-in_320ms_var(--ui-dlgc-ease)_both];
+  }
+  .ui-dlgc__foot, .ui-dlgc__head:last-child { @apply [padding-bottom:max(16px,_env(safe-area-inset-bottom))]; }
+  .ui-dlgc__panel[data-alert] .ui-dlgc__btn { @apply [flex:1_1_0]; }
+  .ui-dlgc[data-leaving] .ui-dlgc__panel { @apply [animation:ui-dlgc-sheet-out_200ms_cubic-bezier(0.4,_0,_1,_1)_both]; }
+}
+
+/* Touch screens: bigger targets – the look stays */
+@media (pointer: coarse) {
+  .ui-dlgc__btn { @apply [height:36px]; @apply [padding:0_14px]; }
+  .ui-dlgc__close { @apply [width:32px]; @apply [height:32px]; @apply [margin:-5px_-2px_0_0]; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-dlgc, .ui-dlgc__panel, .ui-dlgc[data-leaving], .ui-dlgc[data-leaving] .ui-dlgc__panel { @apply [animation-duration:1ms]; }
+  .ui-dlgc__spin { @apply [animation-duration:1.6s]; }
+}
+
+/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-dlgc {
+  @apply [--ui-dlgc-scrim:rgba(0,_0,_0,_0.5)];
+  @apply [--ui-dlgc-surface:var(--aui-overlay,_var(--aui-surface,_#1b1b1e))];
+  @apply [--ui-dlgc-strong:var(--aui-ink,_#ffffff)];
+  @apply [--ui-dlgc-ink:var(--aui-ink,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-dlgc-text:rgba(255,_255,_255,_0.62)];
+  @apply [--ui-dlgc-icon:var(--aui-muted,_rgba(255,_255,_255,_0.46))];
+  @apply [--ui-dlgc-line:var(--aui-border,_rgba(255,_255,_255,_0.08))];
+  @apply [--ui-dlgc-wash:rgba(255,_255,_255,_0.06)];
+  @apply [--ui-dlgc-shadow:var(--aui-shadow-popover,_0_0_0_0.5px_var(--aui-border-strong,_rgba(255,_255,_255,_0.14)),_0_24px_48px_-12px_rgba(0,_0,_0,_0.6))];
+  @apply [--ui-dlgc-btn:#232326];
+  @apply [--ui-dlgc-btn-shadow:0_0_0_0.5px_var(--aui-border,_rgba(255,_255,_255,_0.12)),_0_1px_2px_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-dlgc-btn-shadow-hover:0_0_0_0.5px_var(--aui-border-strong,_rgba(255,_255,_255,_0.18)),_0_1px_3px_rgba(0,_0,_0,_0.45)];
+  @apply [--ui-dlgc-solid:var(--aui-primary,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-dlgc-solid-hover:rgba(255,_255,_255,_0.82)];
+  @apply [--ui-dlgc-on-solid:var(--aui-on-primary,_#161618)];
+  @apply [--ui-dlgc-danger:var(--aui-danger,_#ff8a7a)];
+  @apply [--ui-dlgc-danger-bg:rgba(255,_107,_95,_0.14)];
+  @apply [--ui-dlgc-danger-bg-hover:rgba(255,_107,_95,_0.2)];
+  @apply [--ui-dlgc-focus:var(--aui-focus,_rgba(77,_141,_255,_0.8))];
+  @apply [color-scheme:dark];
+}
+
+/* Hover of the dark chip follows its fill – also a brand color from --aui-primary */
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+  .ui-dlgc { @apply [--ui-dlgc-solid-hover:color-mix(in_srgb,_var(--ui-dlgc-solid)_91%,_transparent)]; }
+}
+@theme static {
+
+@keyframes ui-dlgc-scrim { from { background-color: transparent; } }
+@keyframes ui-dlgc-scrim-out { to { background-color: transparent; } }
+@keyframes ui-dlgc-in { from { opacity: 0; transform: translateY(6px) scale(0.97); } }
+@keyframes ui-dlgc-out { to { opacity: 0; transform: scale(0.98); } }
+@keyframes ui-dlgc-sheet-in { from { transform: translateY(100%); } }
+@keyframes ui-dlgc-sheet-out { to { transform: translateY(100%); } }
+@keyframes ui-dlgc-turn { to { transform: rotate(1turn); } }
+}
+[style*="--aui-tw-overflow:"] {
+  @apply [overflow:var(--aui-tw-overflow)]!;
+}
+[style*="--aui-tw-scrollbar-gutter:"] {
+  @apply [scrollbar-gutter:var(--aui-tw-scrollbar-gutter)]!;
+}
+

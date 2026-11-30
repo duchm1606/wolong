@@ -1,0 +1,88 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-tipc {
+  @apply [--ui-tipc-bg:rgba(24,_24,_27,_0.92)];
+  @apply [--ui-tipc-ink:#fcfcfc];
+  @apply [--ui-tipc-muted:rgba(255,_255,_255,_0.6)];
+  @apply [--ui-tipc-shadow:0_4px_12px_-4px_rgba(0,_0,_0,_0.24)];
+  @apply [--ui-tipc-ease:var(--aui-ease,_cubic-bezier(0.22,_1,_0.36,_1))];
+
+  /* A small dark label in the top layer – it fits its text and wraps at 240px */
+  @apply [position:fixed];
+  @apply [inset:auto];
+  @apply [z-index:1001];
+  @apply [display:flex];
+  @apply [align-items:baseline];
+  @apply [gap:6px];
+  @apply [box-sizing:border-box];
+  @apply [width:max-content];
+  @apply [max-width:min(240px,_calc(100vw_-_16px))];
+  @apply [margin:0];
+  @apply [padding:4px_8px];
+  @apply [border:0];
+  @apply [border-radius:var(--aui-radius,_6px)];
+  @apply [background:var(--ui-tipc-bg)];
+  @apply [-webkit-backdrop-filter:blur(8px)];
+  @apply [backdrop-filter:blur(8px)];
+  @apply [box-shadow:var(--ui-tipc-shadow)];
+  @apply [color:var(--ui-tipc-ink)];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:12px];
+  @apply [line-height:16px];
+  @apply [font-weight:500];
+  @apply [text-align:start];
+  @apply [white-space:normal];
+  @apply [overflow:visible];
+  @apply [-webkit-font-smoothing:antialiased];
+  @apply [animation:ui-tipc-in_140ms_var(--ui-tipc-ease)_both];
+}
+.ui-tipc::backdrop { @apply [display:none]; }
+.ui-tipc__text { @apply [min-width:0]; @apply [overflow-wrap:anywhere]; }
+/* The shortcut: quieter, never broken across lines */
+.ui-tipc__keys {
+  @apply [flex:none];
+  @apply [margin:0];
+  @apply [font:inherit];
+  @apply [font-feature-settings:"tnum"];
+  @apply [letter-spacing:0.02em];
+  @apply [color:var(--ui-tipc-muted)];
+  @apply [white-space:nowrap];
+}
+
+/* It drifts in 2px from the trigger's side; a neighbour in the skip-delay window shows at once */
+.ui-tipc[data-side="bottom"] { @apply [animation-name:ui-tipc-in-down]; }
+.ui-tipc[data-side="left"] { @apply [animation-name:ui-tipc-in-left]; }
+.ui-tipc[data-side="right"] { @apply [animation-name:ui-tipc-in-right]; }
+.ui-tipc[data-instant] { @apply [animation:none]; }
+
+/* Touch screens (a tablet with a mouse or pen): a little larger type */
+@media (pointer: coarse) {
+  .ui-tipc { @apply [padding:5px_9px]; @apply [font-size:13px]; @apply [line-height:18px]; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-tipc { @apply [animation:none]; }
+}
+
+/* Dark mode: a light label – follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-tipc {
+  @apply [--ui-tipc-bg:rgba(250,_250,_250,_0.94)];
+  @apply [--ui-tipc-ink:#111113];
+  @apply [--ui-tipc-muted:rgba(0,_0,_0,_0.5)];
+  @apply [--ui-tipc-shadow:0_4px_12px_-4px_rgba(0,_0,_0,_0.6)];
+  @apply [color-scheme:dark];
+}
+@theme static {
+@keyframes ui-tipc-in { from { opacity: 0; transform: translateY(2px); } }
+@keyframes ui-tipc-in-down { from { opacity: 0; transform: translateY(-2px); } }
+@keyframes ui-tipc-in-left { from { opacity: 0; transform: translateX(2px); } }
+@keyframes ui-tipc-in-right { from { opacity: 0; transform: translateX(-2px); } }
+}
+[style*="--aui-tw-left:"] {
+  @apply [left:var(--aui-tw-left)]!;
+}
+[style*="--aui-tw-top:"] {
+  @apply [top:var(--aui-tw-top)]!;
+}
+

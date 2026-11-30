@@ -1,0 +1,88 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-estc {
+  @apply [--ui-estc-title:var(--aui-ink,_#000000)];
+  @apply [--ui-estc-text:var(--aui-muted,_rgba(0,_0,_0,_0.45))];
+  @apply [--ui-estc-icon:var(--aui-muted,_rgba(0,_0,_0,_0.45))];
+  @apply [--ui-estc-tile:var(--aui-subtle,_rgba(0,_0,_0,_0.04))];
+  @apply [--ui-estc-frame:rgba(0,_0,_0,_0.02)];
+  @apply [--ui-estc-line:var(--aui-border,_rgba(0,_0,_0,_0.06))];
+
+  @apply [display:flex];
+  @apply [flex-direction:column];
+  @apply [align-items:center];
+  @apply [box-sizing:border-box];
+  @apply [min-width:0];
+  @apply [padding:48px_24px_52px];
+  @apply [border-radius:calc(var(--aui-radius-lg,_10px)_+_2px)];
+  @apply [background:var(--ui-estc-frame)];
+  @apply [box-shadow:inset_0_0_0_0.5px_var(--ui-estc-line)];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:13px];
+  @apply [line-height:20px];
+  @apply [text-align:center];
+  @apply [-webkit-font-smoothing:antialiased];
+}
+.ui-estc[data-bare] {
+  @apply [padding:0];
+  @apply [background:none];
+  @apply [box-shadow:none];
+}
+.ui-estc[data-tall] {
+  @apply [justify-content:center];
+  @apply [min-height:100%];
+}
+
+.ui-estc__icon {
+  @apply [display:grid];
+  @apply [place-items:center];
+  @apply [flex:none];
+  @apply [width:42px];
+  @apply [height:42px];
+  @apply [border-radius:11px];
+  @apply [background:var(--ui-estc-tile)];
+  @apply [color:var(--ui-estc-icon)];
+}
+.ui-estc__icon > svg,
+.ui-estc__icon > img {
+  @apply [display:block];
+  @apply [width:18px];
+  @apply [height:18px];
+}
+.ui-estc__title {
+  @apply [max-width:100%];
+  @apply [margin:0];
+  @apply [font-weight:500];
+  @apply [color:var(--ui-estc-title)];
+  @apply [overflow-wrap:anywhere];
+}
+.ui-estc__icon + .ui-estc__title { @apply [margin-top:16px]; }
+.ui-estc__text {
+  @apply [max-width:430px];
+  @apply [margin:4px_0_0];
+  @apply [color:var(--ui-estc-text)];
+  @apply [text-wrap:balance];
+  @apply [overflow-wrap:anywhere];
+}
+.ui-estc__action {
+  @apply [display:flex];
+  @apply [flex-wrap:wrap];
+  @apply [justify-content:center];
+  @apply [gap:8px];
+  @apply [margin-top:18px];
+}
+@media (max-width: 560px) {
+  .ui-estc:not([data-bare]) {
+    @apply [padding:36px_18px_40px];
+  }
+}
+:where(.dark, [data-theme="dark"]) .ui-estc {
+  @apply [--ui-estc-title:var(--aui-ink,_#ffffff)];
+  @apply [--ui-estc-text:var(--aui-muted,_rgba(255,_255,_255,_0.45))];
+  @apply [--ui-estc-icon:var(--aui-muted,_rgba(255,_255,_255,_0.45))];
+  @apply [--ui-estc-tile:var(--aui-subtle,_rgba(255,_255,_255,_0.06))];
+  @apply [--ui-estc-frame:rgba(255,_255,_255,_0.03)];
+  @apply [--ui-estc-line:var(--aui-border,_rgba(255,_255,_255,_0.08))];
+}
+
