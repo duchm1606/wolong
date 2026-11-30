@@ -29,7 +29,8 @@ describe("ViewDoc v1 rendering", () => {
         pendingAmendments: [{ amendmentId: "am_1", principalId: "usr_bob", untrustedText: "Please also keep the v0 fields", at: 1_795_434_000_000 }],
       }),
     ];
-    await mountApp(doc);
+    const { user } = await mountApp(doc);
+    await gotoSection(user, /Decision Inbox/);
     const card = screen.getByRole("article", { name: /Keep legacy v1 webhook payload compatibility/ });
     expect(within(card).getByText("tests/webhook.spec.ts:84 asserts legacy v1 fields")).toBeInTheDocument();
     expect(within(card).getByText(/Evidence from the seat — untrusted/)).toBeInTheDocument();
@@ -155,11 +156,10 @@ describe("ViewDoc v1 rendering", () => {
   });
 
   it("renders unknown tail line kinds instead of dropping them, and follows with afterSeq", async () => {
-    let n = 0;
+    // Keyed on the request (not a call counter): the default Orchestration view polls this task's tail too before the board is opened.
     const { user, daemon } = await mountApp(viewDoc(), (d) => {
       d.state.tail = (call) => {
-        n++;
-        return n === 1
+        return new URL(call.path + call.search, "http://x").searchParams.get("afterSeq") === null
           ? tailView({ lines: [{ at: 1, kind: "lifecycle", text: "first", seq: 10 }, { at: 2, kind: "future_kind_v9", text: "mystery line", seq: 11 }] })
           : tailView({ lines: [{ at: 3, kind: "output", text: `second (after=${new URL(call.path + call.search, "http://x").searchParams.get("afterSeq")})`, seq: 12 }] });
       };
@@ -171,7 +171,7 @@ describe("ViewDoc v1 rendering", () => {
     expect(within(lines).getByText("future_kind_v9")).toBeInTheDocument();
     expect(await within(lines).findByText("second (after=11)", {}, { timeout: 4000 })).toBeInTheDocument();
     expect(within(lines).getAllByText("first")).toHaveLength(1);
-    expect(daemon.callsTo("GET", "/v1/tasks/task_CORE-184/tail")[1]!.search).toBe("?afterSeq=11");
+    expect(daemon.callsTo("GET", "/v1/tasks/task_CORE-184/tail").some((c) => c.search === "?afterSeq=11")).toBe(true);
   }, 10_000);
 
   it("renders hosts with quotas, heartbeat, harnesses and connections with circuit state", async () => {

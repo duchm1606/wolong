@@ -1,84 +1,22 @@
-import { useEffect, useRef, useState } from "react";
-import { ApiError } from "../lib/api";
+import { useEffect, useRef } from "react";
 import { dateTime, humanize } from "../lib/format";
-import type { TailLine, TailView } from "../lib/types";
-import { describeError, useOperator } from "../state/operator";
+import { useOperator } from "../state/operator";
+import { lineKey, useTailFeed } from "../state/useTailFeed";
 import { Badge } from "./confluence/badge";
 import { Spinner } from "./confluence/spinner";
 import { StatusBadge } from "./ui";
 
 const KNOWN_KIND_TONE: Record<string, "neutral" | "info" | "warning" | "success"> = { fact: "info", decision_opened: "warning", lifecycle: "neutral", output: "success" };
-const LINE_CAP = 500;
-
-export function lineKey(l: TailLine): string {
-  return l.seq ? `s${l.seq}` : `${l.at}|${l.kind}|${l.text}`;
-}
-
-/** Merge new lines after the existing ones, dropping repeats, keeping the newest LINE_CAP. */
-export function mergeLines(current: TailLine[], incoming: TailLine[]): TailLine[] {
-  const seen = new Set(current.map(lineKey));
-  const next = [...current];
-  for (const l of incoming) {
-    const k = lineKey(l);
-    if (!seen.has(k)) {
-      seen.add(k);
-      next.push(l);
-    }
-  }
-  return next.length > LINE_CAP ? next.slice(next.length - LINE_CAP) : next;
-}
 
 /**
  * Curated, read-only seat activity for one task (GET /v1/tasks/{id}/tail),
- * followed by polling with afterSeq. Line text is untrusted seat output and is
+ * followed by polling with afterSeq (see useTailFeed). Line text is untrusted seat output and is
  * rendered as plain text; a `kind` this UI does not know is shown, not dropped.
  */
 export function TailPanel({ taskId, seat, pollMs = 2000 }: { taskId: string; seat?: string; pollMs?: number }) {
   const op = useOperator();
-  const client = op.client;
-  const [lines, setLines] = useState<TailLine[]>([]);
-  const [meta, setMeta] = useState<Pick<TailView, "seatId" | "hostId" | "availability" | "lifecycleTier"> | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { lines, meta, error, loading } = useTailFeed(op.client, taskId, { seat, pollMs });
   const endRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    setLines([]);
-    setMeta(null);
-    setError(null);
-    setLoading(true);
-    const life = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let after = 0;
-
-    const tick = async () => {
-      try {
-        const tv = await client.getTail(taskId, { seat, afterSeq: after }, life.signal);
-        if (life.signal.aborted) return;
-        setMeta({ seatId: tv.seatId, hostId: tv.hostId, availability: tv.availability, lifecycleTier: tv.lifecycleTier });
-        setError(null);
-        for (const l of tv.lines) if (l.seq && l.seq > after) after = l.seq;
-        if (tv.lines.length > 0) setLines((cur) => mergeLines(cur, tv.lines));
-      } catch (e) {
-        if (life.signal.aborted) return;
-        if (e instanceof ApiError && e.isAuth) {
-          setError(describeError(e));
-          return; // do not hammer a refused endpoint
-        }
-        setError(describeError(e));
-      } finally {
-        if (!life.signal.aborted) {
-          setLoading(false);
-          timer = setTimeout(tick, pollMs);
-        }
-      }
-    };
-    void tick();
-    return () => {
-      life.abort();
-      clearTimeout(timer);
-    };
-  }, [client, taskId, seat, pollMs]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView?.({ block: "nearest" });

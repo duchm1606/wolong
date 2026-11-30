@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { ApiError } from "../lib/api";
 import { ago, dateTime, humanize, until } from "../lib/format";
-import type { InboxItem, ResolveOutcome } from "../lib/types";
-import { describeError, useOperator } from "../state/operator";
+import type { InboxItem } from "../lib/types";
+import { useOperator } from "../state/operator";
+import { useDecisionResolver } from "../state/useDecisionResolver";
 import { Badge } from "./confluence/badge";
 import { Button } from "./confluence/button";
 import { Card, CardContent, CardFooter, CardHeader } from "./confluence/card";
@@ -19,34 +19,11 @@ interface Notice {
 /** Wolong's own decision card, built from Confluence primitives. It never auto-removes a row: stale/closed outcomes stay visible. */
 export function DecisionCard({ item, onOutcome }: { item: InboxItem; onOutcome: (n: Omit<Notice, "key">) => void }) {
   const op = useOperator();
-  const [busyChoice, setBusyChoice] = useState<string | null>(null);
-  const [error, setError] = useState<{ title: string; text?: string } | null>(null);
+  const resolver = useDecisionResolver(onOutcome);
+  const busyChoice = resolver.busy[item.decisionId] ?? null;
+  const error = resolver.errors[item.decisionId] ?? null;
   const canResolve = item.allowedActions.includes("resolve_decision");
-
-  const resolve = async (choiceId: string, label: string) => {
-    setBusyChoice(choiceId);
-    setError(null);
-    try {
-      const out: ResolveOutcome = await op.client.resolveDecision(item.decisionId, item.decisionRevision, choiceId);
-      onOutcome({ tone: "success", title: `Resolved ${item.decisionId}`, text: `Chose “${label}”${out.outcome ? ` (${out.outcome})` : ""}` });
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409 && e.code === "decision_closed") {
-        const reply = e.outcome?.reply || e.message;
-        const closed = { title: `${item.decisionId} was already closed`, text: reply };
-        setError(closed);
-        onOutcome({ tone: "warning", ...closed });
-      } else if (e instanceof ApiError && e.status === 409 && e.code === "stale_revision") {
-        setError({ title: "This decision changed while you were looking at it", text: "Nothing was recorded. The card has been refreshed to the latest revision — review it and choose again." });
-      } else if (e instanceof ApiError && e.isAuth) {
-        setError({ title: e.status === 403 ? "Not permitted to resolve this decision" : "Token rejected", text: describeError(e) });
-      } else {
-        setError({ title: "Could not resolve the decision", text: describeError(e) });
-      }
-    } finally {
-      setBusyChoice(null);
-      void op.refresh();
-    }
-  };
+  const resolve = (choiceId: string, label: string) => resolver.resolve(item, choiceId, label);
 
   return (
     <Card as="article" aria-labelledby={`dec-${item.decisionId}`} data-decision-id={item.decisionId}>
@@ -103,7 +80,7 @@ export function DecisionCard({ item, onOutcome }: { item: InboxItem; onOutcome: 
           </div>
         )}
         {error && (
-          <Banner tone="warning" title={error.title} onDismiss={() => setError(null)}>
+          <Banner tone="warning" title={error.title} onDismiss={() => resolver.dismissError(item.decisionId)}>
             {error.text}
           </Banner>
         )}

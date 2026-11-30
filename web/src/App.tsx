@@ -11,6 +11,7 @@ import { Badge } from "./components/confluence/badge";
 import { DecisionInbox } from "./components/DecisionInbox";
 import { Header } from "./components/Header";
 import { HostsPanel } from "./components/HostsPanel";
+import { Orchestration } from "./components/orchestration/Orchestration";
 import { SegmentedControl } from "./components/confluence/segmented-control";
 import { Skeleton } from "./components/confluence/skeleton";
 import { StatsPanel } from "./components/StatsPanel";
@@ -31,6 +32,8 @@ export function isReadOnly(doc: ViewDoc): boolean {
 function Dashboard({ doc }: { doc: ViewDoc }) {
   const op = useOperator();
   const alertCount = doc.alerts.length;
+  // The Task Board hides done rows by default and the server's "All Active" tab counts only non-done rows; the section badge agrees.
+  const boardActive = doc.board.rows.filter((r) => r.status !== "done").length;
   return (
     <div className="flex flex-col gap-4">
       <SummaryBar s={doc.summary} />
@@ -50,8 +53,9 @@ function Dashboard({ doc }: { doc: ViewDoc }) {
         value={op.section}
         onChange={op.goto}
         options={[
+          { value: "orchestration", controls: "panel-main", label: "Orchestration" },
           { value: "inbox", controls: "panel-main", label: "Decision Inbox", count: doc.decisionInbox.length },
-          { value: "board", controls: "panel-main", label: "Task Board", count: doc.board.rows.length },
+          { value: "board", controls: "panel-main", label: "Task Board", count: boardActive },
           { value: "hosts", controls: "panel-main", label: "Hosts & Connections", count: doc.hosts.length + doc.connections.length },
           { value: "alerts", controls: "panel-main", label: "Alerts", count: alertCount },
           { value: "stats", controls: "panel-main", label: "Stats" },
@@ -59,6 +63,7 @@ function Dashboard({ doc }: { doc: ViewDoc }) {
       />
       <div className={op.selectedTaskId ? "grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,520px)]" : ""}>
         <div className="min-w-0" id="panel-main" role="tabpanel">
+          {op.section === "orchestration" && <Orchestration doc={doc} />}
           {op.section === "inbox" && <DecisionInbox items={doc.decisionInbox} />}
           {op.section === "board" && <TaskBoard doc={doc} />}
           {op.section === "hosts" && <HostsPanel hosts={doc.hosts} connections={doc.connections} />}

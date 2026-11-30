@@ -55,7 +55,8 @@ function expectInert() {
 
 describe("untrusted text is rendered as inert text", () => {
   it("decision inbox: summary, evidence, choice labels, cost of waiting, amendments", async () => {
-    await mountApp(hostile());
+    const { user } = await mountApp(hostile());
+    await gotoSection(user, /Decision Inbox/);
     const card = screen.getByRole("article", { name: new RegExp("S <img") });
     expect(within(card).getByText(`S ${IMG}`)).toBeInTheDocument();
     expect(within(card).getByText(`E1 ${SCRIPT}`)).toBeInTheDocument();

@@ -42,9 +42,35 @@ screen and clears the stored token; resource-level 403s render where they happen
   lower bound with "partial n/m" (runs whose usage is unavailable also have unknown cost),
   and `costRecords == 0` as "unknown".
 
+## Views
+
+`Orchestration` (default), `Task Board`, `Decision Inbox`, `Hosts & Connections`, `Alerts`, `Stats`.
+
+**Orchestration** is the live picture, all derived from the `ViewDoc` the app already keeps
+current over SSE (`src/lib/orchestration.ts`, pure and unit-tested):
+
+- *Pipeline*: each active/parked task's stage, `Intake/Gate -> Scout -> Builder [Worktree] -> Verify ->
+  Independent Review [Evidence Floor] -> Delivery/Done`, from `writeAuthority`, `evidenceFloorStatus`,
+  `activeSeats[]` ids and `recentEvents[].kind` (never from free text). Orthogonal *overlays* (`Parked /
+  Needs Decision`, `Blocked`, `Waiting`, `Frozen Partition` + TTL) are shown beside it, not merged into it, with
+  `homeHostId`, `leaseEpoch`, topology / evidence floor and the active seat role.
+- *Agent fleet*: hosts -> tasks -> seats, seat-slot utilisation, queued/parked work, live elapsed timers.
+  Elapsed timers measure time since the daemon last changed the thing (heartbeat / task update); the ViewDoc
+  has no start time, cost, driver or model, so none is shown.
+- *Live monitors*: tasks holding an active seat (at most 6, most recently updated) poll their curated
+  `TailView` every 4s with `afterSeq`. The polls go through `WolongClient`, are aborted when the view is left,
+  the task finishes, or you sign out, and stop on a refused (401/403) endpoint.
+- *Inline decisions*: open decisions resolve in place (routine tier: decision card; irreversible /
+  policy-loosening: risk-framed approval card). Same contract as the inbox: exactly
+  `{expectedDecisionRevision, choiceId}`, 409 `stale_revision` / `decision_closed` stay visible, and a
+  principal without `resolve_decision` sees the choices as inert text.
+
+Clicking any task title, fleet node or queue chip opens the full `TaskDetail` + `TailView` panel.
+
 ## Components and licensing
 
-`src/components/confluence/` holds unmodified MIT-licensed free components from
-[Confluence UI](https://github.com/cavaldos/confluenceUI), with `AFFECTUI-LICENSE.txt`
-and a `NOTICE.md`. The Pro-only demos are not vendored. Light/dark `--aui-*` tokens live in
-`src/styles/theme.css`.
+`src/components/confluence/` holds (1) unmodified MIT-licensed free components from
+[Confluence UI](https://github.com/cavaldos/confluenceUI), with `AFFECTUI-LICENSE.txt`, and (2) six adapted
+AI-agent components (`agent-fleet`, `agent-monitor`, `agent-queue`, `thinking-state`, `approval-card`,
+`decision-card`) that are **not** MIT-covered upstream and are used under the project owner's authorization.
+Read `NOTICE.md` before redistributing. Light/dark `--aui-*` tokens live in `src/styles/theme.css`.

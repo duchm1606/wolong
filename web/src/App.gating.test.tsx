@@ -11,6 +11,7 @@ describe("allowedActions gating", () => {
     doc.board.rows = [row({ allowedActions: ["decide", "pause", "stop"] }), row({ taskId: "t2", title: "Done one", status: "done", lifecycleTier: "ACTIVE", allowedActions: ["archive", "reopen"] })];
     doc.hosts = [host({ allowedActions: ["drain", "update_quota"] }), host({ hostId: "h2", label: "box-2", status: "partitioned", allowedActions: ["declare_dead", "update_quota"] }), host({ hostId: "h3", label: "box-3", status: "draining", allowedActions: ["undrain", "update_quota"] })];
     const { user } = await mountApp(doc);
+    await gotoSection(user, /Decision Inbox/);
     expect(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" })).toBeEnabled();
 
     await gotoSection(user, /Task Board/);
@@ -52,6 +53,7 @@ describe("allowedActions gating", () => {
 
   it("service principal gets a clean read-only UI: no choices, no commands, labelled read-only", async () => {
     const { user } = await mountApp(readOnlyDoc());
+    await gotoSection(user, /Decision Inbox/);
     const who = screen.getByLabelText("Signed in principal");
     expect(within(who).getByText("service")).toBeInTheDocument();
     expect(within(who).getByText("read-only")).toBeInTheDocument();
@@ -72,7 +74,8 @@ describe("allowedActions gating", () => {
   it("a decision the principal may not rule on stays read-only even beside one it may", async () => {
     const doc = viewDoc();
     doc.decisionInbox = [inboxItem(), inboxItem({ decisionId: "dec_other", summary: "Other project call", allowedActions: [] })];
-    await mountApp(doc);
+    const { user } = await mountApp(doc);
+    await gotoSection(user, /Decision Inbox/);
     const mine = screen.getByRole("article", { name: /Keep legacy v1/ });
     const other = screen.getByRole("article", { name: /Other project call/ });
     expect(within(mine).getByRole("group", { name: /Choices/ })).toBeInTheDocument();

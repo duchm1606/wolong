@@ -10,7 +10,7 @@ export interface Notice {
   text?: string;
 }
 
-export type SectionId = "inbox" | "board" | "hosts" | "alerts" | "stats";
+export type SectionId = "orchestration" | "inbox" | "board" | "hosts" | "alerts" | "stats";
 
 export interface Operator {
   client: WolongClient;
@@ -53,7 +53,7 @@ export function OperatorProvider(props: { client: WolongClient; principal: Princ
   const { client, principal, refresh, children } = props;
   const [now, setNow] = useState(() => Date.now());
   const [notices, setNotices] = useState<Notice[]>([]);
-  const [section, setSection] = useState<SectionId>(props.initialSection ?? "inbox");
+  const [section, setSection] = useState<SectionId>(props.initialSection ?? "orchestration");
   const [selectedTaskId, setSelected] = useState<string | null>(null);
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;

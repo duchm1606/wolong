@@ -11,6 +11,7 @@ describe("decision resolution", () => {
     const { user, daemon } = await mountApp(viewDoc(), (d) => {
       d.state.post = () => new Response(JSON.stringify({ outcome: "resolved", decisionId: "dec_01J9X", revision: 4, choiceId: "opt_drop_v1" }), { status: 200, headers: { "Content-Type": "application/json" } });
     });
+    await gotoSection(user, /Decision Inbox/);
     await user.click(screen.getByRole("button", { name: "2. Drop v1, update failing tests" }));
     await waitFor(() => expect(posts(daemon)).toHaveLength(1));
     const call = posts(daemon)[0]!;
@@ -27,6 +28,7 @@ describe("decision resolution", () => {
     const { user, daemon } = await mountApp(viewDoc(), (d) => {
       d.state.post = () => apiError(409, "stale_revision", "decision is at revision 4, expected 3");
     });
+    await gotoSection(user, /Decision Inbox/);
     const before = daemon.callsTo("GET", "/v1/view").length;
     await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
     const card = screen.getByRole("article", { name: /Keep legacy v1/ });
@@ -42,6 +44,7 @@ describe("decision resolution", () => {
       d.state.post = () => apiError(409, "decision_closed", "decision already closed", { outcome: "closed", decisionId: "dec_01J9X", reply: "Closed by usr_bob via Slack: chose opt_drop_v1" });
       // by the time of the refresh, the daemon no longer lists it
     });
+    await gotoSection(user, /Decision Inbox/);
     const gone = viewDoc();
     gone.snapshotEtag = "etag_2";
     gone.decisionInbox = [];
@@ -57,6 +60,7 @@ describe("decision resolution", () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const { user, daemon } = await mountApp(viewDoc());
+    await gotoSection(user, /Decision Inbox/);
     // hold the POST open
     const orig = daemon.fetch.getMockImplementation()!;
     daemon.fetch.mockImplementation(async (i, init) => {
@@ -74,6 +78,7 @@ describe("decision resolution", () => {
     const { user } = await mountApp(viewDoc(), (d) => {
       d.state.post = () => apiError(401, "invalid_token", "bearer token is not valid for this daemon");
     });
+    await gotoSection(user, /Decision Inbox/);
     await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
     expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(/rejected this token \(401\)/);
@@ -84,6 +89,7 @@ describe("decision resolution", () => {
     const { user } = await mountApp(viewDoc(), (d) => {
       d.state.post = () => apiError(403, "no_authority", "principal has no authority over this decision");
     });
+    await gotoSection(user, /Decision Inbox/);
     await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
     const card = screen.getByRole("article", { name: /Keep legacy v1/ });
     expect(await within(card).findByText("Not permitted to resolve this decision")).toBeInTheDocument();
