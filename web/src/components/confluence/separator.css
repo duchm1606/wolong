@@ -1,0 +1,56 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-sepc {
+  @apply [--ui-sepc-line:var(--aui-border,_rgba(0,_0,_0,_0.06))];
+  @apply [--ui-sepc-text:var(--aui-muted,_rgba(0,_0,_0,_0.45))];
+  @apply [--ui-sepc-weight:0.5px];
+  @apply [flex:none];
+  @apply [box-sizing:border-box];
+}
+.ui-sepc[data-orientation="horizontal"]:not([data-label]) {
+  @apply [width:100%];
+  @apply [height:0];
+  @apply [border-top:var(--ui-sepc-weight)_solid_var(--ui-sepc-line)];
+}
+.ui-sepc[data-orientation="vertical"] {
+  @apply [display:inline-block];
+  @apply [align-self:center];
+  @apply [width:0];
+  @apply [vertical-align:middle];
+  @apply [height:16px];
+  @apply [border-inline-start:var(--ui-sepc-weight)_solid_var(--ui-sepc-line)];
+}
+.ui-sepc[data-label] {
+  @apply [display:flex];
+  @apply [align-items:center];
+  @apply [gap:10px];
+  @apply [width:100%];
+  @apply [min-width:0];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:12px];
+  @apply [line-height:16px];
+  @apply [color:var(--ui-sepc-text)];
+  @apply [-webkit-font-smoothing:antialiased];
+}
+.ui-sepc__line {
+  @apply [flex:1_1_0];
+  @apply [min-width:12px];
+  @apply [height:0];
+  @apply [border-top:var(--ui-sepc-weight)_solid_var(--ui-sepc-line)];
+}
+.ui-sepc__label {
+  @apply [flex:0_1_auto];
+  @apply [min-width:0];
+  @apply [max-width:80%];
+  @apply [text-align:center];
+  @apply [overflow-wrap:anywhere];
+}
+@media (forced-colors: active) {
+  .ui-sepc { @apply [--ui-sepc-line:CanvasText]; }
+}
+:where(.dark, [data-theme="dark"]) .ui-sepc {
+  @apply [--ui-sepc-line:var(--aui-border,_rgba(255,_255,_255,_0.08))];
+  @apply [--ui-sepc-text:var(--aui-muted,_rgba(255,_255,_255,_0.45))];
+}
+

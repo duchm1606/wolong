@@ -1,0 +1,17 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-spnc {
+  @apply [--ui-spnc-speed:800ms];
+  @apply [display:inline-block];
+  @apply [flex:none];
+  @apply [vertical-align:middle];
+  @apply [animation:ui-spnc-turn_var(--ui-spnc-speed)_linear_infinite];
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-spnc { @apply [--ui-spnc-speed:2400ms]; }
+}
+@theme static {
+@keyframes ui-spnc-turn { to { rotate: 360deg; } }
+}
+

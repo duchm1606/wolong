@@ -1,0 +1,189 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-tlc {
+  @apply [--ui-tlc-ink:var(--aui-ink,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-tlc-text:var(--aui-muted,_rgba(0,_0,_0,_0.61))];
+  @apply [--ui-tlc-accent:rgba(0,_96,_226,_0.765)];
+  @apply [--ui-tlc-bg:var(--aui-surface,_#ffffff)];
+  @apply [--ui-tlc-shadow:var(--aui-shadow-card,_0_0_0_0.5px_rgba(0,_0,_0,_0.06),_0_1px_1px_-1px_rgba(0,_0,_0,_0.1),_0_1px_2px_0_rgba(0,_0,_0,_0.05))];
+  @apply [--ui-tlc-shine:rgba(255,_255,_255,_0.82)];
+  @apply [--ui-tlc-ease:var(--aui-ease,_cubic-bezier(0.22,_1,_0.36,_1))];
+  @apply [--ui-tlc-h:32px];
+  @apply [--ui-tlc-font:13px];
+  @apply [--ui-tlc-lh:20px];
+  @apply [--ui-tlc-icon:16px];
+  @apply [display:inline-flex];
+  @apply [align-items:center];
+  @apply [gap:6px];
+  @apply [box-sizing:border-box];
+  @apply [height:var(--ui-tlc-h)];
+  @apply [padding:0_10px_0_8px];
+  @apply [border-radius:calc(var(--aui-radius,_7px)_+_1px)];
+  @apply [background:var(--ui-tlc-bg)];
+  @apply [box-shadow:var(--ui-tlc-shadow)];
+  @apply [color:var(--ui-tlc-text)];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:var(--ui-tlc-font)];
+  @apply [font-weight:500];
+  @apply [line-height:var(--ui-tlc-lh)];
+  @apply [letter-spacing:-0.003em];
+  @apply [max-width:100%];
+  @apply [vertical-align:middle];
+  @apply [-webkit-font-smoothing:antialiased];
+}
+.ui-tlc[data-size="sm"] {
+  @apply [--ui-tlc-h:26px];
+  @apply [--ui-tlc-font:12px];
+  @apply [--ui-tlc-lh:16px];
+  @apply [--ui-tlc-icon:14px];
+  @apply [gap:5px];
+  @apply [padding:0_8px_0_6px];
+  @apply [border-radius:calc(var(--aui-radius,_7px)_-_1px)];
+}
+.ui-tlc[data-variant="plain"] {
+  @apply [height:auto];
+  @apply [padding:0];
+  @apply [background:none];
+  @apply [box-shadow:none];
+}
+.ui-tlc__icon {
+  @apply [position:relative];
+  @apply [flex:none];
+  @apply [width:var(--ui-tlc-icon)];
+  @apply [height:var(--ui-tlc-icon)];
+}
+.ui-tlc__icon svg {
+  @apply [position:absolute];
+  @apply [inset:0];
+  @apply [width:100%];
+  @apply [height:100%];
+  @apply [overflow:visible];
+  @apply [transition:opacity_240ms_ease,_transform_420ms_var(--ui-tlc-ease)];
+}
+.ui-tlc__spinner line {
+  @apply [stroke:var(--ui-tlc-accent)];
+  @apply [stroke-width:1.1];
+  @apply [stroke-linecap:round];
+  @apply [opacity:0.2];
+  @apply [animation:ui-tlc-ray_800ms_linear_infinite];
+}
+.ui-tlc__check {
+  @apply [opacity:0];
+  @apply [transform:scale(0.6)];
+  @apply [fill:none];
+  @apply [stroke:var(--ui-tlc-accent)];
+  @apply [stroke-width:1.2];
+  @apply [stroke-linecap:round];
+  @apply [stroke-linejoin:round];
+}
+.ui-tlc__check path {
+  @apply [stroke-dasharray:1];
+  @apply [stroke-dashoffset:1];
+}
+.ui-tlc[data-done] .ui-tlc__spinner {
+  @apply [opacity:0];
+  @apply [transform:scale(0.6)_rotate(-45deg)];
+}
+.ui-tlc[data-done] .ui-tlc__check {
+  @apply [opacity:1];
+  @apply [transform:none];
+}
+.ui-tlc[data-done] .ui-tlc__check path {
+  @apply [animation:ui-tlc-draw_360ms_var(--ui-tlc-ease)_120ms_forwards];
+}
+.ui-tlc__text {
+  @apply [position:relative];
+  @apply [display:block];
+  @apply [min-width:0];
+  @apply [height:var(--ui-tlc-lh)];
+  @apply [overflow:hidden];
+  @apply [transition:width_460ms_var(--ui-tlc-ease)];
+}
+.ui-tlc__label {
+  @apply [position:absolute];
+  @apply [top:0];
+  @apply [left:0];
+  @apply [line-height:var(--ui-tlc-lh)];
+  @apply [white-space:nowrap];
+}
+.ui-tlc[data-cut] .ui-tlc__label {
+  @apply [max-width:100%];
+  @apply [overflow:hidden];
+  @apply [text-overflow:ellipsis];
+}
+.ui-tlc[data-done] .ui-tlc__label {
+  @apply [color:var(--ui-tlc-ink)];
+}
+.ui-tlc__label--in {
+  @apply [animation:ui-tlc-in_460ms_var(--ui-tlc-ease)_both];
+}
+.ui-tlc__label--out {
+  @apply [animation:ui-tlc-out_320ms_var(--ui-tlc-ease)_both];
+}
+.ui-tlc__shine::after {
+  @apply [content:attr(data-text)];
+  @apply [content:attr(data-text)_/_""];
+  @apply [position:absolute];
+  @apply [inset:0];
+  @apply [white-space:nowrap];
+  @apply [color:transparent];
+  @apply [background:linear-gradient(90deg,_transparent_38%,_var(--ui-tlc-shine)_50%,_transparent_62%)_100%_0_/_300%_100%_no-repeat];
+  @apply [-webkit-background-clip:text];
+  @apply [background-clip:text];
+  @apply [animation:ui-tlc-sweep_1.6s_linear_infinite];
+  @apply [pointer-events:none];
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-tlc *,
+  .ui-tlc *::after {
+    @apply [animation-duration:1ms]!;
+    @apply [animation-delay:0ms]!;
+    @apply [animation-iteration-count:1]!;
+    @apply [transition-duration:1ms]!;
+  }
+  .ui-tlc__spinner line { @apply [opacity:0.6]; }
+  .ui-tlc__shine::after { @apply [display:none]; }
+  .ui-tlc__check path { @apply [stroke-dashoffset:0]; }
+}
+:where(.dark, [data-theme="dark"]) .ui-tlc {
+  @apply [--ui-tlc-ink:var(--aui-ink,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-tlc-text:var(--aui-muted,_rgba(255,_255,_255,_0.62))];
+  @apply [--ui-tlc-accent:var(--aui-blue,_#4fb0fe)];
+  @apply [--ui-tlc-bg:var(--aui-surface,_#1c1c1e)];
+  @apply [--ui-tlc-shadow:var(--aui-shadow-card,_0_0_0_0.5px_rgba(255,_255,_255,_0.1),_0_1px_2px_rgba(0,_0,_0,_0.4))];
+  @apply [--ui-tlc-shine:#ffffff];
+}
+@theme static {
+
+@keyframes ui-tlc-ray {
+  0% { opacity: 1; }
+  100% { opacity: 0.2; }
+}
+@keyframes ui-tlc-in {
+  from { opacity: 0; transform: translateY(70%); filter: blur(3px); }
+  to { opacity: 1; transform: none; filter: none; }
+}
+@keyframes ui-tlc-out {
+  from { opacity: 1; transform: none; filter: none; }
+  to { opacity: 0; transform: translateY(-70%); filter: blur(3px); }
+}
+@keyframes ui-tlc-draw {
+  to { stroke-dashoffset: 0; }
+}
+@keyframes ui-tlc-sweep {
+  from { background-position: 100% 0; }
+  to { background-position: 0% 0; }
+}
+}
+[style*="--aui-tw-animation-delay:"] {
+  @apply [animation-delay:var(--aui-tw-animation-delay)]!;
+}
+[style*="--aui-tw-transition:"] {
+  @apply [transition:var(--aui-tw-transition)]!;
+}
+[style*="--aui-tw-width:"] {
+  @apply [width:var(--aui-tw-width)]!;
+}
+

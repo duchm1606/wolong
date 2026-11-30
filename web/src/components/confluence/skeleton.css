@@ -1,0 +1,50 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-sklc {
+  @apply [--ui-sklc-fill:rgba(0,_0,_0,_0.06)];
+  @apply [--ui-sklc-sheen:rgba(255,_255,_255,_0.7)];
+  @apply [--ui-sklc-speed:1.6s];
+  @apply [--ui-sklc-ease:var(--aui-ease,_cubic-bezier(0.22,_1,_0.36,_1))];
+
+  @apply [position:relative];
+  @apply [display:block];
+  @apply [flex:none];
+  @apply [box-sizing:border-box];
+  @apply [max-width:100%];
+  @apply [overflow:hidden];
+  @apply [border-radius:var(--aui-radius-sm,_6px)];
+  @apply [background:var(--ui-sklc-fill)];
+}
+.ui-sklc::after {
+  @apply [content:""];
+  @apply [position:absolute];
+  @apply [inset:0];
+  @apply [background:linear-gradient(90deg,_transparent,_var(--ui-sklc-sheen),_transparent)];
+  @apply [translate:-100%_0];
+  @apply [animation:ui-sklc-sweep_var(--ui-sklc-speed)_var(--ui-sklc-ease)_infinite];
+}
+.ui-sklc__line { @apply [display:flex]; @apply [align-items:center]; @apply [min-width:0]; @apply [max-width:100%]; }
+.ui-sklc-loading { @apply [--ui-sklc-delay:150ms]; @apply [animation:ui-sklc-in_300ms_ease_var(--ui-sklc-delay)_both]; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-sklc::after { @apply [display:none]; }
+}
+:where(.dark, [data-theme="dark"]) .ui-sklc {
+  @apply [--ui-sklc-fill:rgba(255,_255,_255,_0.09)];
+  @apply [--ui-sklc-sheen:rgba(255,_255,_255,_0.06)];
+}
+@theme static {
+@keyframes ui-sklc-sweep { 60%, 100% { translate: 100% 0; } }
+@keyframes ui-sklc-in { from { opacity: 0; } }
+}
+[style*="--aui-tw-border-radius:"] {
+  @apply [border-radius:var(--aui-tw-border-radius)]!;
+}
+[style*="--aui-tw-height:"] {
+  @apply [height:var(--aui-tw-height)]!;
+}
+[style*="--aui-tw-width:"] {
+  @apply [width:var(--aui-tw-width)]!;
+}
+

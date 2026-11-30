@@ -1,0 +1,21 @@
+@import "tailwindcss";
+@import "./theme.css";
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--wl-bg);
+  color: var(--aui-ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+  -webkit-font-smoothing: antialiased;
+}
+:focus-visible {
+  outline: 2px solid var(--aui-focus);
+  outline-offset: 2px;
+}

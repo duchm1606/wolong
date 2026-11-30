@@ -1,0 +1,287 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-buttonc {
+  @apply [--ui-btnc-title:var(--aui-ink,_#000)];
+  @apply [--ui-btnc-ink:var(--aui-ink,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-btnc-muted:var(--aui-muted,_rgba(0,_0,_0,_0.61))];
+  @apply [--ui-btnc-icon:var(--aui-muted,_rgba(0,_0,_0,_0.447))];
+  @apply [--ui-btnc-solid:var(--aui-primary,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-btnc-solid-hover:rgba(0,_0,_0,_0.8)];
+  @apply [--ui-btnc-on-solid:var(--aui-on-primary,_#fcfcfc)];
+  @apply [--ui-btnc-surface:var(--aui-surface,_#ffffff)];
+  @apply [--ui-btnc-shadow:0_0_0_0.5px_var(--aui-border,_rgba(0,_0,_0,_0.06)),_0_1px_1px_-1px_rgba(0,_0,_0,_0.1),_0_1px_2px_0_rgba(0,_0,_0,_0.05)];
+  @apply [--ui-btnc-shadow-hover:0_0_0_0.5px_var(--aui-border-strong,_rgba(0,_0,_0,_0.1)),_0_1px_1px_-1px_rgba(0,_0,_0,_0.12),_0_1px_3px_0_rgba(0,_0,_0,_0.07)];
+  @apply [--ui-btnc-wash:rgba(0,_0,_0,_0.03)];
+  @apply [--ui-btnc-danger:var(--aui-danger,_#c4320a)];
+  @apply [--ui-btnc-danger-bg:color-mix(in_srgb,_var(--aui-red,_#f04438)_8%,_transparent)];
+  @apply [--ui-btnc-danger-bg-hover:color-mix(in_srgb,_var(--aui-red,_#f04438)_12%,_transparent)];
+  @apply [--ui-btnc-shine:rgba(255,_255,_255,_0.82)];
+  @apply [--ui-btnc-shine-on-solid:#ffffff];
+  @apply [--ui-btnc-focus:var(--aui-focus,_rgba(0,_96,_226,_0.7))];
+  @apply [--ui-btnc-ease:cubic-bezier(0.22,_1,_0.36,_1)];
+  @apply [--ui-btnc-load:650ms];
+
+  @apply [--h:28px];
+  @apply [--px:10px];
+  @apply [--gap:6px];
+  @apply [--fs:13px];
+  @apply [--lh:20px];
+  @apply [--icon:16px];
+  @apply [--radius:var(--aui-radius,_6px)];
+
+  @apply [position:relative];
+  @apply [display:inline-flex];
+  @apply [align-items:center];
+  @apply [justify-content:center];
+  @apply [gap:var(--gap)];
+  @apply [box-sizing:border-box];
+  @apply [height:var(--h)];
+  @apply [padding:0_var(--px)];
+  @apply [margin:0];
+  @apply [border:0];
+  @apply [border-radius:var(--radius)];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:var(--fs)];
+  @apply [font-weight:500];
+  @apply [line-height:var(--lh)];
+  @apply [letter-spacing:0];
+  @apply [max-width:100%];
+  @apply [min-width:0];
+  @apply [white-space:nowrap];
+  @apply [text-decoration:none];
+  @apply [cursor:pointer];
+  @apply [user-select:none];
+  @apply [-webkit-tap-highlight-color:transparent];
+  @apply [-webkit-font-smoothing:antialiased];
+  @apply [transition:background-color_140ms_ease,_color_140ms_ease,_box-shadow_140ms_ease,_transform_160ms_var(--ui-btnc-ease),_opacity_140ms_ease];
+}
+.ui-buttonc[data-size="sm"] {
+  @apply [--h:24px];
+  @apply [--px:8px];
+  @apply [--gap:4px];
+  @apply [--fs:12px];
+  @apply [--lh:16px];
+  @apply [--icon:14px];
+  @apply [--radius:var(--aui-radius,_6px)];
+}
+.ui-buttonc[data-size="lg"] {
+  @apply [--h:32px];
+  @apply [--px:12px];
+  @apply [--gap:6px];
+  @apply [--fs:13px];
+  @apply [--icon:16px];
+  @apply [--radius:var(--aui-radius,_6px)];
+}
+@media (pointer: coarse) {
+  .ui-buttonc[data-size="sm"] { @apply [--h:32px]; }
+  .ui-buttonc[data-size="md"] { @apply [--h:34px]; }
+  .ui-buttonc[data-size="lg"] { @apply [--h:36px]; }
+}
+.ui-buttonc[data-icon-left] {
+  @apply [padding-left:calc(var(--px)_-_2px)];
+}
+.ui-buttonc[data-icon-right] {
+  @apply [padding-right:calc(var(--px)_-_2px)];
+}
+.ui-buttonc[data-icon-only] {
+  @apply [width:var(--h)];
+  @apply [padding:0];
+}
+.ui-buttonc[data-variant="primary"] {
+  @apply [background:var(--ui-btnc-solid)];
+  @apply [color:var(--ui-btnc-on-solid)];
+}
+.ui-buttonc[data-variant="primary"]:hover:not(:disabled) {
+  @apply [background:var(--ui-btnc-solid-hover)];
+}
+.ui-buttonc[data-variant="secondary"] {
+  @apply [background:var(--ui-btnc-surface)];
+  @apply [color:var(--ui-btnc-title)];
+  @apply [box-shadow:var(--ui-btnc-shadow)];
+}
+.ui-buttonc[data-variant="secondary"] .ui-buttonc__icon {
+  @apply [color:var(--ui-btnc-icon)];
+}
+.ui-buttonc[data-variant="secondary"]:hover:not(:disabled) {
+  @apply [box-shadow:var(--ui-btnc-shadow-hover)];
+}
+.ui-buttonc[data-variant="ghost"] {
+  @apply [background:transparent];
+  @apply [color:var(--ui-btnc-muted)];
+}
+.ui-buttonc[data-variant="ghost"] .ui-buttonc__icon {
+  @apply [color:var(--ui-btnc-icon)];
+}
+.ui-buttonc[data-variant="ghost"]:hover:not(:disabled) {
+  @apply [background:var(--ui-btnc-wash)];
+  @apply [color:var(--ui-btnc-ink)];
+}
+.ui-buttonc[data-variant="ghost"]:hover:not(:disabled) .ui-buttonc__icon {
+  @apply [color:var(--ui-btnc-ink)];
+}
+.ui-buttonc[data-variant="destructive"] {
+  @apply [background:var(--ui-btnc-danger-bg)];
+  @apply [color:var(--ui-btnc-danger)];
+}
+.ui-buttonc[data-variant="destructive"]:hover:not(:disabled) {
+  @apply [background:var(--ui-btnc-danger-bg-hover)];
+}
+
+.ui-buttonc .ui-buttonc__icon {
+  @apply [transition:color_140ms_ease];
+}
+.ui-buttonc:active:not(:disabled):not([data-loading]) {
+  @apply [transform:scale(0.97)];
+}
+.ui-buttonc:focus-visible {
+  @apply [outline:2px_solid_var(--ui-btnc-focus)];
+  @apply [outline-offset:2px];
+}
+.ui-buttonc:disabled {
+  @apply [opacity:0.4];
+  @apply [cursor:default];
+}
+.ui-buttonc[data-loading] {
+  @apply [cursor:default];
+}
+
+.ui-buttonc__icon {
+  @apply [display:grid];
+  @apply [place-items:center];
+  @apply [flex:none];
+  @apply [width:var(--icon)];
+  @apply [height:var(--icon)];
+}
+.ui-buttonc__icon {
+  @apply [overflow:hidden];
+}
+.ui-buttonc__icon > svg,
+.ui-buttonc__icon > img {
+  @apply [display:block];
+  @apply [width:100%];
+  @apply [height:100%];
+}
+.ui-buttonc__icon > img {
+  @apply [object-fit:contain];
+}
+.ui-buttonc {
+  @apply [overflow:clip];
+}
+.ui-buttonc[data-ready] .ui-buttonc__label {
+  @apply [animation:ui-buttonc-label-in_480ms_cubic-bezier(0.25,_1,_0.5,_1)_both];
+}
+.ui-buttonc[data-ready] .ui-buttonc__icon {
+  @apply [animation:ui-buttonc-icon-in_520ms_cubic-bezier(0.25,_1,_0.5,_1)_both];
+}
+.ui-buttonc__label {
+  @apply [position:relative];
+  @apply [min-width:0];
+  @apply [overflow:hidden];
+  @apply [text-overflow:ellipsis];
+}
+.ui-buttonc__label::after {
+  @apply [content:attr(data-text)];
+  @apply [content:attr(data-text)_/_""];
+  @apply [position:absolute];
+  @apply [inset:0];
+  @apply [white-space:nowrap];
+  @apply [color:transparent];
+  @apply [background:linear-gradient(90deg,_transparent_38%,_var(--ui-btnc-shine)_50%,_transparent_62%)_100%_0_/_300%_100%_no-repeat];
+  @apply [-webkit-background-clip:text];
+  @apply [background-clip:text];
+  @apply [opacity:0];
+  @apply [pointer-events:none];
+}
+.ui-buttonc[data-variant="primary"] .ui-buttonc__label::after {
+  @apply [--ui-btnc-shine:var(--ui-btnc-shine-on-solid)];
+}
+.ui-buttonc[data-loading] .ui-buttonc__label {
+  @apply [color:color-mix(in_srgb,_currentColor_50%,_transparent)];
+}
+.ui-buttonc[data-loading] .ui-buttonc__label::after {
+  @apply [opacity:1];
+  @apply [animation:ui-buttonc-sweep_calc(var(--ui-btnc-load)_*_1.6)_linear_infinite];
+}
+.ui-buttonc__spinner {
+  @apply [animation:ui-buttonc-spin_900ms_linear_infinite];
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-buttonc[data-ready] .ui-buttonc__label,
+  .ui-buttonc[data-ready] .ui-buttonc__icon {
+    @apply [animation:none];
+  }
+  .ui-buttonc {
+    @apply [transition-duration:1ms];
+  }
+  .ui-buttonc[data-loading] .ui-buttonc__label::after {
+    @apply [animation:none];
+    @apply [opacity:0];
+  }
+}
+:where(.dark, [data-theme="dark"]) .ui-buttonc {
+  /* primary inverts: a light chip with dark text */
+  @apply [--ui-btnc-solid:var(--aui-primary,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-btnc-solid-hover:rgba(255,_255,_255,_0.82)];
+  @apply [--ui-btnc-on-solid:var(--aui-on-primary,_#161618)];
+  @apply [--ui-btnc-shine-on-solid:#ffffff];
+
+  @apply [--ui-btnc-title:var(--aui-ink,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-btnc-ink:var(--aui-ink,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-btnc-muted:var(--aui-muted,_rgba(255,_255,_255,_0.62))];
+  @apply [--ui-btnc-icon:var(--aui-muted,_rgba(255,_255,_255,_0.5))];
+  @apply [--ui-btnc-surface:var(--aui-surface,_#1c1c1e)];
+  @apply [--ui-btnc-shadow:0_0_0_0.5px_var(--aui-border,_rgba(255,_255,_255,_0.1)),_0_1px_2px_0_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-btnc-shadow-hover:0_0_0_0.5px_var(--aui-border-strong,_rgba(255,_255,_255,_0.16)),_0_1px_2px_0_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-btnc-wash:rgba(255,_255,_255,_0.06)];
+  @apply [--ui-btnc-danger:var(--aui-danger,_#ff8a7a)];
+  @apply [--ui-btnc-danger-bg:color-mix(in_srgb,_var(--aui-red,_#ff6b5f)_14%,_transparent)];
+  @apply [--ui-btnc-danger-bg-hover:color-mix(in_srgb,_var(--aui-red,_#ff6b5f)_20%,_transparent)];
+  @apply [--ui-btnc-shine:#ffffff];
+  @apply [--ui-btnc-focus:var(--aui-focus,_rgba(77,_141,_255,_0.8))];
+}
+
+/* Hover of the primary button follows its fill – also a brand color from --aui-primary. Browsers without
+   color-mix() (Safari before 16.2) keep the fixed hover above */
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+  .ui-buttonc {
+    @apply [--ui-btnc-solid-hover:color-mix(in_srgb,_var(--ui-btnc-solid)_91%,_transparent)];
+  }
+}
+@theme static {
+
+@keyframes ui-buttonc-label-in {
+  from {
+    opacity: 0;
+    filter: blur(3px);
+    transform: translateY(25%);
+  }
+}
+@keyframes ui-buttonc-icon-in {
+  from {
+    opacity: 0;
+    filter: blur(2px);
+    transform: scale(0.7);
+  }
+}
+
+@keyframes ui-buttonc-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@keyframes ui-buttonc-sweep {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+}
+[style*="--aui-tw-visibility:"] {
+  @apply [visibility:var(--aui-tw-visibility)]!;
+}
+

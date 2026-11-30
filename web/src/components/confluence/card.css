@@ -1,0 +1,100 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-crdc {
+  @apply [--ui-crdc-surface:var(--aui-surface,_#ffffff)];
+  @apply [--ui-crdc-strong:var(--aui-ink,_#000000)];
+  @apply [--ui-crdc-ink:var(--aui-ink,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-crdc-muted:var(--aui-muted,_rgba(0,_0,_0,_0.61))];
+  @apply [--ui-crdc-shadow:var(--aui-shadow-card,_0_0_0_0.5px_var(--aui-border,_rgba(0,_0,_0,_0.06)),_0_1px_1px_-1px_rgba(0,_0,_0,_0.1),_0_1px_2px_0_rgba(0,_0,_0,_0.05))];
+  @apply [--ui-crdc-shadow-hover:0_0_0_0.5px_var(--aui-border-strong,_rgba(0,_0,_0,_0.1)),_0_2px_6px_-1px_rgba(0,_0,_0,_0.08),_0_1px_2px_0_rgba(0,_0,_0,_0.05)];
+  @apply [--ui-crdc-selected:color-mix(in_srgb,_var(--ui-crdc-ink)_3.5%,_var(--ui-crdc-surface))];
+  @apply [--ui-crdc-shadow-selected:0_0_0_0.5px_var(--aui-border-strong,_rgba(0,_0,_0,_0.14)),_0_1px_2px_0_rgba(0,_0,_0,_0.05)];
+  @apply [--ui-crdc-focus:var(--aui-focus,_rgba(0,_96,_226,_0.7))];
+  @apply [--ui-crdc-radius:var(--aui-radius-lg,_10px)];
+  @apply [--ui-crdc-pad:16px];
+
+  @apply [position:relative];
+  @apply [display:flex];
+  @apply [flex-direction:column];
+  @apply [gap:12px];
+  @apply [box-sizing:border-box];
+  @apply [min-width:0];
+  @apply [margin:0];
+  @apply [padding:var(--ui-crdc-pad)];
+  @apply [border-radius:var(--ui-crdc-radius)];
+  @apply [background:var(--ui-crdc-surface)];
+  @apply [box-shadow:var(--ui-crdc-shadow)];
+  @apply [color:var(--ui-crdc-ink)];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:13px];
+  @apply [line-height:20px];
+  @apply [text-align:start];
+  @apply [list-style:none];
+  @apply [-webkit-font-smoothing:antialiased];
+  @apply [transition:box-shadow_160ms_ease,_background-color_160ms_ease];
+}
+.ui-crdc *, .ui-crdc *::before, .ui-crdc *::after { @apply [box-sizing:border-box]; }
+.ui-crdc__head { @apply [display:flex]; @apply [align-items:flex-start]; @apply [gap:12px]; @apply [min-width:0]; }
+.ui-crdc__icon { @apply [display:flex]; @apply [flex:none]; @apply [align-items:center]; @apply [justify-content:center]; @apply [min-width:20px]; @apply [min-height:20px]; @apply [color:var(--ui-crdc-muted)]; }
+.ui-crdc__icon > svg { @apply [display:block]; @apply [width:16px]; @apply [height:16px]; }
+.ui-crdc__titles { @apply [display:grid]; @apply [flex:1]; @apply [gap:2px]; @apply [min-width:0]; }
+.ui-crdc__title { @apply [margin:0]; @apply [font-size:13px]; @apply [line-height:20px]; @apply [font-weight:500]; @apply [letter-spacing:0]; @apply [color:var(--ui-crdc-strong)]; @apply [overflow-wrap:anywhere]; }
+.ui-crdc__desc { @apply [margin:0]; @apply [font-size:13px]; @apply [line-height:20px]; @apply [color:var(--ui-crdc-muted)]; @apply [overflow-wrap:anywhere]; }
+.ui-crdc__action { @apply [display:flex]; @apply [flex:none]; @apply [align-items:center]; @apply [gap:4px]; @apply [height:20px]; }
+.ui-crdc__body { @apply [min-width:0]; @apply [overflow-wrap:anywhere]; }
+.ui-crdc__foot { @apply [display:flex]; @apply [flex-wrap:wrap]; @apply [align-items:center]; @apply [gap:8px]; @apply [min-width:0]; @apply [min-height:28px]; @apply [font-size:12px]; @apply [line-height:16px]; @apply [color:var(--ui-crdc-muted)]; }
+.ui-crdc[data-interactive] { @apply [cursor:pointer]; }
+.ui-crdc[data-interactive]:hover { @apply [box-shadow:var(--ui-crdc-shadow-hover)]; }
+.ui-crdc[data-interactive] .ui-crdc__title :is(a, button) {
+  @apply [margin:0];
+  @apply [padding:0];
+  @apply [border:0];
+  @apply [background:none];
+  @apply [font:inherit];
+  @apply [color:inherit];
+  @apply [text-align:inherit];
+  @apply [text-decoration:none];
+  @apply [cursor:pointer];
+  @apply [-webkit-tap-highlight-color:transparent];
+}
+.ui-crdc[data-interactive] .ui-crdc__title :is(a, button)::after {
+  @apply [content:""];
+  @apply [position:absolute];
+  @apply [inset:0];
+  @apply [z-index:0];
+  @apply [border-radius:var(--ui-crdc-radius)];
+}
+.ui-crdc[data-interactive] :is(a, button, input, select, textarea, label, summary, [tabindex]):not(.ui-crdc__title *) {
+  @apply [position:relative];
+  @apply [z-index:1];
+}
+.ui-crdc[data-interactive] .ui-crdc__title :is(a, button):focus-visible { @apply [outline:none]; }
+.ui-crdc[data-interactive] .ui-crdc__title :is(a, button):focus-visible::after {
+  @apply [outline:2px_solid_var(--ui-crdc-focus)];
+  @apply [outline-offset:2px];
+}
+.ui-crdc[data-selected] { @apply [background:var(--ui-crdc-selected)]; @apply [box-shadow:var(--ui-crdc-shadow-selected)]; }
+.ui-crdc[data-selected][data-interactive]:hover { @apply [box-shadow:var(--ui-crdc-shadow-selected)]; }
+@media (hover: none) {
+  .ui-crdc[data-interactive]:hover:not([data-selected]) { @apply [box-shadow:var(--ui-crdc-shadow)]; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-crdc { @apply [transition:none]; }
+}
+@media (forced-colors: active) {
+  .ui-crdc { @apply [border:1px_solid_CanvasText]; }
+  .ui-crdc[data-selected] { @apply [border:2px_solid_Highlight]; }
+}
+:where(.dark, [data-theme="dark"]) .ui-crdc {
+  @apply [--ui-crdc-surface:var(--aui-surface,_#1b1b1e)];
+  @apply [--ui-crdc-strong:var(--aui-ink,_#ffffff)];
+  @apply [--ui-crdc-ink:var(--aui-ink,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-crdc-muted:var(--aui-muted,_rgba(255,_255,_255,_0.62))];
+  @apply [--ui-crdc-shadow:var(--aui-shadow-card,_0_0_0_0.5px_var(--aui-border,_rgba(255,_255,_255,_0.1)),_0_1px_2px_rgba(0,_0,_0,_0.4))];
+  @apply [--ui-crdc-shadow-hover:0_0_0_0.5px_var(--aui-border-strong,_rgba(255,_255,_255,_0.16)),_0_2px_6px_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-crdc-selected:color-mix(in_srgb,_var(--ui-crdc-ink)_6%,_var(--ui-crdc-surface))];
+  @apply [--ui-crdc-shadow-selected:0_0_0_0.5px_var(--aui-border-strong,_rgba(255,_255,_255,_0.2)),_0_1px_2px_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-crdc-focus:var(--aui-focus,_rgba(77,_141,_255,_0.8))];
+}
+

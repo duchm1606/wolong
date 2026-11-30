@@ -1,0 +1,82 @@
+/*
+ * Wolong Operator UI theme. Defines the `--aui-*` design tokens consumed by the
+ * vendored Confluence UI components (MIT, see components/confluence/NOTICE.md)
+ * for light and dark, and maps them to Tailwind v4 colors.
+ * Dark applies with `.dark` or `[data-theme="dark"]` on <html>, which is what
+ * the vendored component stylesheets key off. The dark selector must out-rank
+ * `:root` (a :where() selector would lose to it).
+ */
+:root {
+  color-scheme: light;
+  --wl-bg: #f5f5f6;
+  --aui-surface: #ffffff;
+  --aui-ink: rgba(0, 0, 0, 0.88);
+  --aui-muted: rgba(0, 0, 0, 0.61);
+  --aui-placeholder: rgba(0, 0, 0, 0.38);
+  --aui-border: rgba(0, 0, 0, 0.08);
+  --aui-border-strong: rgba(0, 0, 0, 0.16);
+  --aui-subtle: rgba(0, 0, 0, 0.05);
+  --aui-focus: rgba(0, 96, 226, 0.7);
+  --aui-primary: rgba(0, 0, 0, 0.88);
+  --aui-on-primary: #fcfcfc;
+  --aui-overlay: #ffffff;
+  --aui-info: #006dcb;
+  --aui-info-soft: #008ff519;
+  --aui-success: #007d2e;
+  --aui-success-soft: #00a43319;
+  --aui-warning: #9a5200;
+  --aui-warning-soft: #ff9c0029;
+  --aui-danger: #c4320a;
+  --aui-danger-soft: #f52b0018;
+  --aui-red: #f04438;
+  --aui-blue: #4fb0fe;
+  --aui-purple: #a651f0;
+}
+
+:root.dark,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --wl-bg: #0f0f11;
+  --aui-surface: #1b1b1e;
+  --aui-ink: rgba(255, 255, 255, 0.92);
+  --aui-muted: rgba(255, 255, 255, 0.62);
+  --aui-placeholder: rgba(255, 255, 255, 0.34);
+  --aui-border: rgba(255, 255, 255, 0.1);
+  --aui-border-strong: rgba(255, 255, 255, 0.2);
+  --aui-subtle: rgba(255, 255, 255, 0.07);
+  --aui-focus: rgba(77, 141, 255, 0.8);
+  --aui-primary: rgba(255, 255, 255, 0.9);
+  --aui-on-primary: #161618;
+  --aui-overlay: #232327;
+  --aui-info: #70b8ff;
+  --aui-info-soft: #0077ff3a;
+  --aui-success: #5fd48a;
+  --aui-success-soft: #00a4333a;
+  --aui-warning: #ffb454;
+  --aui-warning-soft: #ff9c0033;
+  --aui-danger: #ff8a7a;
+  --aui-danger-soft: #ff35232b;
+  --aui-red: #ff6b5f;
+  --aui-blue: #4fb0fe;
+  --aui-purple: #b98af0;
+}
+
+@theme inline {
+  --color-page: var(--wl-bg);
+  --color-surface: var(--aui-surface);
+  --color-ink: var(--aui-ink);
+  --color-muted: var(--aui-muted);
+  --color-line: var(--aui-border);
+  --color-line-strong: var(--aui-border-strong);
+  --color-subtle: var(--aui-subtle);
+  --color-info: var(--aui-info);
+  --color-info-soft: var(--aui-info-soft);
+  --color-success: var(--aui-success);
+  --color-success-soft: var(--aui-success-soft);
+  --color-warning: var(--aui-warning);
+  --color-warning-soft: var(--aui-warning-soft);
+  --color-danger: var(--aui-danger);
+  --color-danger-soft: var(--aui-danger-soft);
+  --font-sans: "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}

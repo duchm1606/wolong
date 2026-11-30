@@ -1,0 +1,149 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+@property --ui-sac-y-start { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --ui-sac-y-end { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --ui-sac-x-start { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --ui-sac-x-end { syntax: "<length>"; inherits: true; initial-value: 0px; }
+.ui-sac {
+  @apply [--ui-sac-thumb:rgba(0,_0,_0,_0.2)];
+  @apply [--ui-sac-thumb-hover:rgba(0,_0,_0,_0.34)];
+  @apply [--ui-sac-thumb-active:rgba(0,_0,_0,_0.45)];
+  @apply [--ui-sac-size:5px];
+  @apply [--ui-sac-size-hover:7px];
+  @apply [--ui-sac-inset:2px];
+  @apply [--ui-sac-fade:24px];
+  @apply [--ui-sac-focus:var(--aui-focus,_rgba(0,_96,_226,_0.7))];
+  @apply [--ui-sac-ease:var(--aui-ease,_cubic-bezier(0.22,_1,_0.36,_1))];
+
+  /* A column, so a height or max-height on the box is what the viewport fills */
+  @apply [position:relative];
+  @apply [display:flex];
+  @apply [flex-direction:column];
+  @apply [box-sizing:border-box];
+  @apply [min-width:0];
+  @apply [min-height:0];
+  @apply [overflow:hidden];
+}
+.ui-sac *, .ui-sac *::before, .ui-sac *::after { @apply [box-sizing:border-box]; }
+
+/* The element that scrolls: the browser's own scrolling, its bar hidden – ours is drawn on top */
+.ui-sac__viewport {
+  @apply [flex:1_1_auto];
+  @apply [min-width:0];
+  @apply [min-height:0];
+  @apply [border-radius:inherit];
+  @apply [overflow:hidden];
+  @apply [overscroll-behavior:contain];
+  @apply [scrollbar-width:none];
+  @apply [-webkit-overflow-scrolling:touch];
+}
+.ui-sac__viewport::-webkit-scrollbar { @apply [display:none]; }
+.ui-sac[data-orientation="vertical"] > .ui-sac__viewport { @apply [overflow-y:auto]; }
+.ui-sac[data-orientation="horizontal"] > .ui-sac__viewport { @apply [overflow-x:auto]; }
+.ui-sac[data-orientation="both"] > .ui-sac__viewport { @apply [overflow:auto]; }
+.ui-sac__viewport:focus { @apply [outline:none]; }
+/* Inside the box, so no card edge or overflow cuts it */
+.ui-sac__viewport:focus-visible { @apply [outline:2px_solid_var(--ui-sac-focus)]; @apply [outline-offset:-2px]; }
+
+/* Sideways the content keeps its natural width, so a wide row really overflows; text still wraps at the box */
+.ui-sac:not([data-orientation="vertical"]) .ui-sac__content { @apply [min-width:fit-content]; }
+
+/* Soft fades where there is more – a mask, so it works on any background */
+.ui-sac[data-fade][data-scroll-y] > .ui-sac__viewport {
+  @apply [-webkit-mask-image:linear-gradient(to_bottom,_transparent,_#000_var(--ui-sac-y-start),_#000_calc(100%_-_var(--ui-sac-y-end)),_transparent)];
+  @apply [mask-image:linear-gradient(to_bottom,_transparent,_#000_var(--ui-sac-y-start),_#000_calc(100%_-_var(--ui-sac-y-end)),_transparent)];
+}
+.ui-sac[data-fade][data-scroll-x]:not([data-scroll-y]) > .ui-sac__viewport {
+  @apply [-webkit-mask-image:linear-gradient(to_right,_transparent,_#000_var(--ui-sac-x-start),_#000_calc(100%_-_var(--ui-sac-x-end)),_transparent)];
+  @apply [mask-image:linear-gradient(to_right,_transparent,_#000_var(--ui-sac-x-start),_#000_calc(100%_-_var(--ui-sac-x-end)),_transparent)];
+}
+.ui-sac[data-fade][dir="rtl"][data-scroll-x]:not([data-scroll-y]) > .ui-sac__viewport,
+[dir="rtl"] .ui-sac[data-fade][data-scroll-x]:not([data-scroll-y]) > .ui-sac__viewport {
+  @apply [-webkit-mask-image:linear-gradient(to_left,_transparent,_#000_var(--ui-sac-x-start),_#000_calc(100%_-_var(--ui-sac-x-end)),_transparent)];
+  @apply [mask-image:linear-gradient(to_left,_transparent,_#000_var(--ui-sac-x-start),_#000_calc(100%_-_var(--ui-sac-x-end)),_transparent)];
+}
+.ui-sac[data-fade] {
+  @apply [transition:--ui-sac-y-start_160ms_ease,_--ui-sac-y-end_160ms_ease,_--ui-sac-x-start_160ms_ease,_--ui-sac-x-end_160ms_ease];
+}
+
+/* The bar: a 10px strip over the content's edge, the thumb in it – hidden until there is something to scroll */
+.ui-sac__bar {
+  @apply [position:absolute];
+  @apply [z-index:1];
+  @apply [display:none];
+  @apply [opacity:0];
+  @apply [touch-action:none];
+  @apply [user-select:none];
+  @apply [transition:opacity_280ms_var(--ui-sac-ease)];
+}
+.ui-sac__bar[data-axis="y"] { @apply [top:var(--ui-sac-inset)]; @apply [bottom:var(--ui-sac-inset)]; @apply [inset-inline-end:0]; @apply [width:10px]; }
+.ui-sac__bar[data-axis="x"] { @apply [left:var(--ui-sac-inset)]; @apply [right:var(--ui-sac-inset)]; @apply [bottom:0]; @apply [height:10px]; }
+/* Both bars: each stops short of the corner the other one runs into */
+.ui-sac[data-scroll-y][data-scroll-x] > .ui-sac__bar[data-axis="y"] { @apply [bottom:10px]; }
+.ui-sac[data-scroll-y][data-scroll-x] > .ui-sac__bar[data-axis="x"] { @apply [inset-inline-end:10px]; }
+.ui-sac[data-scroll-y] > .ui-sac__bar[data-axis="y"], .ui-sac[data-scroll-x] > .ui-sac__bar[data-axis="x"] { @apply [display:block]; }
+
+.ui-sac__thumb {
+  @apply [position:absolute];
+  @apply [border-radius:999px];
+  @apply [background:var(--ui-sac-thumb)];
+  @apply [cursor:default];
+  @apply [transition:background-color_150ms_ease,_width_150ms_var(--ui-sac-ease),_height_150ms_var(--ui-sac-ease)];
+  @apply [will-change:transform];
+}
+/* A wider, invisible grab area around the thin thumb */
+.ui-sac__thumb::before { @apply [content:""]; @apply [position:absolute]; @apply [inset:-4px]; }
+.ui-sac__bar[data-axis="y"] > .ui-sac__thumb { @apply [top:0]; @apply [inset-inline-end:var(--ui-sac-inset)]; @apply [width:var(--ui-sac-size)]; }
+.ui-sac__bar[data-axis="x"] > .ui-sac__thumb { @apply [inset-inline-start:0]; @apply [bottom:var(--ui-sac-inset)]; @apply [height:var(--ui-sac-size)]; }
+.ui-sac__bar[data-axis="y"]:hover > .ui-sac__thumb, .ui-sac[data-dragging] > .ui-sac__bar[data-axis="y"] > .ui-sac__thumb { @apply [width:var(--ui-sac-size-hover)]; }
+.ui-sac__bar[data-axis="x"]:hover > .ui-sac__thumb, .ui-sac[data-dragging] > .ui-sac__bar[data-axis="x"] > .ui-sac__thumb { @apply [height:var(--ui-sac-size-hover)]; }
+.ui-sac__bar:hover > .ui-sac__thumb { @apply [background:var(--ui-sac-thumb-hover)]; }
+.ui-sac[data-dragging] .ui-sac__thumb { @apply [background:var(--ui-sac-thumb-active)]; }
+.ui-sac[data-dragging] { @apply [user-select:none]; }
+
+/* When it shows: hover – while the pointer is over the box or it scrolls · scroll – only while it scrolls · always */
+.ui-sac[data-type="always"] > .ui-sac__bar,
+.ui-sac[data-scrolling] > .ui-sac__bar,
+.ui-sac[data-dragging] > .ui-sac__bar { @apply [opacity:1]; @apply [transition-duration:120ms]; }
+@media (hover: hover) {
+  .ui-sac[data-type="hover"]:hover > .ui-sac__bar { @apply [opacity:1]; @apply [transition-duration:120ms]; }
+}
+/* Faded out it lets the pointer through to the content under it */
+.ui-sac > .ui-sac__bar { @apply [pointer-events:none]; }
+.ui-sac:is([data-type="always"], [data-scrolling], [data-dragging]) > .ui-sac__bar { @apply [pointer-events:auto]; }
+@media (hover: hover) {
+  .ui-sac[data-type="hover"]:hover > .ui-sac__bar { @apply [pointer-events:auto]; }
+}
+
+/* Touch screens: the finger scrolls the content – the bar only shows where you are, a little thicker */
+@media (pointer: coarse) {
+  .ui-sac { @apply [--ui-sac-size:4px]; @apply [--ui-sac-size-hover:4px]; }
+  .ui-sac > .ui-sac__bar { @apply [pointer-events:none]; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-sac__bar, .ui-sac__thumb, .ui-sac[data-fade] { @apply [transition-duration:1ms]!; }
+}
+
+/* Windows high contrast: the thumb keeps a system color */
+@media (forced-colors: active) {
+  .ui-sac__thumb { @apply [background:CanvasText]; }
+}
+
+/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-sac {
+  @apply [--ui-sac-thumb:rgba(255,_255,_255,_0.2)];
+  @apply [--ui-sac-thumb-hover:rgba(255,_255,_255,_0.34)];
+  @apply [--ui-sac-thumb-active:rgba(255,_255,_255,_0.46)];
+  @apply [--ui-sac-focus:var(--aui-focus,_rgba(77,_141,_255,_0.8))];
+}
+[style*="--aui-tw-height:"] {
+ @apply [height:var(--aui-tw-height)]!; }
+[style*="--aui-tw-max-height:"] {
+ @apply [max-height:var(--aui-tw-max-height)]!; }
+[style*="--aui-tw-transform:"] {
+ @apply [transform:var(--aui-tw-transform)]!; }
+[style*="--aui-tw-width:"] {
+ @apply [width:var(--aui-tw-width)]!; }
+

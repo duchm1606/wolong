@@ -1,0 +1,238 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+@property --ui-segc-min { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --ui-segc-fade-l { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-segc-fade-r { syntax: "<length>"; inherits: false; initial-value: 0px; }
+
+.ui-segc {
+  @apply [--ui-segc-ink:var(--aui-ink,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-segc-text:var(--aui-muted,_rgba(0,_0,_0,_0.61))];
+  @apply [--ui-segc-hover-text:rgba(0,_0,_0,_0.75)];
+  @apply [--ui-segc-line:var(--aui-border,_rgba(0,_0,_0,_0.06))];
+  @apply [--ui-segc-wash:var(--aui-subtle,_rgba(0,_0,_0,_0.03))];
+  @apply [--ui-segc-fill:rgba(0,_0,_0,_0.06)];
+  @apply [--ui-segc-track:var(--aui-subtle,_rgba(0,_0,_0,_0.04))];
+  @apply [--ui-segc-card:var(--aui-surface,_#ffffff)];
+  @apply [--ui-segc-card-shadow:0_0_0_0.5px_rgba(0,_0,_0,_0.06),_0_1px_1px_-1px_rgba(0,_0,_0,_0.1),_0_1px_2px_0_rgba(0,_0,_0,_0.05)];
+  @apply [--ui-segc-accent:rgba(0,_96,_226,_0.765)];
+  @apply [--ui-segc-accent-soft:rgba(0,_96,_226,_0.08)];
+  @apply [--ui-segc-focus:var(--aui-focus,_rgba(0,_96,_226,_0.7))];
+  @apply [--ui-segc-ease:cubic-bezier(0.25,_0.9,_0.3,_1)];
+  /* Size: md – 28px chips, 4px 10px */
+  @apply [--ui-segc-h:28px];
+  @apply [--ui-segc-px:10px];
+  @apply [--ui-segc-fs:13px];
+  @apply [--ui-segc-lh:20px];
+  @apply [--ui-segc-icon:16px];
+  @apply [--ui-segc-gap:8px];
+  @apply [--ui-segc-pad:2px];
+  @apply [--ui-segc-ring:4px];
+  @apply [box-sizing:border-box];
+  @apply [display:inline-flex];
+  @apply [max-width:100%];
+  @apply [min-width:0];
+  @apply [vertical-align:middle];
+  @apply [border-radius:calc(var(--aui-radius,_7px)_+_1px)];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:var(--ui-segc-fs)];
+  @apply [font-weight:500];
+  @apply [line-height:var(--ui-segc-lh)];
+  @apply [color:var(--ui-segc-text)];
+  @apply [-webkit-font-smoothing:antialiased];
+}
+.ui-segc[data-size="sm"] { @apply [--ui-segc-h:24px]; @apply [--ui-segc-px:8px]; @apply [--ui-segc-fs:12px]; @apply [--ui-segc-lh:16px]; @apply [--ui-segc-icon:14px]; @apply [--ui-segc-gap:6px]; }
+.ui-segc[data-size="lg"] { @apply [--ui-segc-h:32px]; @apply [--ui-segc-px:12px]; @apply [--ui-segc-icon:16px]; @apply [--ui-segc-gap:8px]; }
+.ui-segc[data-full] { @apply [display:flex]; @apply [width:100%]; }
+.ui-segc[data-disabled] { @apply [opacity:0.5]; @apply [pointer-events:none]; }
+.ui-segc *, .ui-segc *::before, .ui-segc *::after { @apply [box-sizing:border-box]; }
+:where(.ui-segc) button { @apply [margin:0]; @apply [padding:0]; @apply [border:0]; @apply [background:none]; @apply [font:inherit]; @apply [color:inherit]; @apply [cursor:pointer]; }
+:where(.ui-segc) svg { @apply [display:block]; @apply [flex:none]; }
+
+/* Scrolls sideways only when it doesn't fit; the padding keeps focus rings from being cut off */
+.ui-segc__scroller {
+  @apply [position:relative];
+  @apply [flex:1];
+  @apply [min-width:0];
+  @apply [overflow-x:auto];
+  @apply [overflow-y:hidden];
+  @apply [padding:var(--ui-segc-pad)];
+  @apply [border-radius:inherit];
+  @apply [overscroll-behavior-x:contain];
+  @apply [scrollbar-width:none];
+  @apply [-webkit-mask-image:linear-gradient(to_right,_transparent,_#000_var(--ui-segc-fade-l),_#000_calc(100%_-_var(--ui-segc-fade-r)),_transparent)];
+  @apply [mask-image:linear-gradient(to_right,_transparent,_#000_var(--ui-segc-fade-l),_#000_calc(100%_-_var(--ui-segc-fade-r)),_transparent)];
+  @apply [transition:--ui-segc-fade-l_160ms_ease,_--ui-segc-fade-r_160ms_ease];
+}
+.ui-segc__scroller::-webkit-scrollbar { @apply [display:none]; }
+
+.ui-segc__track {
+  @apply [position:relative];
+  @apply [display:flex];
+  @apply [width:max-content];
+  @apply [min-width:100%];
+  /* Horizontal drags move the indicator; vertical ones still scroll the page */
+  @apply [touch-action:pan-y];
+  @apply [-webkit-user-select:none];
+  @apply [user-select:none];
+  @apply [-webkit-tap-highlight-color:transparent];
+}
+/* When it scrolls, swipes scroll it instead of dragging the indicator */
+.ui-segc[data-overflow] .ui-segc__track { @apply [touch-action:pan-x_pan-y]; }
+/* Equal segments, each as wide as the widest one needs */
+.ui-segc[data-full] .ui-segc__track { @apply [display:grid]; @apply [grid-auto-flow:column]; @apply [grid-auto-columns:minmax(var(--ui-segc-min),_1fr)]; }
+.ui-segc[data-ready] .ui-segc__track { @apply [transition:--ui-segc-min_200ms_var(--ui-segc-ease)]; }
+
+/* An option */
+.ui-segc__opt {
+  @apply [position:relative];
+  @apply [z-index:1];
+  @apply [display:flex];
+  @apply [flex:none];
+  @apply [align-items:center];
+  @apply [justify-content:center];
+  @apply [height:var(--ui-segc-h)];
+  @apply [padding:0_var(--ui-segc-px)];
+  @apply [overflow:clip];
+  @apply [border-radius:calc(var(--aui-radius,_7px)_-_1px)];
+  @apply [white-space:nowrap];
+  /* Hover washes are short and crisp, in and out */
+  @apply [transition:color_90ms_ease,_background-color_90ms_ease];
+}
+.ui-segc[data-ready]:not([data-full]) .ui-segc__opt { @apply [transition:color_90ms_ease,_background-color_90ms_ease,_width_200ms_var(--ui-segc-ease)]; }
+.ui-segc__opt[data-active] { @apply [color:var(--ui-segc-ink)]; }
+.ui-segc__opt:disabled { @apply [opacity:0.4]; @apply [cursor:not-allowed]; }
+.ui-segc__opt:focus-visible { @apply [outline:2px_solid_var(--ui-segc-focus)]; @apply [outline-offset:-2px]; }
+@media (hover: hover) {
+  .ui-segc__opt:not([data-active]):not(:disabled):hover { @apply [background-color:var(--ui-segc-wash)]; }
+}
+
+.ui-segc__content { @apply [display:inline-flex]; @apply [flex:none]; @apply [align-items:center]; @apply [gap:6px]; }
+.ui-segc[data-size="sm"] .ui-segc__content { @apply [gap:5px]; }
+.ui-segc__icon { @apply [display:grid]; @apply [place-items:center]; @apply [width:var(--ui-segc-icon)]; @apply [height:var(--ui-segc-icon)]; @apply [color:var(--aui-muted,_rgba(0,_0,_0,_0.447))]; @apply [transition:color_90ms_ease]; }
+.ui-segc__opt[data-active] .ui-segc__icon { @apply [color:var(--ui-segc-ink)]; }
+.ui-segc__icon svg, .ui-segc__icon img { @apply [width:100%]; @apply [height:100%]; }
+/* Images fill the tile without leaving it, whatever their shape */
+.ui-segc__icon { @apply [overflow:hidden]; }
+.ui-segc__icon img { @apply [display:block]; @apply [object-fit:contain]; }
+.ui-segc__label { @apply [display:block]; }
+
+.ui-segc__count {
+  @apply [display:inline-grid];
+  @apply [place-items:center];
+  @apply [min-width:16px];
+  @apply [height:16px];
+  @apply [padding:0_4px];
+  @apply [border-radius:var(--aui-radius-sm,_5px)];
+  @apply [background:var(--ui-segc-fill)];
+  @apply [font-size:11px];
+  @apply [line-height:16px];
+  @apply [font-weight:500];
+  @apply [font-variant-numeric:tabular-nums];
+  @apply [color:var(--ui-segc-text)];
+  @apply [animation:ui-segc-in_200ms_var(--ui-segc-ease)_both];
+}
+.ui-segc__opt[data-active] .ui-segc__count { @apply [background:var(--ui-segc-card)]; @apply [box-shadow:0_0_0_0.5px_var(--ui-segc-line)]; @apply [color:var(--ui-segc-ink)]; }
+.ui-segc[data-size="sm"] .ui-segc__count { @apply [min-width:14px]; @apply [height:14px]; @apply [padding:0_3px]; @apply [border-radius:calc(var(--aui-radius-sm,_5px)_-_1px)]; @apply [font-size:10px]; @apply [line-height:14px]; }
+.ui-segc__badge {
+  @apply [display:inline-flex];
+  @apply [align-items:center];
+  @apply [height:18px];
+  @apply [padding:0_6px];
+  @apply [border-radius:var(--aui-radius-sm,_5px)];
+  @apply [background:var(--ui-segc-accent-soft)];
+  @apply [font-size:11px];
+  @apply [line-height:16px];
+  @apply [font-weight:500];
+  @apply [color:var(--ui-segc-accent)];
+}
+.ui-segc[data-size="sm"] .ui-segc__badge { @apply [height:16px]; @apply [padding:0_5px]; @apply [font-size:10px]; }
+
+/* The indicator: left and right edges slide separately – the one facing the target leads a touch. Short and crisp */
+.ui-segc__pill {
+  @apply [position:absolute];
+  @apply [top:0];
+  @apply [bottom:0];
+  @apply [left:0];
+  @apply [right:100%];
+  @apply [z-index:0];
+  @apply [border-radius:calc(var(--aui-radius,_7px)_-_1px)];
+  @apply [background:var(--ui-segc-fill)];
+  @apply [opacity:0];
+  @apply [pointer-events:none];
+  @apply [transition:left_200ms_var(--ui-segc-ease),_right_200ms_var(--ui-segc-ease),_scale_120ms_var(--ui-segc-ease),_opacity_120ms_ease];
+}
+.ui-segc__pill[data-dir="right"] { @apply [transition-duration:220ms,_160ms,_120ms,_120ms]; }
+.ui-segc__pill[data-dir="left"] { @apply [transition-duration:160ms,_220ms,_120ms,_120ms]; }
+/* Press feedback: the indicator gives a little while held or dragged */
+.ui-segc[data-pressed]:not([data-variant="underline"]) .ui-segc__pill { @apply [scale:0.97]; }
+
+/* Buttons (default): separate chips with a hairline; the light-gray fill slides to the active one.
+   The control reaches a few px past its box so focus rings are never clipped, and still lines up with its neighbours */
+.ui-segc[data-variant="buttons"] { @apply [--ui-segc-pad:var(--ui-segc-ring)]; @apply [margin:calc(var(--ui-segc-ring)_*_-1)]; @apply [max-width:calc(100%_+_var(--ui-segc-ring)_*_2)]; }
+.ui-segc[data-variant="buttons"][data-full] { @apply [width:calc(100%_+_var(--ui-segc-ring)_*_2)]; }
+.ui-segc[data-variant="buttons"] .ui-segc__track { @apply [gap:var(--ui-segc-gap)]; }
+.ui-segc[data-variant="buttons"] .ui-segc__opt { @apply [box-shadow:inset_0_0_0_0.5px_var(--ui-segc-line)]; }
+.ui-segc[data-variant="buttons"] .ui-segc__opt:focus-visible { @apply [outline-offset:2px]; }
+
+/* Tray: a compact light-gray track with a white raised pill */
+.ui-segc[data-variant="tray"] { @apply [background:var(--ui-segc-track)]; }
+.ui-segc[data-variant="tray"] .ui-segc__opt { @apply [height:calc(var(--ui-segc-h)_-_var(--ui-segc-pad)_*_2)]; }
+.ui-segc[data-variant="tray"] .ui-segc__pill { @apply [background:var(--ui-segc-card)]; @apply [box-shadow:var(--ui-segc-card-shadow)]; }
+
+/* Underline: text tabs on a hairline */
+.ui-segc[data-variant="underline"] { @apply [--ui-segc-px:2px]; @apply [--ui-segc-gap:20px]; @apply [border-radius:0]; @apply [box-shadow:inset_0_-0.5px_0_var(--ui-segc-line)]; }
+.ui-segc[data-variant="underline"] .ui-segc__scroller { @apply [padding:0]; }
+.ui-segc[data-variant="underline"]:not([data-full]) .ui-segc__track { @apply [gap:var(--ui-segc-gap)]; }
+.ui-segc[data-variant="underline"][data-full] { @apply [--ui-segc-px:10px]; }
+.ui-segc[data-variant="underline"] .ui-segc__opt { @apply [height:calc(var(--ui-segc-h)_+_6px)]; }
+.ui-segc[data-variant="underline"] .ui-segc__opt:focus-visible { @apply [outline-offset:-2px]; }
+.ui-segc[data-variant="underline"] .ui-segc__pill { @apply [top:auto]; @apply [height:1.5px]; @apply [border-radius:1.5px_1.5px_0_0]; @apply [background:var(--ui-segc-ink)]; }
+@media (hover: hover) {
+  .ui-segc[data-variant="underline"] .ui-segc__opt:not([data-active]):not(:disabled):hover { @apply [background-color:transparent]; @apply [color:var(--ui-segc-hover-text)]; }
+}
+
+/* Touch screens: every option at least 40px tall */
+@media (hover: none) and (pointer: coarse) {
+  .ui-segc[data-size] { @apply [--ui-segc-h:40px]; }
+  .ui-segc[data-size="lg"] { @apply [--ui-segc-h:44px]; }
+  .ui-segc[data-variant="tray"][data-size] { @apply [--ui-segc-h:44px]; }
+  .ui-segc[data-variant="underline"] .ui-segc__opt { @apply [height:var(--ui-segc-h)]; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-segc *, .ui-segc *::before, .ui-segc *::after { @apply [animation:none]!; @apply [transition:none]!; }
+}
+
+/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-segc {
+  @apply [--ui-segc-ink:var(--aui-ink,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-segc-text:var(--aui-muted,_rgba(255,_255,_255,_0.62))];
+  @apply [--ui-segc-hover-text:rgba(255,_255,_255,_0.78)];
+  @apply [--ui-segc-line:var(--aui-border,_rgba(255,_255,_255,_0.08))];
+  @apply [--ui-segc-wash:var(--aui-subtle,_rgba(255,_255,_255,_0.04))];
+  @apply [--ui-segc-fill:rgba(255,_255,_255,_0.08)];
+  @apply [--ui-segc-track:var(--aui-subtle,_rgba(255,_255,_255,_0.05))];
+  @apply [--ui-segc-card:var(--aui-surface,_#2c2c2f)];
+  @apply [--ui-segc-card-shadow:0_0_0_0.5px_rgba(255,_255,_255,_0.1),_0_1px_2px_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-segc-accent:var(--aui-blue,_#4fb0fe)];
+  @apply [--ui-segc-accent-soft:rgba(77,_141,_255,_0.14)];
+  @apply [--ui-segc-focus:var(--aui-focus,_rgba(77,_141,_255,_0.8))];
+}
+:where(.dark, [data-theme="dark"]) .ui-segc__icon { @apply [color:var(--aui-muted,_rgba(255,_255,_255,_0.46))]; }
+:where(.dark, [data-theme="dark"]) .ui-segc__opt[data-active] .ui-segc__icon { @apply [color:var(--ui-segc-ink)]; }
+@theme static {
+
+@keyframes ui-segc-in { from { opacity: 0; transform: translateY(2px); filter: blur(2px); } to { opacity: 1; transform: none; filter: none; } } }
+[style*="--aui-tw-left:"] {
+ @apply [left:var(--aui-tw-left)]!; }
+[style*="--aui-tw-opacity:"] {
+ @apply [opacity:var(--aui-tw-opacity)]!; }
+[style*="--aui-tw-right:"] {
+ @apply [right:var(--aui-tw-right)]!; }
+[style*="--aui-tw-transition:"] {
+ @apply [transition:var(--aui-tw-transition)]!; }
+[style*="--aui-tw-visibility:"] {
+ @apply [visibility:var(--aui-tw-visibility)]!; }
+[style*="--aui-tw-width:"] {
+ @apply [width:var(--aui-tw-width)]!; }
+
