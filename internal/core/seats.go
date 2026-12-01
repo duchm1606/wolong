@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"slices"
 	"strings"
 
@@ -37,7 +38,9 @@ func decodeSeatsCursor(s string) (seatsCursor, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&c); err != nil || dec.More() || c.SlotID == "" || c.StartedAt < 0 {
+	var extra any
+	if err := dec.Decode(&c); err != nil || dec.Decode(&extra) != io.EOF ||
+		c.SlotID == "" || c.StartedAt < 0 || encodeSeatsCursor(c) != s {
 		return c, invalid("bad_seats_query", "cursor is not a cursor this API issued")
 	}
 	return c, nil

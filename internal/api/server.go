@@ -17,6 +17,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -493,8 +494,11 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 // project does on /v1/stats), every other parameter must carry a value. What
 // the values may be (state, ranges, cursor) is Core's to judge.
 func parseSeatsQuery(r *http.Request) (contract.SeatsQuery, string) {
-	values := r.URL.Query()
 	var q contract.SeatsQuery
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return q, "query string is malformed"
+	}
 	for name, vals := range values {
 		if len(vals) > 1 {
 			return q, "query parameter " + name + " must be given at most once"
