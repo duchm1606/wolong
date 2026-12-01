@@ -12,17 +12,18 @@ Wolong sits above coding-agent harnesses (Claude Code, Codex, Devin, and others)
   <img src="docs/assets/architecture-overview.svg" alt="Wolong Control Plane Architecture: External Platforms, Shared Connector Worker, Headless Control Plane, External Portal via ViewDoc v1, Break-Glass CLI, and Asymmetric Multi-Host Execution" width="100%">
 </p>
 
-## Implemented Control Plane (through Milestone 10)
+## Implemented Control Plane (through Milestone 12)
 
 The repository now contains a working Go control plane, not only a design baseline:
 
 - **Headless Core and durable ledger:** SQLite-backed state, authority leases, host quotas, effective configuration, decisions, lifecycle state, execution facts, reviews, and usage telemetry.
-- **Three credential-separated HTTP surfaces:** the Operator API (`/v1/view`, `/v1/stats`, decisions, task/host commands, configuration), the connector ingress/outbound API (`/v1/ingress/*`, `/v1/outbound/*`), and the host runner API (`/v1/hosts/{hostId}/...`). Operator, connector, and host tokens are not interchangeable.
+- **Three credential-separated HTTP surfaces:** the Operator API (`/v1/view`, `/v1/stats`, `/v1/seats`, decisions, task/host commands, configuration), the connector ingress/outbound API (`/v1/ingress/*`, `/v1/outbound/*`), and the host runner API (`/v1/hosts/{hostId}/...`). Operator, connector, and host tokens are not interchangeable.
 - **Execution runner and remote host runner:** read-only scouts, write-capable builders in per-task git worktrees, independent verifiers/reviewers pinned to exact commits, runner-run detached verification (with opt-in `artifactExcludes`), host heartbeats, lease fencing, stop confirmation, checkpoints, and the four-tier lifecycle (`ACTIVE → PARKED → ARCHIVED → PURGED`).
 - **Adaptive execution evidence:** blast-radius rules select `single`, `builder_verifier`, or `team_of_reviewers`; acceptance requires both runner-observed verification facts and the configured independent-review floor.
 - **M7/M10 ambiguity funnel:** seats record bounded technical assumptions or open structured human decisions atomically in batches (up to 5 orthogonal axes per turn, with `decision_overflow` alert when capped); resolved and amended rulings plus assumptions are carried back to both builders and reviewers.
 - **M8 multi-host seats:** a host runner heartbeats its real harness capabilities, runs write work homed to it, and executes read-only seats Core places on it; remote-seat verdicts are fenced by host, seat, lease epoch, and commit.
 - **M9/M10 operations & hardening:** policy-driven start gates, transient seat retry/backoff with unreachable WIP preservation, opt-in post-acceptance delivery (`rebase-merge` or `hook`) pinned to immutable accepted SHAs with detached delivery checkouts, endless wall-clock seat execution with activity-based idle watchdog (`--harness-idle-timeout`, default `15m`) and non-killing long-running alerts (`--seat-warn-after`, default `30m`), shared secret redaction before ledger/TailView persistence, per-seat usage reporting, operator telemetry via `GET /v1/stats` and `wolong stats`, and a durable decoupled HTTP webhook ingress building block in `internal/connector`.
+- **M12 operator seat roster:** `GET /v1/seats` and `wolong seats` expose a bounded, keyset-paged seat roster, newest first, with per-seat usage and live per-host capacity. `seatId` and host-supplied strings are untrusted text: CLI clients must sanitize control characters and UI clients must render them as escaped plain text.
 - **Connector plane:** a separate `wolong worker` process serves connection-bound outbound work through the Canonical Connector Contract. The tree currently includes the local `fake` adapter and the `beads` adapter; vendor-specific webhook normalizers can use the durable ingress building block without putting vendor logic in Core.
 
 The normative philosophy and product requirements remain in `docs/CONCEPT.md` and `docs/PRD.md`. Implemented wire, CLI, and configuration contracts are documented in `docs/VIEW-PROJECTION.md` and `docs/CONNECTOR-CONTRACT.md`, each with a 1-to-1 Vietnamese mirror under `docs/vi/`.
@@ -190,6 +191,7 @@ npm test
 | `wolong worker --connection ID [flags]` | Run the connector worker pool for outbound deliveries and adapter polling | Connector token bound to the connection |
 | `wolong ps [--json|--view]` | Render a one-shot principal-scoped `ViewDoc` snapshot | Operator token |
 | `wolong stats [--project ID] [--since UNIX_MS] [--until UNIX_MS] [--json]` | Render usage, decision, review, stuck-loop, blocked, and task telemetry | Operator token |
+| `wolong seats [--project ID] [--host ID] [--task ID] [--state active\|released\|all] [--since UNIX_MS] [--limit N] [--cursor C] [--json]` | Render the seat roster, newest first, with per-seat usage and per-host capacity | Operator token |
 | `wolong top [--once]` | Live dashboard driven by `ViewDoc` plus `view_changed` SSE | Operator token |
 | `wolong tail <taskId|taskId/seatId> [--seat ID] [-f] [--json]` | Read curated seat activity (`TailView`) | Operator token |
 | `wolong config get|put <resource> ...` | Read or versioned-write `routing`, `policy`, `connections`, or `identity-bindings` | Operator token; lateral/loosen writes are human-only and authority-checked |
@@ -210,5 +212,5 @@ Use `./wolong --help` or `./wolong <command> --help` for the exact current flags
 - [`docs/CONCEPT.md`](docs/CONCEPT.md) — core philosophy, seven axioms, authority/lifecycle invariants.
 - [`docs/PRD.md`](docs/PRD.md) — product requirements, v1 scope, falsification metrics.
 - [`docs/CONNECTOR-CONTRACT.md`](docs/CONNECTOR-CONTRACT.md) — canonical ingress/outbound connector contract and the implemented durable webhook ingress building block.
-- [`docs/VIEW-PROJECTION.md`](docs/VIEW-PROJECTION.md) — `ViewDoc`/`TailView`, Operator/Config APIs, host-runner wire surface, stats, and CLI contracts.
+- [`docs/VIEW-PROJECTION.md`](docs/VIEW-PROJECTION.md) — `ViewDoc`/`TailView`, Operator/Config APIs, host-runner wire surface, stats, seat roster, and CLI contracts.
 - [`docs/vi/`](docs/vi/) — Vietnamese mirrors maintained with exact section-structure parity.
