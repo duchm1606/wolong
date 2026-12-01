@@ -59,6 +59,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runPS(args, globals, stdout, stderr)
 	case "stats":
 		return runStats(args, globals, stdout, stderr)
+	case "seats":
+		return runSeats(args, globals, stdout, stderr)
 	case "top":
 		return runTop(args, globals, stdout, stderr)
 	case "tail":
@@ -136,6 +138,8 @@ Commands:
   ps [--json|--view]
   stats [--project ID] [--since UNIX_MS] [--until UNIX_MS] [--json]
                                          pilot usage, decision, review and operational telemetry
+  seats [--project ID] [--host ID] [--task ID] [--state active|released|all] [--since UNIX_MS] [--limit N] [--cursor C] [--json]
+                                         seat roster, newest first, with per-seat usage and per-host capacity
   top [--once]                           live ViewDoc dashboard driven by view_changed SSE
   tail <taskId|taskId/seatId> [--seat ID] [-f|--follow] [--json]
   config get <routing|policy|connections|identity-bindings> [--key ID]

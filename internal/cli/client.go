@@ -162,6 +162,31 @@ func (c *apiClient) fetchStats(ctx context.Context, q contract.StatsQuery) (cont
 	return stats, raw, nil
 }
 
+func (c *apiClient) fetchSeats(ctx context.Context, q contract.SeatsQuery) (contract.SeatsResponse, []byte, error) {
+	var seats contract.SeatsResponse
+	values := url.Values{}
+	for name, v := range map[string]string{"project": q.ProjectID, "host": q.HostID, "task": q.TaskID, "state": q.State, "cursor": q.Cursor} {
+		if v != "" {
+			values.Set(name, v)
+		}
+	}
+	if q.Since != 0 {
+		values.Set("since", fmt.Sprint(q.Since))
+	}
+	if q.Limit != 0 {
+		values.Set("limit", fmt.Sprint(q.Limit))
+	}
+	path := "/v1/seats"
+	if len(values) > 0 {
+		path += "?" + values.Encode()
+	}
+	raw, err := c.getJSON(ctx, path, &seats)
+	if err != nil {
+		return seats, nil, err
+	}
+	return seats, raw, nil
+}
+
 func (c *apiClient) putJSON(ctx context.Context, path string, body, out any) error {
 	status, raw, err := c.do(ctx, http.MethodPut, path, body)
 	if err != nil {
