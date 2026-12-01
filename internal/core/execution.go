@@ -345,85 +345,109 @@ func (t *tc) refreshFloor(taskID string, epoch int) (contract.EvidenceFloorStatu
 // once when none are required.
 func (e *Engine) RecordCompletionFacts(ctx context.Context, hostID string, leaseEpoch int, taskID string, f contract.CompletionFacts) (contract.BlastRadiusEvaluation, error) {
 	var out contract.BlastRadiusEvaluation
-	if strings.TrimSpace(f.CommitSHA) == "" {
-		return out, invalid("missing_commit_sha", "commitSha is required: a completion fact is a commit")
+	if err := validateCompletionFacts(f); err != nil {
+		return out, err
 	}
-	if f.VerifyExitCode != 0 {
-		return out, invalid("verify_failed", "verifyExitCode %d: only a passing verification is a completion fact (record the failure as a cycle failure)", f.VerifyExitCode)
-	}
-	if len(f.ChangedPaths) > maxFactPaths || len(f.Markers) > maxFactPaths {
-		return out, invalid("too_many_paths", "at most %d changedPaths and %d markers", maxFactPaths, maxFactPaths)
-	}
-	for field, v := range map[string]string{"seatId": f.SeatID, "branch": f.Branch, "commitSha": f.CommitSHA, "verifyCmd": f.VerifyCmd, "verifyOutputDigest": f.VerifyOutputDigest} {
-		if err := checkText(field, v); err != nil {
-			return out, err
-		}
-	}
-	for field, v := range map[string]string{"builderDriverId": f.BuilderDriverID, "builderModel": f.BuilderModel, "builderThinking": f.BuilderThinking} {
-		if len(v) > maxDispatchLabel {
-			return out, invalid("text_too_large", "%s exceeds %d bytes", field, maxDispatchLabel)
-		}
-		if !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
-			return out, invalid("bad_text", "%s must be valid text", field)
-		}
-	}
-	seat := f.SeatID
-	if seat == "" {
-		seat = contract.LeadSeatID
-	}
-	paths, markers := nonNilStrings(f.ChangedPaths), nonNilStrings(f.Markers)
 	err := e.run(ctx, func(t *tc) error {
 		task, err := e.fencedTask(t, hostID, taskID, leaseEpoch, "task.facts", false)
 		if err != nil {
 			return err
 		}
-		policy, err := t.effectivePolicy()
-		if err != nil {
-			return err
-		}
-		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_facts(fact_id, task_id, lease_epoch, seat_id, branch, commit_sha, changed_paths_json, markers_json, verify_cmd, verify_exit_code, verify_output_digest, created_at,
-				builder_driver_id, builder_model, builder_thinking)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, newID("fact_"), task.ID, leaseEpoch, seat, f.Branch, f.CommitSHA, mustJSON(paths), mustJSON(markers), f.VerifyCmd, 0, f.VerifyOutputDigest, t.now,
-			f.BuilderDriverID, f.BuilderModel, f.BuilderThinking); err != nil {
-			return err
-		}
-		out = EvaluateBlastRadius(paths, markers, policy.BlastRadiusRules)
-		prev, err := t.loadFloor(task.ID)
-		if err != nil {
-			return err
-		}
-		if prev.Required > out.RequiredReviewers { // ratchet: never lower the floor
-			out.Topology, out.RequiredReviewers, out.RuleID, out.EvidenceFloor = contract.TopologyForReviewers(prev.Required), prev.Required, prev.RuleID, ""
-			for _, r := range policy.BlastRadiusRules {
-				if r.RuleID == prev.RuleID {
-					out.EvidenceFloor = r.EvidenceFloor
-				}
-			}
-		}
-		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET topology_shape=?, evidence_floor_rule_id=?, required_reviewers=?, updated_at=? WHERE task_id=?`,
-			string(out.Topology), out.RuleID, out.RequiredReviewers, t.now, task.ID); err != nil {
-			return err
-		}
-		status, err := t.refreshFloor(task.ID, leaseEpoch)
-		if err != nil {
-			return err
-		}
-		if status == contract.FloorPendingBeforeAcceptance {
-			// The Lead is idle until the independent reviews are in: it yields its
-			// compute so a quota-bound host can seat the very reviewers the task is
-			// waiting for (AcquireLeadSlot takes it back if a fix cycle is needed).
-			if err := t.yieldLeadSlot(task, "awaiting_independent_review"); err != nil {
+		if task.RunnerKind == contract.RunnerSLP {
+			// A squad task's verified commit is its candidate and nothing else, and
+			// only while no Engineer turn can still be changing it.
+			if err := t.requireCandidateStable(task, f.CommitSHA, who{surface: SurfaceHost, channel: hostID}, "task.facts"); err != nil {
 				return err
 			}
 		}
-		_, err = t.event(task.ID, task.Project, "task.facts_recorded",
-			fmt.Sprintf("Verified commit %s: %d file(s) changed, floor %s needs %d independent review(s) (%s)", shortSHA(f.CommitSHA), len(paths), out.Topology, out.RequiredReviewers, status),
-			who{surface: SurfaceHost, channel: hostID}, "ok", map[string]any{
-				"seatId": seat, "hostId": hostID, "leaseEpoch": leaseEpoch, "commitSha": f.CommitSHA, "branch": f.Branch, "changedFiles": len(paths),
-				"topology": out.Topology, "requiredReviewers": out.RequiredReviewers, "ruleId": out.RuleID, "matchedRuleIds": out.MatchedRuleIDs, "evidenceFloorStatus": status,
-			})
+		out, err = t.recordFacts(task, hostID, leaseEpoch, f)
 		return err
 	})
+	return out, err
+}
+
+// validateCompletionFacts checks the shape and bounds of a fact before any
+// ledger work: only a passing verification with a commit is a fact.
+func validateCompletionFacts(f contract.CompletionFacts) error {
+	if strings.TrimSpace(f.CommitSHA) == "" {
+		return invalid("missing_commit_sha", "commitSha is required: a completion fact is a commit")
+	}
+	if f.VerifyExitCode != 0 {
+		return invalid("verify_failed", "verifyExitCode %d: only a passing verification is a completion fact (record the failure as a cycle failure)", f.VerifyExitCode)
+	}
+	if len(f.ChangedPaths) > maxFactPaths || len(f.Markers) > maxFactPaths {
+		return invalid("too_many_paths", "at most %d changedPaths and %d markers", maxFactPaths, maxFactPaths)
+	}
+	for field, v := range map[string]string{"seatId": f.SeatID, "branch": f.Branch, "commitSha": f.CommitSHA, "verifyCmd": f.VerifyCmd, "verifyOutputDigest": f.VerifyOutputDigest} {
+		if err := checkText(field, v); err != nil {
+			return err
+		}
+	}
+	for field, v := range map[string]string{"builderDriverId": f.BuilderDriverID, "builderModel": f.BuilderModel, "builderThinking": f.BuilderThinking} {
+		if len(v) > maxDispatchLabel {
+			return invalid("text_too_large", "%s exceeds %d bytes", field, maxDispatchLabel)
+		}
+		if !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+			return invalid("bad_text", "%s must be valid text", field)
+		}
+	}
+	return nil
+}
+
+// recordFacts stores a validated, already-fenced completion fact, ratchets the
+// evidence floor and yields the Lead's compute while independent review is owed.
+func (t *tc) recordFacts(task taskRow, hostID string, leaseEpoch int, f contract.CompletionFacts) (contract.BlastRadiusEvaluation, error) {
+	var out contract.BlastRadiusEvaluation
+	seat := f.SeatID
+	if seat == "" {
+		seat = contract.LeadSeatID
+	}
+	paths, markers := nonNilStrings(f.ChangedPaths), nonNilStrings(f.Markers)
+	policy, err := t.effectivePolicy()
+	if err != nil {
+		return out, err
+	}
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO task_facts(fact_id, task_id, lease_epoch, seat_id, branch, commit_sha, changed_paths_json, markers_json, verify_cmd, verify_exit_code, verify_output_digest, created_at,
+			builder_driver_id, builder_model, builder_thinking)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, newID("fact_"), task.ID, leaseEpoch, seat, f.Branch, f.CommitSHA, mustJSON(paths), mustJSON(markers), f.VerifyCmd, 0, f.VerifyOutputDigest, t.now,
+		f.BuilderDriverID, f.BuilderModel, f.BuilderThinking); err != nil {
+		return out, err
+	}
+	out = EvaluateBlastRadius(paths, markers, policy.BlastRadiusRules)
+	prev, err := t.loadFloor(task.ID)
+	if err != nil {
+		return out, err
+	}
+	if prev.Required > out.RequiredReviewers { // ratchet: never lower the floor
+		out.Topology, out.RequiredReviewers, out.RuleID, out.EvidenceFloor = contract.TopologyForReviewers(prev.Required), prev.Required, prev.RuleID, ""
+		for _, r := range policy.BlastRadiusRules {
+			if r.RuleID == prev.RuleID {
+				out.EvidenceFloor = r.EvidenceFloor
+			}
+		}
+	}
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET topology_shape=?, evidence_floor_rule_id=?, required_reviewers=?, updated_at=? WHERE task_id=?`,
+		string(out.Topology), out.RuleID, out.RequiredReviewers, t.now, task.ID); err != nil {
+		return out, err
+	}
+	status, err := t.refreshFloor(task.ID, leaseEpoch)
+	if err != nil {
+		return out, err
+	}
+	if status == contract.FloorPendingBeforeAcceptance {
+		// The Lead is idle until the independent reviews are in: it yields its
+		// compute so a quota-bound host can seat the very reviewers the task is
+		// waiting for (AcquireLeadSlot takes it back if a fix cycle is needed).
+		if err := t.yieldLeadSlot(task, "awaiting_independent_review"); err != nil {
+			return out, err
+		}
+	}
+	_, err = t.event(task.ID, task.Project, "task.facts_recorded",
+		fmt.Sprintf("Verified commit %s: %d file(s) changed, floor %s needs %d independent review(s) (%s)", shortSHA(f.CommitSHA), len(paths), out.Topology, out.RequiredReviewers, status),
+		who{surface: SurfaceHost, channel: hostID}, "ok", map[string]any{
+			"seatId": seat, "hostId": hostID, "leaseEpoch": leaseEpoch, "commitSha": f.CommitSHA, "branch": f.Branch, "changedFiles": len(paths),
+			"topology": out.Topology, "requiredReviewers": out.RequiredReviewers, "ruleId": out.RuleID, "matchedRuleIds": out.MatchedRuleIDs, "evidenceFloorStatus": status,
+		})
 	return out, err
 }
 
@@ -510,6 +534,13 @@ func (e *Engine) recordReview(ctx context.Context, hostID string, taskID string,
 			return t.conflict(task.ID, task.Project, w, action, "commit_mismatch", fmt.Sprintf("commit %s is not the task's latest verified commit %s", shortSHA(commitSHA), shortSHA(commit)))
 		case seatID == contract.LeadSeatID || seatID == builder:
 			return t.deny(task.ID, task.Project, w, action, "reviewer_not_independent", fmt.Sprintf("seat %q produced this commit; an independent reviewer is required", seatID))
+		}
+		// A squad's reviewer is independent of the seat that authored the candidate
+		// and of the task's Lead, which coordinates (and so vouches for) the squad.
+		if why, err := t.squadReviewConflict(task.ID, seatID, commitSHA); err != nil {
+			return err
+		} else if why != "" {
+			return t.deny(task.ID, task.Project, w, action, "reviewer_not_independent", fmt.Sprintf("seat %q is %s; an independent reviewer is required", seatID, why))
 		}
 		// A failed review ROUND is one cycle however many reviewers reject the same
 		// commit: only the first defects_found verdict of (task, epoch, commit)
@@ -784,6 +815,11 @@ func (e *Engine) CompleteTaskWithDelivery(ctx context.Context, hostID string, le
 		if !ok {
 			return t.conflict(task.ID, task.Project, w, "task.complete", CodeFactsRequired, "no passing verification fact exists at this lease epoch: the task cannot be accepted")
 		}
+		if task.RunnerKind == contract.RunnerSLP {
+			if err := t.requireDeliverable(task, commit, d, w); err != nil {
+				return err
+			}
+		}
 		status, err := t.refreshFloor(task.ID, leaseEpoch)
 		if err != nil {
 			return err
@@ -801,6 +837,11 @@ func (e *Engine) CompleteTaskWithDelivery(ctx context.Context, hostID string, le
 		}
 		if _, err := t.releaseSlots(task.ID); err != nil {
 			return err
+		}
+		if task.RunnerKind == contract.RunnerSLP {
+			if err := t.finishSquad(task); err != nil {
+				return err
+			}
 		}
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE task_leases SET state='ended', ended_at=?, ended_reason='completed' WHERE task_id=? AND state='active'`, t.now, task.ID); err != nil {
 			return err
@@ -919,9 +960,11 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 			for rows.Next() {
 				r := contract.RunnableTask{Kind: kind}
 				var shape, floor string
-				if err := rows.Scan(&r.TaskID, &r.ProjectID, &r.Title, &r.RefKind, &r.RefID, &r.Status, &r.LeaseEpoch, &shape, &floor, &r.RequiredReviewers, &r.CommitSHA); err != nil {
+				var runner string
+				if err := rows.Scan(&r.TaskID, &r.ProjectID, &r.Title, &r.RefKind, &r.RefID, &r.Status, &r.LeaseEpoch, &shape, &floor, &r.RequiredReviewers, &r.CommitSHA, &runner); err != nil {
 					return err
 				}
+				r.RunnerKind = contract.RunnerKind(runner)
 				r.TopologyShape, r.EvidenceFloorStatus = contract.TopologyShape(shape), contract.EvidenceFloorStatus(floor)
 				out = append(out, r)
 			}
@@ -964,17 +1007,26 @@ func (e *Engine) ListRunnableTasks(ctx context.Context, hostID string) ([]contra
 			return nil
 		}
 		const cols = `t.task_id, t.project_id, t.title, t.ref_kind, t.ref_id, t.status, t.lease_epoch, t.topology_shape, t.evidence_floor_status, t.required_reviewers,
-			COALESCE((SELECT f.commit_sha FROM task_facts f WHERE f.task_id=t.task_id AND f.lease_epoch=t.lease_epoch AND f.verify_exit_code=0 ORDER BY f.created_at DESC, f.rowid DESC LIMIT 1),'')`
+			COALESCE((SELECT f.commit_sha FROM task_facts f WHERE f.task_id=t.task_id AND f.lease_epoch=t.lease_epoch AND f.verify_exit_code=0 ORDER BY f.created_at DESC, f.rowid DESC LIMIT 1),''), t.runner_kind`
+		// A host is offered only the runner kinds it reported: a host that never
+		// reported 'slp' can neither discover nor run a squad task as a pipeline one.
+		kinds, err := t.hostRunnerKinds(hostID)
+		if err != nil {
+			return err
+		}
+		kindsJSON := mustJSON(kinds)
 		if h.effectiveStatus() == contract.HostOnline {
 			if err := scan(`SELECT `+cols+` FROM tasks t WHERE t.write_authority=0 AND t.status<>'done' AND t.lifecycle_tier IN ('ACTIVE','PARKED')
 				AND EXISTS (SELECT 1 FROM decisions d WHERE d.task_id=t.task_id AND d.purpose='start_gate' AND d.status='open')
 				AND NOT EXISTS (SELECT 1 FROM seat_slots s WHERE s.task_id=t.task_id AND s.seat_id=?)
-				ORDER BY t.created_at, t.task_id`, contract.RunnableScout, contract.ScoutSeatID); err != nil {
+				AND t.runner_kind IN (SELECT value FROM json_each(?))
+				ORDER BY t.created_at, t.task_id`, contract.RunnableScout, contract.ScoutSeatID, kindsJSON); err != nil {
 				return err
 			}
 		}
 		if err := scan(`SELECT `+cols+` FROM tasks t WHERE t.write_authority=1 AND t.home_host_id=? AND t.status='active' AND t.lifecycle_tier='ACTIVE' AND t.stop_state IS NULL
-			ORDER BY t.created_at, t.task_id`, contract.RunnableWrite, hostID); err != nil {
+			AND t.runner_kind IN (SELECT value FROM json_each(?))
+			ORDER BY t.created_at, t.task_id`, contract.RunnableWrite, hostID, kindsJSON); err != nil {
 			return err
 		}
 		return fill(0)

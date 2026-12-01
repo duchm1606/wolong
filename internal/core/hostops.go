@@ -86,6 +86,10 @@ func (e *Engine) HostHeartbeat(ctx context.Context, hostID string, hb contract.H
 	if hostID == "" {
 		return ack, invalid("missing_fields", "hostId is required")
 	}
+	runnerKinds, kerr := contract.NormalizeRunnerKinds(hb.RunnerKinds)
+	if kerr != nil {
+		return ack, invalid("bad_runner_kinds", "%v", kerr)
+	}
 	err := e.run(ctx, func(t *tc) error {
 		ack.Resumed, ack.Fenced, ack.StopRequested = []contract.HeldLease{}, []contract.FencedLease{}, []contract.HeldLease{}
 		ack.ServerTime = t.now
@@ -116,7 +120,7 @@ func (e *Engine) HostHeartbeat(ctx context.Context, hostID string, hb contract.H
 		if hb.Capabilities != nil {
 			h.Capabilities = hb.Capabilities
 		}
-		if _, err := t.tx.ExecContext(t.ctx, `UPDATE hosts SET last_heartbeat_at=?, harnesses=?, capabilities=? WHERE host_id=?`, t.now, mustJSON(nonNilStrings(h.Harnesses)), mustJSON(nonNilCaps(h.Capabilities)), hostID); err != nil {
+		if _, err := t.tx.ExecContext(t.ctx, `UPDATE hosts SET last_heartbeat_at=?, harnesses=?, capabilities=?, runner_kinds=? WHERE host_id=?`, t.now, mustJSON(nonNilStrings(h.Harnesses)), mustJSON(nonNilCaps(h.Capabilities)), mustJSON(runnerKinds), hostID); err != nil {
 			return err
 		}
 		reconnected := h.Status == "partitioned"
@@ -369,6 +373,9 @@ func (t *tc) freezeHostTasks(hostID string) (int, error) {
 	deadline := t.now + t.e.partitionTTL.Milliseconds()
 	for _, k := range tasks {
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='frozen_partition', frozen_from_status=?, wait_deadline_at=?, updated_at=? WHERE task_id=?`, k.Status, deadline, t.now, k.ID); err != nil {
+			return 0, err
+		}
+		if err := t.revokeLeadCapabilities(k.ID, "host_partitioned"); err != nil {
 			return 0, err
 		}
 		if _, err := t.event(k.ID, k.Project, "task.frozen_partition", fmt.Sprintf("Host %s unreachable: writes and acceptance frozen (was %s); wait deadline in %s", hostID, k.Status, t.e.partitionTTL),

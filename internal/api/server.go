@@ -6,8 +6,10 @@
 // /v1/tasks/*, /v1/hosts/{id}/commands and /v1/config/*. Connector tokens are bound to the connectionIds they may
 // speak for and are accepted only on /v1/ingress/* and /v1/outbound/*. Host
 // tokens are bound to the hostIds they may speak for and are accepted only on
-// /v1/hosts/{id}/{heartbeat,stop-confirmations,checkpoints}. No kind of token is
-// honored on another surface.
+// /v1/hosts/{id}/{heartbeat,stop-confirmations,checkpoints} and the host runner
+// routes. Lead capability tokens (revocable, bound to one turn of one Lead seat)
+// are accepted only on /v1/lead/*. No kind of token is honored on another
+// surface.
 package api
 
 import (
@@ -167,6 +169,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /v1/hosts/{hostId}/checkpoints", s.hostOnly(s.handleHostCheckpoint))
 	mux.HandleFunc("POST /v1/hosts", s.operatorOnly(s.handleRegisterHost))
 	s.registerHostRoutes(mux)
+	s.registerSquadHostRoutes(mux)
+	s.registerLeadRoutes(mux)
 	s.mux = mux
 	return s, nil
 }

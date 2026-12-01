@@ -56,12 +56,12 @@ func (e *Engine) SweepLifecycle(ctx context.Context, hooks contract.TeardownHook
 		for rows.Next() {
 			var j archiveJob
 			var wa, es int
-			var stop string
-			if err := rows.Scan(&j.ID, &j.Project, &j.Status, &j.Tier, &wa, &j.Epoch, &j.Home, &stop, &j.FrozenFrom, &j.WaitReason, &j.WaitDeadline, &j.QueuedAt, &es, &j.ArchiveGrace, &j.ArchiveClaimed, &j.CheckpointRef, &j.wipBranch, &j.workspacePath); err != nil {
+			var stop, kind string
+			if err := rows.Scan(&j.ID, &j.Project, &j.Status, &j.Tier, &wa, &j.Epoch, &j.Home, &stop, &j.FrozenFrom, &j.WaitReason, &j.WaitDeadline, &j.QueuedAt, &es, &j.ArchiveGrace, &j.ArchiveClaimed, &j.CheckpointRef, &kind, &j.wipBranch, &j.workspacePath); err != nil {
 				rows.Close()
 				return err
 			}
-			j.WriteAuth, j.EverStarted, j.Stop = wa == 1, es == 1, contract.StopState(stop)
+			j.WriteAuth, j.EverStarted, j.Stop, j.RunnerKind = wa == 1, es == 1, contract.StopState(stop), contract.RunnerKind(kind)
 			jobs = append(jobs, j)
 		}
 		rows.Close()

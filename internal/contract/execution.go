@@ -135,8 +135,11 @@ type RunnableTask struct {
 	Body string `json:"body,omitempty"`
 	// Kind is "scout" (a read-only task awaiting its start-gate ruling that has
 	// not been scouted) or "write" (an active task holding a write lease on the host).
-	Kind                string              `json:"kind"`
-	Status              string              `json:"status"`
+	Kind   string `json:"kind"`
+	Status string `json:"status"`
+	// RunnerKind is the task's immutable runner strategy. A host is only ever
+	// offered the kinds it reported; a consumer must still run only its own.
+	RunnerKind          RunnerKind          `json:"runnerKind"`
 	LeaseEpoch          int                 `json:"leaseEpoch"`
 	TopologyShape       TopologyShape       `json:"topologyShape,omitempty"`
 	EvidenceFloorStatus EvidenceFloorStatus `json:"evidenceFloorStatus,omitempty"`

@@ -128,6 +128,9 @@ func (t *tc) applyTaskCommand(task taskRow, cmd contract.TaskCommand, w who) err
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET stop_state='stop_requested', stop_epoch=lease_epoch, queued_at=NULL, updated_at=? WHERE task_id=?`, t.now, task.ID); err != nil {
 			return err
 		}
+		if err := t.revokeLeadCapabilities(task.ID, "stop_requested"); err != nil {
+			return err
+		}
 		if task.Status == "parked_waiting" {
 			if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET waiting_reason=? WHERE task_id=?`, WaitStopRequested, task.ID); err != nil {
 				return err
@@ -206,6 +209,9 @@ func (t *tc) reassign(task taskRow, w who) error {
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lease_epoch=?, home_host_id='', stop_state=NULL, stop_epoch=NULL, updated_at=? WHERE task_id=?`, next, t.now, task.ID); err != nil {
 		return err
 	}
+	if err := t.revokeLeadCapabilities(task.ID, "lease_epoch_changed"); err != nil {
+		return err
+	}
 	if err := t.resetFloorForNewEpoch(task.ID); err != nil {
 		return err
 	}
@@ -225,6 +231,9 @@ func (t *tc) advanceEpoch(task taskRow, why string) error {
 	}
 	next := task.Epoch + 1
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lease_epoch=?, updated_at=? WHERE task_id=?`, next, t.now, task.ID); err != nil {
+		return err
+	}
+	if err := t.revokeLeadCapabilities(task.ID, "lease_epoch_changed"); err != nil {
 		return err
 	}
 	if err := t.resetFloorForNewEpoch(task.ID); err != nil {

@@ -109,6 +109,11 @@ type HostHeartbeat struct {
 	Capabilities map[string][]string `json:"capabilities"`
 	// HeldLeases are the leases the host believes it holds, by task and epoch.
 	HeldLeases []HeldLease `json:"heldLeases"`
+	// RunnerKinds are the runner kinds the host can execute ("pipeline", "slp").
+	// Unlike Harnesses, an omitted or empty list is NOT "unchanged": it records
+	// the host as pipeline-only, so a host that stops reporting the field (an
+	// older runner) can never be left holding an 'slp' capability it lost.
+	RunnerKinds []string `json:"runnerKinds,omitempty"`
 }
 
 // FencedLease reports a lease a host holds that Core's ledger has moved past.

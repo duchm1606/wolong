@@ -23,7 +23,7 @@ func TestLeasesMigrationFreshDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if v, _ := st.SchemaVersion(bg); v != 9 {
+	if v, _ := st.SchemaVersion(bg); v != 10 {
 		t.Fatalf("version %d", v)
 	}
 	db := st.DB()
@@ -61,11 +61,11 @@ func TestLeasesMigrationFreshDatabase(t *testing.T) {
 	// seat slot ceiling and the single-Lead index live in the schema
 	mustExec(t, db, `INSERT INTO seat_slots(slot_id,task_id,host_id,seat_id,state,started_at) VALUES ('s1','t','h','lead','active',1)`)
 	mustExec(t, db, `INSERT INTO seat_slots(slot_id,task_id,host_id,seat_id,read_only,snapshot_ref,state,started_at) VALUES ('s2','t','h','scout',1,'abc','active',1)`)
-	if _, err := db.Exec(`INSERT INTO seat_slots(slot_id,task_id,host_id,seat_id,state,started_at) VALUES ('s3','t','h','scout2','active',1)`); err == nil {
+	if _, err := db.Exec(`INSERT INTO seat_slots(slot_id,task_id,host_id,seat_id,read_only,snapshot_ref,state,started_at) VALUES ('s3','t','h','scout2',1,'abc','active',1)`); err == nil {
 		t.Fatal("quota 2 host accepted a third active slot")
 	}
 	mustExec(t, db, `UPDATE seat_slots SET state='released', released_at=2 WHERE slot_id='s2'`)
-	mustExec(t, db, `INSERT INTO seat_slots(slot_id,task_id,host_id,seat_id,state,started_at) VALUES ('s3','t','h','scout2','active',1)`)
+	mustExec(t, db, `INSERT INTO seat_slots(slot_id,task_id,host_id,seat_id,read_only,snapshot_ref,state,started_at) VALUES ('s3','t','h','scout2',1,'abc','active',1)`)
 	mustExec(t, db, `UPDATE seat_slots SET state='released' WHERE slot_id='s3'`)
 	if _, err := db.Exec(`INSERT INTO seat_slots(slot_id,task_id,host_id,seat_id,state,started_at) VALUES ('s4','t','h','lead','active',1)`); err == nil {
 		t.Fatal("a second active Lead slot for one task must be refused")
@@ -119,7 +119,7 @@ func TestLeasesMigrationFromVersion2WithExistingData(t *testing.T) {
 	}
 	var v int
 	_ = db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&v)
-	if v != len(ms) || v != 9 {
+	if v != len(ms) || v != 10 {
 		t.Fatalf("version %d", v)
 	}
 	wantAllLeaseColumns(t, db)

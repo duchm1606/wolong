@@ -51,6 +51,9 @@ func validateSignal(s contract.NormalizedSignal) error {
 	if err := parseTime("occurredAt", s.OccurredAt); err != nil {
 		return err
 	}
+	if s.RunnerKind != "" && !s.RunnerKind.Valid() {
+		return invalid("bad_runner_kind", "runnerKind %q is not pipeline or slp", s.RunnerKind)
+	}
 	if s.ReceivedAt != "" {
 		if err := parseTime("receivedAt", s.ReceivedAt); err != nil {
 			return err
@@ -111,6 +114,18 @@ func (e *Engine) IngestSignal(ctx context.Context, s contract.NormalizedSignal) 
 		}
 
 		if taskID != "" {
+			// A task's runner kind is fixed at creation: a signal that names a
+			// different one is a recorded refusal, never a silent re-read.
+			if s.RunnerKind != "" {
+				var have string
+				if err := t.tx.QueryRowContext(t.ctx, `SELECT runner_kind FROM tasks WHERE task_id=?`, taskID).Scan(&have); err != nil {
+					return err
+				}
+				if contract.RunnerKind(have) != s.RunnerKind {
+					return t.conflict(taskID, conn.ProjectID, sys, "signal.ingest", contract.CodeRunnerKindFrozen,
+						fmt.Sprintf("task %s runs as %q and its runner kind cannot change to %q", taskID, have, s.RunnerKind))
+				}
+			}
 			if err := t.attachEvidence(taskID, s, "signal"); err != nil {
 				return err
 			}
@@ -324,9 +339,9 @@ func (t *tc) openTask(conn connection, s contract.NormalizedSignal, sys who, res
 	if grant {
 		status, tier, epoch, queued = "parked_waiting", "PARKED", 1, t.now
 	}
-	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO tasks(task_id, project_id, origin_connection_id, ref_kind, ref_id, ref_url, title, status, lifecycle_tier, write_authority, lease_epoch, queued_at, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, taskID, conn.ProjectID, conn.ID, s.ExternalRef.Kind, s.ExternalRef.ID, s.ExternalRef.URL, s.UntrustedPayload.Title,
-		status, tier, b2i(grant), epoch, queued, t.now, t.now); err != nil {
+	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO tasks(task_id, project_id, origin_connection_id, ref_kind, ref_id, ref_url, title, status, lifecycle_tier, write_authority, lease_epoch, queued_at, runner_kind, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, taskID, conn.ProjectID, conn.ID, s.ExternalRef.Kind, s.ExternalRef.ID, s.ExternalRef.URL, s.UntrustedPayload.Title,
+		status, tier, b2i(grant), epoch, queued, string(s.RunnerKind.OrDefault()), t.now, t.now); err != nil {
 		return err
 	}
 	// A fresh task owns its refs even if a done task held them before.

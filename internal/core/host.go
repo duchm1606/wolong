@@ -46,19 +46,20 @@ type taskRow struct {
 	ArchiveGrace              sql.NullInt64
 	ArchiveClaimed            sql.NullInt64
 	CheckpointRef             string
+	RunnerKind                contract.RunnerKind
 }
 
 const taskCols = `task_id, project_id, status, lifecycle_tier, write_authority, lease_epoch, home_host_id, COALESCE(stop_state,''), COALESCE(frozen_from_status,''), waiting_reason,
-	wait_deadline_at, queued_at, ever_started, archive_grace_until, archive_claimed_at, COALESCE(checkpoint_ref,'')`
+	wait_deadline_at, queued_at, ever_started, archive_grace_until, archive_claimed_at, COALESCE(checkpoint_ref,''), runner_kind`
 
 type rowScanner interface{ Scan(dest ...any) error }
 
 func scanTask(r rowScanner) (taskRow, error) {
 	var k taskRow
 	var wa, es int
-	var stop string
-	err := r.Scan(&k.ID, &k.Project, &k.Status, &k.Tier, &wa, &k.Epoch, &k.Home, &stop, &k.FrozenFrom, &k.WaitReason, &k.WaitDeadline, &k.QueuedAt, &es, &k.ArchiveGrace, &k.ArchiveClaimed, &k.CheckpointRef)
-	k.WriteAuth, k.EverStarted, k.Stop = wa == 1, es == 1, contract.StopState(stop)
+	var stop, kind string
+	err := r.Scan(&k.ID, &k.Project, &k.Status, &k.Tier, &wa, &k.Epoch, &k.Home, &stop, &k.FrozenFrom, &k.WaitReason, &k.WaitDeadline, &k.QueuedAt, &es, &k.ArchiveGrace, &k.ArchiveClaimed, &k.CheckpointRef, &kind)
+	k.WriteAuth, k.EverStarted, k.Stop, k.RunnerKind = wa == 1, es == 1, contract.StopState(stop), contract.RunnerKind(kind)
 	return k, err
 }
 
@@ -144,6 +145,11 @@ func capSet(caps []string) harness.CapabilitySet {
 // releaseSlots releases every active slot a task holds (entering PARKED yields
 // compute immediately) and reports how many it released.
 func (t *tc) releaseSlots(taskID string) (int, error) {
+	// Every squad turn that held one of these slots ends with it, and the Lead
+	// capability of the task dies with the lease the slots belonged to.
+	if err := t.interruptTaskTurns(taskID, "task_slots_released"); err != nil {
+		return 0, err
+	}
 	res, err := t.tx.ExecContext(t.ctx, `UPDATE seat_slots SET state='released', released_at=? WHERE task_id=? AND state='active'`, t.now, taskID)
 	if err != nil {
 		return 0, err
@@ -181,9 +187,10 @@ func (t *tc) yieldLeadSlot(task taskRow, why string) error {
 // leadIdle reports whether the task's Lead has deliberately yielded its slot: a
 // verified commit awaits independent review.
 func (t *tc) leadIdle(taskID string) (bool, error) {
-	var status string
-	err := t.tx.QueryRowContext(t.ctx, `SELECT evidence_floor_status FROM tasks WHERE task_id=?`, taskID).Scan(&status)
-	return status == string(contract.FloorPendingBeforeAcceptance), err
+	var status, kind string
+	err := t.tx.QueryRowContext(t.ctx, `SELECT evidence_floor_status, runner_kind FROM tasks WHERE task_id=?`, taskID).Scan(&status, &kind)
+	// A squad task's Lead holds compute only while one of its turns runs.
+	return status == string(contract.FloorPendingBeforeAcceptance) || contract.RunnerKind(kind) == contract.RunnerSLP, err
 }
 
 // leadAwaitingReviewAtEpoch reports whether reactivating the task should not
@@ -212,10 +219,12 @@ func (t *tc) resetFloorForNewEpoch(taskID string) error {
 
 // pickHost returns the least-loaded online, non-draining host with a free
 // slot (ties broken by host ID). When there is none the reason says why.
-func (t *tc) pickHost() (hostID, reason string, err error) {
+func (t *tc) pickHost(kind contract.RunnerKind) (hostID, reason string, err error) {
 	const used = `(SELECT COUNT(*) FROM seat_slots s WHERE s.host_id=h.host_id AND s.state='active')`
-	err = t.tx.QueryRowContext(t.ctx, `SELECT h.host_id FROM hosts h WHERE h.status='online' AND h.draining=0 AND `+used+` < h.quota_limit
-		ORDER BY `+used+`, h.host_id LIMIT 1`).Scan(&hostID)
+	// A host is a candidate only for the runner kinds it reported.
+	const runs = `EXISTS (SELECT 1 FROM json_each(h.runner_kinds) WHERE value=?)`
+	err = t.tx.QueryRowContext(t.ctx, `SELECT h.host_id FROM hosts h WHERE h.status='online' AND h.draining=0 AND `+runs+` AND `+used+` < h.quota_limit
+		ORDER BY `+used+`, h.host_id LIMIT 1`, string(kind)).Scan(&hostID)
 	if err == nil {
 		return hostID, "", nil
 	}
@@ -223,7 +232,7 @@ func (t *tc) pickHost() (hostID, reason string, err error) {
 		return "", "", err
 	}
 	var eligible int
-	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM hosts WHERE status='online' AND draining=0`).Scan(&eligible); err != nil {
+	if err := t.tx.QueryRowContext(t.ctx, `SELECT COUNT(*) FROM hosts h WHERE h.status='online' AND h.draining=0 AND `+runs, string(kind)).Scan(&eligible); err != nil {
 		return "", "", err
 	}
 	if eligible == 0 {
@@ -259,13 +268,16 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 		}
 		_, err := t.event(task.ID, task.Project, "task.lead_idle", fmt.Sprintf("Task active without Lead slot: verified commit awaits independent review (lease epoch %d)", task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
 			map[string]any{"leaseEpoch": task.Epoch, "reason": "awaiting_independent_review"})
+		if err == nil && task.RunnerKind == contract.RunnerSLP {
+			return true, "", t.wakeLead(task, "task_placed")
+		}
 		return true, "", err
 	}
 	hostID := task.Home
 	if hostID == "" {
 		var reason string
 		var err error
-		if hostID, reason, err = t.pickHost(); err != nil || hostID == "" {
+		if hostID, reason, err = t.pickHost(task.RunnerKind); err != nil || hostID == "" {
 			return false, reason, err
 		}
 	} else {
@@ -279,6 +291,13 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 			return false, WaitHomeHostUnavail, nil
 		case h.Draining:
 			return false, WaitHomeHostDraining, nil
+		}
+		can, err := t.hostRunsKind(hostID, task.RunnerKind)
+		if err != nil {
+			return false, "", err
+		}
+		if !can {
+			return false, WaitHomeHostUnavail, nil
 		}
 		used, err := t.hostUsed(hostID)
 		if err != nil {
@@ -306,6 +325,9 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET lease_epoch=?, updated_at=? WHERE task_id=?`, next, t.now, task.ID); err != nil {
 			return false, "", err
 		}
+		if err := t.revokeLeadCapabilities(task.ID, "lease_epoch_changed"); err != nil {
+			return false, "", err
+		}
 		if _, err := t.event(task.ID, task.Project, "lease.advanced", fmt.Sprintf("Lease epoch %d -> %d on placement after the prior row had already ended (host %s)", task.Epoch, next, hostID), who{surface: "core", channel: "scheduler"}, "ok",
 			map[string]any{"hostId": hostID, "previousEpoch": task.Epoch, "leaseEpoch": next, "reason": "placement_after_ended_lease"}); err != nil {
 			return false, "", err
@@ -315,9 +337,13 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 		}
 		task.Epoch = next
 	}
-	if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, driver_id, read_only, lease_epoch, state, started_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-		newID("slot_"), task.ID, hostID, "lead", "", 0, task.Epoch, "active", t.now); err != nil {
-		return false, "", err
+	// A squad task's Lead is charged compute per turn (ClaimHostTurn), not per
+	// placement: placing it grants the lease and homes it, and wakes its Lead.
+	if task.RunnerKind != contract.RunnerSLP {
+		if _, err := t.tx.ExecContext(t.ctx, `INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, driver_id, read_only, lease_epoch, state, started_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+			newID("slot_"), task.ID, hostID, "lead", "", 0, task.Epoch, "active", t.now); err != nil {
+			return false, "", err
+		}
 	}
 	if task.Home == "" {
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET home_host_id=? WHERE task_id=?`, hostID, task.ID); err != nil {
@@ -333,9 +359,15 @@ func (t *tc) place(task taskRow) (bool, string, error) {
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='active', lifecycle_tier='ACTIVE', waiting_reason='', queued_at=NULL, wait_deadline_at=NULL, ever_started=1, archive_grace_until=NULL, archive_claimed_at=NULL, updated_at=? WHERE task_id=?`, t.now, task.ID); err != nil {
 		return false, "", err
 	}
-	_, err = t.event(task.ID, task.Project, "task.placed", fmt.Sprintf("Lead slot acquired on host %s (lease epoch %d)", hostID, task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
-		map[string]any{"hostId": hostID, "leaseEpoch": task.Epoch})
-	return true, "", err
+	if _, err = t.event(task.ID, task.Project, "task.placed", fmt.Sprintf("Lead slot acquired on host %s (lease epoch %d)", hostID, task.Epoch), who{surface: "core", channel: "scheduler"}, "ok",
+		map[string]any{"hostId": hostID, "leaseEpoch": task.Epoch}); err != nil {
+		return false, "", err
+	}
+	if task.RunnerKind == contract.RunnerSLP {
+		task.Home = hostID
+		return true, "", t.wakeLead(task, "task_placed")
+	}
+	return true, "", nil
 }
 
 func waitReasonForStop(s contract.StopState) string {
@@ -351,6 +383,9 @@ func waitReasonForStop(s contract.StopState) string {
 // hold parks a task as parked_waiting outside the scheduling queue: it stays
 // until a human resumes it.
 func (t *tc) hold(taskID, reason string) error {
+	if err := t.revokeLeadCapabilities(taskID, "task_held:"+reason); err != nil {
+		return err
+	}
 	_, err := t.tx.ExecContext(t.ctx, `UPDATE tasks SET status='parked_waiting', lifecycle_tier='PARKED', waiting_reason=?, queued_at=NULL, wait_deadline_at=NULL, updated_at=? WHERE task_id=?`, reason, t.now, taskID)
 	return err
 }
@@ -718,6 +753,11 @@ func (e *Engine) releaseSlot(ctx context.Context, hostID, taskID, seatID, slotID
 		if seat == "lead" {
 			return invalid("lead_slot_not_releasable", "the Lead slot follows the task's state (park, stop, archive); it is not released directly")
 		}
+		if bound, err := t.count(`SELECT COUNT(*) FROM seat_turns WHERE slot_id=?`, slotID); err != nil {
+			return err
+		} else if bound > 0 {
+			return invalid("turn_bound_slot", "the slot belongs to a squad turn: it is released by completing, failing or reconciling the turn")
+		}
 		if _, err := t.tx.ExecContext(t.ctx, `UPDATE seat_slots SET state='released', released_at=? WHERE slot_id=?`, t.now, slotID); err != nil {
 			return err
 		}
@@ -767,6 +807,9 @@ func (e *Engine) AcquireLeadSlot(ctx context.Context, hostID string, leaseEpoch 
 		if err != nil {
 			return err
 		}
+		if task.RunnerKind == contract.RunnerSLP {
+			return t.conflict(task.ID, task.Project, who{surface: SurfaceHost, channel: hostID}, "task.lead_slot", contract.CodeRunnerKind, "a squad task's Lead holds compute per turn, never a task-wide Lead slot")
+		}
 		has, err := t.hasLeadSlot(task.ID)
 		if err != nil || has {
 			return err
@@ -806,7 +849,8 @@ func (e *Engine) ReleaseHostReadOnlySlots(ctx context.Context, hostID string) (i
 	err := e.run(ctx, func(t *tc) error {
 		released = 0
 		rows, err := t.tx.QueryContext(t.ctx, `SELECT s.slot_id, s.task_id, t.project_id, s.seat_id FROM seat_slots s JOIN tasks t ON t.task_id=s.task_id
-			WHERE s.host_id=? AND s.state='active' AND s.read_only=1 ORDER BY s.rowid`, hostID)
+			WHERE s.host_id=? AND s.state='active' AND s.read_only=1
+			AND NOT EXISTS (SELECT 1 FROM seat_turns u WHERE u.slot_id=s.slot_id) ORDER BY s.rowid`, hostID)
 		if err != nil {
 			return err
 		}

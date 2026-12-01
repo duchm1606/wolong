@@ -24,7 +24,7 @@ func TestAssumptionsMigrationFreshDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if v, _ := st.SchemaVersion(bg); v != 9 {
+	if v, _ := st.SchemaVersion(bg); v != 10 {
 		t.Fatalf("version %d", v)
 	}
 	db := st.DB()
@@ -75,7 +75,7 @@ func TestAssumptionsMigrationPopulatedV5Database(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	defer db.Close()
 	ms, err := loadMigrations()
-	if err != nil || len(ms) != 9 {
+	if err != nil || len(ms) != 10 {
 		t.Fatal(err, len(ms))
 	}
 	if ms[5].version != 6 {
@@ -92,7 +92,7 @@ func TestAssumptionsMigrationPopulatedV5Database(t *testing.T) {
 	}
 	var v int
 	_ = db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&v)
-	if v != 9 {
+	if v != 10 {
 		t.Fatalf("version %d", v)
 	}
 	wantAllAssumptionColumns(t, db)

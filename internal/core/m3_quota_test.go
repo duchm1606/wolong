@@ -45,7 +45,7 @@ func TestSeatSlotQuotaCeilingIsEnforcedByTheLedger(t *testing.T) {
 	setQuota(t, v, hostLocal, 1)
 	id := v.Task("Q-T")
 	ins := func(slot string) error {
-		_, err := v.St.DB().Exec(`INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, state, started_at) VALUES (?,?,?,?,?,1)`, slot, id, hostLocal, "scout_"+slot, "active")
+		_, err := v.St.DB().Exec(`INSERT INTO seat_slots(slot_id, task_id, host_id, seat_id, read_only, snapshot_ref, state, started_at) VALUES (?,?,?,?,1,'abc',?,1)`, slot, id, hostLocal, "scout_"+slot, "active")
 		return err
 	}
 	if err := ins("raw1"); err == nil {

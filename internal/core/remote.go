@@ -181,7 +181,9 @@ func (e *Engine) ListPlacedSeats(ctx context.Context, hostID string) ([]contract
 				s.seat_id, COALESCE(d.role,''), s.driver_id, COALESCE(d.model,''), COALESCE(d.thinking,''), s.lease_epoch, s.snapshot_ref,
 				COALESCE(d.review_index,0), COALESCE(d.review_total,0), COALESCE(d.base_commit,''), COALESCE(d.seat_timeout_ms,0), s.started_at
 			FROM seat_slots s JOIN tasks t ON t.task_id=s.task_id LEFT JOIN seat_dispatches d ON d.slot_id=s.slot_id
-			WHERE s.host_id=? AND s.state='active' AND s.read_only=1 ORDER BY s.started_at, s.rowid`, hostID)
+			WHERE s.host_id=? AND s.state='active' AND s.read_only=1
+			AND NOT EXISTS (SELECT 1 FROM seat_turns u WHERE u.slot_id=s.slot_id)
+			ORDER BY s.started_at, s.rowid`, hostID)
 		if err != nil {
 			return err
 		}
