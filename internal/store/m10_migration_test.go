@@ -18,7 +18,7 @@ func TestM10MigrationPopulatedV8Database(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	defer db.Close()
 	ms, err := loadMigrations()
-	if err != nil || len(ms) != 9 {
+	if err != nil || len(ms) != 10 {
 		t.Fatal(err, len(ms))
 	}
 	if ms[8].version != 9 || !strings.Contains(ms[8].sql, "builder_driver_id") || !strings.Contains(ms[8].sql, "seat_timeout_ms") {

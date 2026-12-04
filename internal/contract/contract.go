@@ -146,6 +146,10 @@ type NormalizedSignal struct {
 	SignalKind        SignalKind       `json:"signalKind"`
 	Actor             Actor            `json:"actor"`
 	UntrustedPayload  UntrustedPayload `json:"untrustedPayload"`
+	// RunnerKind names the runner strategy for a task this signal opens; empty
+	// means the fixed pipeline. It is read only when a signal creates a task,
+	// and a task's runner kind never changes afterwards.
+	RunnerKind RunnerKind `json:"runnerKind,omitempty"`
 }
 
 // ChannelContext locates a reply inside a chat surface.

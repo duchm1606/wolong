@@ -230,3 +230,23 @@ func (v *Env) Str(q string, args ...any) string {
 	}
 	return s.String
 }
+
+// EnableSLP reports the squad runner capability on host (as that host's runner
+// does on every heartbeat): without it the host is pipeline-only.
+func (v *Env) EnableSLP(host string) {
+	v.T.Helper()
+	_, err := v.E.HostHeartbeat(context.Background(), host, contract.HostHeartbeat{RunnerKinds: []string{string(contract.RunnerPipeline), string(contract.RunnerSLP)}})
+	must(v.T, err)
+}
+
+// SLPTask opens a write-granted squad task in proj_a via an autostart signal.
+// The squad-capable host must already be enabled (EnableSLP) for it to be placed.
+func (v *Env) SLPTask(refID string) string {
+	v.T.Helper()
+	r, err := v.E.IngestSignal(context.Background(), v.Signal(ConnA, contract.WorkRequested, "issue", refID, func(s *contract.NormalizedSignal) { s.RunnerKind = contract.RunnerSLP }))
+	must(v.T, err)
+	if !r.Created || !r.WriteAuthority {
+		v.T.Fatalf("fixture squad task %s: %+v", refID, r)
+	}
+	return r.TaskID
+}
