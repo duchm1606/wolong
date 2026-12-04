@@ -24,7 +24,7 @@ export function TailPanel({ taskId, seat, pollMs = 2000 }: { taskId: string; sea
 
   return (
     <div className="flex flex-col gap-2" aria-label="Tail" role="region">
-      <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
         <span className="font-semibold text-ink">Tail</span>
         {meta && (
           <>
@@ -48,7 +48,7 @@ export function TailPanel({ taskId, seat, pollMs = 2000 }: { taskId: string; sea
           {!["host_offline", "archived_summary_only", "purged"].includes(meta.availability) && `Availability: ${humanize(meta.availability)}`}
         </div>
       )}
-      <div className="max-h-72 overflow-auto rounded-md border border-line bg-subtle p-2 font-mono text-[12px] leading-5" data-testid="tail-lines" tabIndex={0}>
+      <div className="max-h-72 overflow-auto rounded-md border border-line bg-subtle p-2 font-mono text-xs leading-5" data-testid="tail-lines" tabIndex={0}>
         {lines.length === 0 && !loading && !error && <div className="text-muted">No activity recorded yet.</div>}
         {lines.map((l) => (
           <div key={lineKey(l)} className="flex gap-2" data-kind={l.kind}>
@@ -61,7 +61,7 @@ export function TailPanel({ taskId, seat, pollMs = 2000 }: { taskId: string; sea
         ))}
         <div ref={endRef} />
       </div>
-      <div className="text-[11px] text-muted">Seat output is untrusted external text, shown as plain text.</div>
+      <div className="text-xs text-muted">Seat output is untrusted external text, shown as plain text.</div>
     </div>
   );
 }

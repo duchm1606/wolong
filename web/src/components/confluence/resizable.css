@@ -1,0 +1,100 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-rszc {
+  @apply [--ui-rszc-line:var(--aui-border,_rgba(0,_0,_0,_0.06))];
+  @apply [--ui-rszc-line-active:rgba(0,_0,_0,_0.22)];
+  @apply [--ui-rszc-grip:var(--aui-surface,_#ffffff)];
+  @apply [--ui-rszc-grip-edge:rgba(0,_0,_0,_0.1)];
+  @apply [--ui-rszc-focus:var(--aui-focus,_rgba(0,_96,_226,_0.7))];
+  @apply [--ui-rszc-ease:var(--aui-ease,_cubic-bezier(0.22,_1,_0.36,_1))];
+
+  /* Fills what it is put in; the panes share it by their sizes */
+  @apply [display:flex];
+  @apply [box-sizing:border-box];
+  @apply [width:100%];
+  @apply [height:100%];
+  @apply [min-width:0];
+  @apply [min-height:0];
+  @apply [overflow:hidden];
+}
+.ui-rszc[data-direction="vertical"] { @apply [flex-direction:column]; }
+.ui-rszc *, .ui-rszc *::before, .ui-rszc *::after { @apply [box-sizing:border-box]; }
+.ui-rszc[data-resizing] { @apply [user-select:none]; @apply [-webkit-user-select:none]; }
+.ui-rszc[data-direction="horizontal"][data-resizing] { @apply [cursor:col-resize]; }
+.ui-rszc[data-direction="vertical"][data-resizing] { @apply [cursor:row-resize]; }
+/* While dragging, iframes and text under the pointer don't catch it */
+.ui-rszc[data-resizing] > .ui-rszc__panel { @apply [pointer-events:none]; }
+
+/* A pane: its share of the room, never pushed wider by its content; it scrolls when the content doesn't fit */
+.ui-rszc__panel { @apply [position:relative]; @apply [min-width:0]; @apply [min-height:0]; @apply [overflow:auto]; }
+.ui-rszc[data-snap] > .ui-rszc__panel { @apply [transition:flex-grow_220ms_var(--ui-rszc-ease)]; }
+
+/* The handle: a 0.5px hairline in the layout, a 12px grab strip over it */
+.ui-rszc__handle {
+  @apply [position:relative];
+  @apply [z-index:1];
+  @apply [flex:none];
+  @apply [outline:none];
+  @apply [touch-action:none];
+  @apply [user-select:none];
+  @apply [border:0_solid_var(--ui-rszc-line)];
+  @apply [transition:border-color_150ms_ease];
+}
+/* A border, so it stays one crisp device pixel on any screen */
+.ui-rszc[data-direction="horizontal"] > .ui-rszc__handle { @apply [width:0]; @apply [border-inline-start-width:0.5px]; @apply [cursor:col-resize]; }
+.ui-rszc[data-direction="vertical"] > .ui-rszc__handle { @apply [height:0]; @apply [border-top-width:0.5px]; @apply [cursor:row-resize]; }
+.ui-rszc__handle::after { @apply [content:""]; @apply [position:absolute]; @apply [border-radius:4px]; }
+.ui-rszc[data-direction="horizontal"] > .ui-rszc__handle::after { @apply [top:0]; @apply [bottom:0]; @apply [left:-6px]; @apply [right:-6px]; }
+.ui-rszc[data-direction="vertical"] > .ui-rszc__handle::after { @apply [left:0]; @apply [right:0]; @apply [top:-6px]; @apply [bottom:-6px]; }
+/* The line firms up under the pointer (after a short rest, so passing over it stays calm) and while dragging */
+.ui-rszc__handle:hover { @apply [border-color:var(--ui-rszc-line-active)]; @apply [transition-delay:120ms]; }
+.ui-rszc__handle[data-dragging], .ui-rszc__handle:focus-visible { @apply [border-color:var(--ui-rszc-line-active)]; @apply [transition-delay:0ms]; }
+/* Keyboard focus: the ring around the grab strip, inside it, so the panes' edges never cut it */
+.ui-rszc__handle:focus-visible::after { @apply [outline:2px_solid_var(--ui-rszc-focus)]; @apply [outline-offset:-2px]; }
+
+/* The grip: a small white pill on the line */
+.ui-rszc__grip {
+  @apply [position:absolute];
+  @apply [z-index:1];
+  @apply [top:50%];
+  @apply [left:50%];
+  @apply [transform:translate(-50%,_-50%)];
+  @apply [border-radius:999px];
+  @apply [background:var(--ui-rszc-grip)];
+  @apply [box-shadow:0_0_0_0.5px_var(--ui-rszc-grip-edge),_0_1px_2px_rgba(0,_0,_0,_0.06)];
+  @apply [pointer-events:none];
+}
+.ui-rszc[data-direction="horizontal"] .ui-rszc__grip { @apply [width:6px]; @apply [height:24px]; }
+.ui-rszc[data-direction="vertical"] .ui-rszc__grip { @apply [width:24px]; @apply [height:6px]; }
+
+/* Touch screens: a wider strip for the finger and a bigger grip */
+@media (pointer: coarse) {
+  .ui-rszc[data-direction="horizontal"] > .ui-rszc__handle::after { @apply [left:-12px]; @apply [right:-12px]; }
+  .ui-rszc[data-direction="vertical"] > .ui-rszc__handle::after { @apply [top:-12px]; @apply [bottom:-12px]; }
+  .ui-rszc[data-direction="horizontal"] .ui-rszc__grip { @apply [width:8px]; @apply [height:32px]; }
+  .ui-rszc[data-direction="vertical"] .ui-rszc__grip { @apply [width:32px]; @apply [height:8px]; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-rszc[data-snap] > .ui-rszc__panel { @apply [transition:none]; }
+  .ui-rszc__handle { @apply [transition:none]; }
+}
+
+/* Windows high contrast: the line keeps a system color */
+@media (forced-colors: active) {
+  .ui-rszc__handle { @apply [border-color:CanvasText]; }
+}
+
+/* Dark mode: follows a .dark class or data-theme="dark" on any ancestor, e.g. <html> */
+:where(.dark, [data-theme="dark"]) .ui-rszc {
+  @apply [--ui-rszc-line:var(--aui-border,_rgba(255,_255,_255,_0.08))];
+  @apply [--ui-rszc-line-active:rgba(255,_255,_255,_0.3)];
+  @apply [--ui-rszc-grip:var(--aui-surface,_#1f1f22)];
+  @apply [--ui-rszc-grip-edge:rgba(255,_255,_255,_0.16)];
+  @apply [--ui-rszc-focus:var(--aui-focus,_rgba(77,_141,_255,_0.8))];
+}
+[style*="--aui-tw-flex:"] {
+  @apply [flex:var(--aui-tw-flex)]!
+}
+

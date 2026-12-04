@@ -79,8 +79,9 @@ function taskAgent(p: TaskPicture): FleetAgent {
 }
 
 /** Hosts -> the tasks homed there -> each task's active seats. Done tasks are left out unless asked for. */
-export function buildFleet(doc: ViewDoc, opts: { showDone?: boolean } = {}): FleetAgent[] {
-  const all = pictures(doc).filter((p) => opts.showDone || p.row.status !== "done");
+export function buildFleet(doc: ViewDoc, opts: { showDone?: boolean; liveOnly?: boolean } = {}): FleetAgent[] {
+  // liveOnly: just the tasks holding a seat right now, i.e. what each host is actually running.
+  const all = pictures(doc).filter((p) => (opts.showDone || p.row.status !== "done") && (!opts.liveOnly || p.orch.seats.length > 0));
   const known = new Set(doc.hosts.map((h) => h.hostId));
   const hosts: FleetAgent[] = doc.hosts.map((h) => {
     const s = hostStatus(h);

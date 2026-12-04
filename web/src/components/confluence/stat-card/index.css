@@ -1,0 +1,43 @@
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See /catalog/AFFECTUI-LICENSE.txt. */
+.ui-statc { --ui-statc-card: var(--aui-surface, #ffffff); --ui-statc-ink: var(--aui-ink, rgba(0, 0, 0, 0.88)); --ui-statc-strong: var(--aui-ink, #000000); --ui-statc-text: var(--aui-muted, rgba(0, 0, 0, 0.61)); --ui-statc-muted: var(--aui-muted, rgba(0, 0, 0, 0.45)); --ui-statc-line: var(--aui-border, rgba(0, 0, 0, 0.06)); --ui-statc-skel: rgba(0, 0, 0, 0.05); --ui-statc-sheen: rgba(255, 255, 255, 0.7); --ui-statc-good: var(--aui-success, #1e8a4f); --ui-statc-good-bg: color-mix(in srgb, var(--aui-green, #5fc88a) 10%, transparent); --ui-statc-bad: var(--aui-danger, #c4320a); --ui-statc-bad-bg: color-mix(in srgb, var(--aui-red, #f04438) 10%, transparent); --ui-statc-flat-bg: rgba(0, 0, 0, 0.05); --ui-statc-focus: var(--aui-focus, rgba(0, 96, 226, 0.7)); --ui-statc-shadow: var(--aui-shadow-card, 0 0 0 0.5px rgba(0, 0, 0, 0.06), 0 1px 1px -1px rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.05)); --ui-statc-shadow-hover: 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.08), 0 4px 12px -4px rgba(0, 0, 0, 0.08); --ui-statc-ease: var(--aui-ease, cubic-bezier(0.22, 1, 0.36, 1)); box-sizing: border-box; position: relative; display: flex; flex-direction: column; min-width: 0px; border-radius: var(--aui-radius-lg, 10px); background: var(--ui-statc-card); box-shadow: var(--ui-statc-shadow); font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif); font-size: 13px; line-height: 20px; font-weight: 400; color: var(--ui-statc-ink); -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; transition: box-shadow 160ms; }
+.ui-statc *, .ui-statc ::before, .ui-statc ::after { box-sizing: border-box; }
+.ui-statc__hit { position: absolute; inset: 0px; z-index: 0; margin: 0px; padding: 0px; border: 0px; border-radius: inherit; background: none; cursor: pointer; outline: none; }
+.ui-statc[data-link]:hover { box-shadow: var(--ui-statc-shadow-hover); }
+.ui-statc:has(.ui-statc__hit:focus-visible) { outline: 2px solid var(--ui-statc-focus); outline-offset: 2px; }
+.ui-statc[data-link] .ui-statc__body, .ui-statc[data-link] .ui-statc__footer { position: relative; z-index: 1; pointer-events: none; }
+.ui-statc[data-link] .ui-statc__chart, .ui-statc[data-link] .ui-statc__action { pointer-events: auto; }
+.ui-statc__body > *, .ui-statc__footer { transition: opacity 260ms; }
+.ui-statc[data-dim] .ui-statc__body > *, .ui-statc[data-dim] .ui-statc__footer { opacity: 0.45; }
+.ui-statc[data-dim][data-link]:hover .ui-statc__body > *, .ui-statc[data-dim][data-link]:hover .ui-statc__footer { opacity: 0.75; }
+.ui-statc__body { display: grid; grid-template-columns: minmax(0px, 1fr); row-gap: 12px; padding: 14px 16px 16px; }
+.ui-statc[data-layout="inline"] .ui-statc__body { grid-template-columns: minmax(0px, 1fr) minmax(0px, 44%); column-gap: 16px; align-items: end; }
+.ui-statc__text { position: relative; min-width: 0px; }
+.ui-statc__action { float: right; margin: -4px -6px 0px 8px; }
+.ui-statc__label { display: flex; align-items: center; gap: 6px; margin: 0px; font-size: 13px; line-height: 20px; color: var(--ui-statc-text); }
+.ui-statc__label > span:last-child { min-width: 0px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-statc__icon { display: inline-flex; flex: 0 0 auto; width: 16px; height: 16px; color: var(--ui-statc-muted); }
+.ui-statc__icon svg { width: 16px; height: 16px; }
+.ui-statc__value { margin: 2px 0px 0px; font-size: 24px; font-weight: 500; line-height: 32px; letter-spacing: -0.24px; color: var(--ui-statc-strong); overflow-wrap: anywhere; }
+.ui-statc__meta { display: flex; align-items: center; gap: 6px; min-width: 0px; margin: 4px 0px 0px; font-size: 12px; line-height: 16px; color: var(--ui-statc-muted); }
+.ui-statc__change { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; height: 20px; padding: 0px 6px; border-radius: var(--aui-radius-sm, 5px); background: var(--ui-statc-flat-bg); font-weight: 500; color: var(--ui-statc-text); white-space: nowrap; }
+.ui-statc__change[data-good=""] { background: var(--ui-statc-good-bg); color: var(--ui-statc-good); }
+.ui-statc__change[data-good="no"] { background: var(--ui-statc-bad-bg); color: var(--ui-statc-bad); }
+.ui-statc__change svg { width: 7px; height: 7px; }
+.ui-statc__vs { min-width: 0px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-statc__chart { min-width: 0px; }
+.ui-statc__footer { overflow-wrap: anywhere; margin-top: auto; padding: 10px 16px; border-top: 0.5px solid var(--ui-statc-line); font-size: 12px; line-height: 16px; color: var(--ui-statc-muted); }
+.ui-statc__skel { position: relative; display: block; overflow: hidden; border-radius: 4px; background: var(--ui-statc-skel); }
+.ui-statc__skel::after { content: ""; position: absolute; inset: 0px; background: linear-gradient(90deg, transparent, var(--ui-statc-sheen), transparent); transform: translateX(-100%); animation: 1600ms ease-in-out 0s infinite normal none running ui-statc-sheen; }
+.ui-statc__skel--value, .ui-statc__skel--change { display: inline-block; vertical-align: middle; }
+.ui-statc__skel--value { width: 96px; height: 24px; }
+.ui-statc__skel--change { width: 120px; height: 20px; }
+.ui-statc__skel--chart { width: 100%; height: var(--ui-statc-skel-h, 40px); }
+.ui-statc__sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0px, 0px, 0px, 0px); white-space: nowrap; }
+@keyframes ui-statc-sheen {
+  100% { transform: translateX(100%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-statc { transition: none; }
+  .ui-statc__skel::after { animation: auto ease 0s 1 normal none running none; }
+}
+:where(.dark, [data-theme="dark"]) .ui-statc { --ui-statc-card: var(--aui-surface, #1c1c1e); --ui-statc-ink: var(--aui-ink, rgba(255, 255, 255, 0.9)); --ui-statc-strong: var(--aui-ink, #ffffff); --ui-statc-text: var(--aui-muted, rgba(255, 255, 255, 0.62)); --ui-statc-muted: var(--aui-muted, rgba(255, 255, 255, 0.46)); --ui-statc-line: var(--aui-border, rgba(255, 255, 255, 0.08)); --ui-statc-skel: rgba(255, 255, 255, 0.06); --ui-statc-sheen: rgba(255, 255, 255, 0.06); --ui-statc-good: var(--aui-green, #5fc88a); --ui-statc-good-bg: color-mix(in srgb, var(--aui-green, #7dcf9f) 12%, transparent); --ui-statc-bad: var(--aui-danger, #ff8a7a); --ui-statc-bad-bg: color-mix(in srgb, var(--aui-red, #ff6b5f) 12%, transparent); --ui-statc-flat-bg: rgba(255, 255, 255, 0.07); --ui-statc-focus: var(--aui-focus, rgba(77, 141, 255, 0.8)); --ui-statc-shadow: var(--aui-shadow-card, 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.4)); --ui-statc-shadow-hover: 0 0 0 0.5px rgba(255, 255, 255, 0.16), 0 4px 12px -4px rgba(0, 0, 0, 0.6); }

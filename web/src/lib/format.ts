@@ -41,8 +41,26 @@ export function compact(n: number): string {
   return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
 }
 
+/** A ledger event kind ("task.facts_recorded") as words ("Task facts recorded"). Kinds are daemon-originated, never free text. */
+export function eventLabel(kind: string): string {
+  const words = kind.replace(/[._]+/g, " ").trim();
+  return words ? words[0]!.toUpperCase() + words.slice(1) : "Event";
+}
+
 export function humanize(s: string): string {
   return s.replace(/_/g, " ");
+}
+
+/**
+ * A wire value or server label in sentence case: "PARKED" -> "Parked", "half_open" -> "Half open",
+ * "Waiting (CI / Quota)" -> "Waiting (CI / quota)". Acronyms inside mixed-case text are left alone.
+ */
+export function sentence(s: string): string {
+  const text = humanize(s).trim();
+  if (!text) return "";
+  const shouting = !/[a-z]/.test(text);
+  const words = shouting ? text.toLowerCase() : text.replace(/\b[A-Z][a-z]+\b/g, (w) => w.toLowerCase());
+  return words[0]!.toUpperCase() + words.slice(1);
 }
 
 export type CostKind = "none" | "unknown" | "partial" | "known";

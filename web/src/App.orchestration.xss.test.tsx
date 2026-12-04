@@ -44,14 +44,14 @@ describe("orchestration renders untrusted text inertly", () => {
       expect(screen.getAllByText(text, { exact: false }).length, text).toBeGreaterThan(0);
     }
     expect(screen.getByRole("option", { name: new RegExp("L <script>") })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: new RegExp("L2 <img") })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: new RegExp("L2 <img") })).toBeInTheDocument();
     expect(screen.getAllByText(`seat ${SCRIPT}`, { exact: false }).length).toBeGreaterThan(0);
     inertDom();
   });
 
-  it("only http(s) externalRef URLs become links, in the pipeline cards and the thinking preview", async () => {
+  it("only http(s) externalRef URLs become links in the thinking preview; the task list shows the ref as text", async () => {
     await mountApp(hostile(), (d) => (d.state.tail = tailView({ taskId: "task_h", lines: [] })));
-    await waitFor(() => expect(screen.getAllByRole("link", { name: /OK-1/ }).length).toBeGreaterThan(1)); // card + preview source chip
+    await waitFor(() => expect(screen.getAllByRole("link", { name: /OK-1/ }).length).toBeGreaterThan(0)); // the preview source chip
     for (const a of screen.getAllByRole("link", { name: /OK-1/ })) {
       expect(a).toHaveAttribute("href", "https://tracker.example/OK-1");
       expect(a).toHaveAttribute("target", "_blank");
@@ -92,13 +92,20 @@ describe("source guard", () => {
   });
 
   it("every file that renders an href validates it with safeHttpUrl", () => {
-    const withHref = files.filter((p) => /\bhref=/.test(read(p)));
+    // <style href="key"> is React's stylesheet-hoisting key, not a URL anyone can follow.
+    const withHref = files.filter((p) => /\bhref=/.test(read(p).replace(/<style href="[\w-]+"/g, "<style")));
     expect(withHref.length).toBeGreaterThan(0);
-    expect(withHref.filter((p) => !/safeHttpUrl/.test(read(p)))).toEqual([]);
+    // stat-card is the upstream file, unmodified: it can link a whole card through an `href` prop. That prop is
+    // closed off instead of patched: only stats/kit.tsx may import the card, and kit.tsx never passes an href.
+    const statCard = "confluence/stat-card/index.tsx";
+    expect(withHref.filter((p) => !p.endsWith(statCard) && !/safeHttpUrl/.test(read(p)))).toEqual([]);
+    const importers = files.filter((p) => /from "[^"]*\/stat-card"/.test(read(p)));
+    expect(importers.map((p) => p.replace(/^.*src\//, ""))).toEqual(["components/stats/kit.tsx"]);
+    expect(read(importers[0]!)).not.toMatch(/\bhref\b/);
   });
 
   it("adapted Confluence components carry their provenance header", () => {
-    for (const name of ["agent-fleet", "agent-monitor", "agent-queue", "thinking-state", "approval-card", "decision-card"]) {
+    for (const name of ["agent-fleet", "agent-monitor", "agent-queue", "thinking-state", "decision-card"]) {
       const p = files.find((f) => f.endsWith(`confluence/${name}.tsx`));
       expect(p, name).toBeDefined();
       expect(read(p!).slice(0, 1200)).toMatch(/cavaldos\/confluenceUI/);

@@ -15,6 +15,321 @@ body {
   line-height: 20px;
   -webkit-font-smoothing: antialiased;
 }
+::selection {
+  background: color-mix(in srgb, var(--aui-info) 22%, transparent);
+}
+/* Tabular figures wherever numbers are compared down a column or tick live. */
+table,
+time,
+[data-stat],
+[data-testid="live-elapsed"] {
+  font-variant-numeric: tabular-nums;
+}
+/* stat-card (upstream, unmodified) sets its label icon inline on the text baseline, which leaves a 16px mark
+   3px above the 13px label. Sit it on the text box instead so the mark and the label share a centre line. */
+.ui-statc__icon {
+  vertical-align: text-bottom;
+}
+/* Summary cards carry no chart, so the chart band would only add an empty 12px row. */
+[aria-label="Operational summary"] .ui-statc__chart {
+  display: none;
+}
+/* agent-inbox (upstream): its own title bar ("Agents / <title>" and a board/list switch) is replaced by this page's
+   section heading, which also carries the task filter; the lane sparkle says nothing here; lane names follow the
+   page's sentence case at the 12px floor. The upstream sheet is injected at runtime (so it comes later) and uses
+   [data-view] selectors, hence the doubled class. */
+.ui-aic.ui-aic .ui-aic__bar,
+.ui-aic.ui-aic .ui-aic__lane-spark {
+  display: none;
+}
+.ui-aic.ui-aic[data-view] .ui-aic__lane-head {
+  grid-template-columns: auto 1fr;
+  gap: 6px;
+}
+.ui-aic.ui-aic[data-view] .ui-aic__lane-name {
+  font-size: 12px;
+  letter-spacing: 0;
+  text-align: left;
+  text-transform: none;
+}
+.ui-aic.ui-aic[data-view] .ui-aic__count {
+  justify-self: start;
+}
+/* The Done group's fold: a quiet row heading with a chevron that turns when the group is open. Its own lane heading
+   would repeat the word, so the group's inner heading is dropped. */
+.wl-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  margin: 0;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--aui-muted);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.wl-fold:hover,
+.wl-fold[aria-expanded="true"] {
+  color: var(--aui-ink);
+}
+.wl-fold:hover {
+  background: var(--aui-subtle);
+}
+.wl-fold:focus-visible {
+  outline: 2px solid var(--aui-focus);
+  outline-offset: 2px;
+}
+.wl-fold__chevron {
+  flex: none;
+  transition: transform 180ms cubic-bezier(0.32, 0.72, 0.24, 1);
+}
+.wl-fold[aria-expanded="true"] .wl-fold__chevron {
+  transform: rotate(90deg);
+}
+.wl-fold__count {
+  display: grid;
+  place-items: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--aui-subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--aui-muted);
+}
+.wl-fold:hover .wl-fold__count {
+  background: color-mix(in srgb, var(--aui-ink) 10%, transparent);
+}
+.wl-done .ui-aic.ui-aic[data-view] .ui-aic__lane-head {
+  display: none;
+}
+@media (pointer: coarse) {
+  .wl-fold {
+    min-height: 40px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wl-fold,
+  .wl-fold__chevron {
+    transition: none;
+  }
+}
+/* agent-tree (upstream), one small tree per task. The trees flow in columns, each narrow enough that the component
+   stacks its cards (task above, seats indented beneath) instead of spreading them sideways. Released cards keep
+   full strength (60% fails contrast on the small text; the grey status chip already sets them apart), and small
+   text sits at the page's 12px floor. The task whose detail panel is open gets the focus colour on its card. */
+.wl-seat-trees {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  align-items: start;
+  gap: 28px 20px;
+}
+/* A grid item will not shrink below its content by default; the tree measures its own width to choose its layout,
+   so it has to be held to its column. */
+.wl-seat-trees > .ui-agtc {
+  min-width: 0;
+}
+/* The task card heads its column: full width (upstream insets it by one indent), its title on up to two lines
+   rather than cut at the first few words, and no initials tile (every title would read "BY"). */
+.wl-seat-trees .ui-agtc:not([data-wide]) .ui-agtc__root > .ui-agtc__node {
+  width: 100cqw;
+}
+.wl-seat-trees .ui-agtc__root > .ui-agtc__node .ui-agtc__avatar {
+  display: none;
+}
+.wl-seat-trees .ui-agtc__root > .ui-agtc__node .ui-agtc__name {
+  display: -webkit-box;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.wl-seat-tree--open .ui-agtc__root > .ui-agtc__node {
+  box-shadow: 0 0 0 2px var(--aui-focus);
+}
+.ui-agtc.ui-agtc:not([data-picking]) .ui-agtc__node[data-status="queued"],
+.ui-agtc.ui-agtc:not([data-picking]) .ui-agtc__node[data-status="stopped"] {
+  opacity: 1;
+}
+.ui-agtc.ui-agtc .ui-agtc__model,
+.ui-agtc.ui-agtc .ui-agtc__status,
+.ui-agtc.ui-agtc .ui-agtc__cost,
+.ui-agtc.ui-agtc .ui-agtc__fold {
+  font-size: 12px;
+}
+/* The sign-in screen is one field and one button: both get a full 44px target, on any pointer. */
+.wl-signin .ui-tfc.ui-tfc,
+.wl-signin .ui-buttonc.ui-buttonc {
+  --h: 44px;
+}
+.wl-signin .ui-buttonc.ui-buttonc {
+  font-size: 15px;
+}
+/* The provider tile of a seat row in the task detail: the same 22px tile the seat cards use. The OpenAI mark
+   takes its colour from the tree's ink variable, which is set here too so it follows the theme outside a tree. */
+.wl-seat-tile {
+  --ui-agtc-strong: var(--aui-ink);
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  border-radius: 6px;
+  background: var(--aui-surface);
+  box-shadow: 0 0 0 0.5px var(--aui-border), 0 1px 2px 0 rgb(0 0 0 / 0.08);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--aui-muted);
+}
+.wl-seat-tile > svg {
+  width: 13px;
+  height: 13px;
+}
+/* Summary cards are two-up on a phone: let a long label wrap instead of ending in an ellipsis. */
+[aria-label="Operational summary"] .ui-statc__label > span:last-child {
+  white-space: normal;
+}
+/* decision-card (upstream) narrows its fact labels to 56px in a small container, which cuts "Cost of waiting".
+   One fixed label column that fits it keeps every row aligned at any width. */
+.ui-dcc.ui-dcc .ui-dcc__facts > div {
+  grid-template-columns: 104px minmax(0, 1fr);
+}
+.ui-dcc.ui-dcc .ui-dcc__facts dt {
+  max-width: none;
+}
+/* A decision whose ruling loosens policy or cannot be undone: same card, the badge alone turns red. */
+.ui-dcc.wl-decision--risk {
+  --ui-dcc-wait-bg: var(--aui-danger-soft);
+  --ui-dcc-wait-fg: var(--aui-danger);
+}
+/* Skip link: visible only while focused. */
+.wl-skip {
+  position: absolute;
+  left: 8px;
+  top: -48px;
+  z-index: 50;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--aui-primary);
+  color: var(--aui-on-primary);
+}
+.wl-skip:focus {
+  top: 8px;
+}
+/* The wide layout: sections on the left, the selected section, the task detail on the right. The shell is exactly
+   one screen tall and each column scrolls on its own, so reading a long detail never loses your place in the list. */
+.wl-shell {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  height: 100dvh;
+  overflow: hidden;
+}
+.wl-side {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 16px 8px 12px;
+  border-right: 1px solid var(--aui-border);
+}
+.wl-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wl-nav__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  font: inherit;
+  font-weight: 500;
+  color: var(--aui-muted);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.wl-nav__item:hover {
+  background: var(--aui-subtle);
+  color: var(--aui-ink);
+}
+.wl-nav__item[aria-selected="true"] {
+  background: var(--aui-subtle);
+  color: var(--aui-ink);
+}
+.wl-nav__count {
+  margin-left: auto;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--aui-muted);
+}
+/* Three scrolling columns side by side: keep their scrollbars thin and in the palette instead of the system's. */
+.wl-side,
+.wl-shell .ui-rszc__panel,
+.wl-sheet {
+  scrollbar-width: thin;
+  scrollbar-color: var(--aui-border-strong, var(--aui-border)) transparent;
+}
+/* The narrow layout's task detail: a sheet over the right edge, the full screen on a phone. */
+.wl-sheet {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 40;
+  width: min(520px, 100vw);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  background: var(--wl-bg);
+  box-shadow: -1px 0 0 var(--aui-border), -16px 0 40px -24px rgb(0 0 0 / 0.45);
+  outline: none;
+  animation: wl-sheet-in 220ms cubic-bezier(0.32, 0.72, 0.24, 1) both;
+}
+/* The sheet takes focus when it opens so Escape and the screen reader land in it; it is a region, not a control. */
+.wl-sheet:focus-visible {
+  outline: none;
+}
+@keyframes wl-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+@media (pointer: coarse) {
+  .wl-nav__item {
+    min-height: 40px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wl-sheet {
+    animation: none;
+  }
+  .wl-nav__item {
+    transition: none;
+  }
+}
+/* Section tabs on a narrow screen: the strip scrolls sideways, so fade its trailing edge to show there is more. */
+@media (max-width: 720px) {
+  .wl-sections .ui-segc__scroller {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+  }
+  .wl-sections .ui-segc__track {
+    padding-right: 36px;
+  }
+}
 :focus-visible {
   outline: 2px solid var(--aui-focus);
   outline-offset: 2px;

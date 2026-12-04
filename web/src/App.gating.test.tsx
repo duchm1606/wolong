@@ -12,7 +12,7 @@ describe("allowedActions gating", () => {
     doc.hosts = [host({ allowedActions: ["drain", "update_quota"] }), host({ hostId: "h2", label: "box-2", status: "partitioned", allowedActions: ["declare_dead", "update_quota"] }), host({ hostId: "h3", label: "box-3", status: "draining", allowedActions: ["undrain", "update_quota"] })];
     const { user } = await mountApp(doc);
     await gotoSection(user, /Decision Inbox/);
-    expect(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" })).toBeEnabled();
+    expect(screen.getByRole("option", { name: /1\. Keep v1 compat/ })).toBeEnabled();
 
     await gotoSection(user, /Task Board/);
     const t1 = screen.getByRole("group", { name: "Actions for task_CORE-184" });
@@ -54,16 +54,14 @@ describe("allowedActions gating", () => {
   it("service principal gets a clean read-only UI: no choices, no commands, labelled read-only", async () => {
     const { user } = await mountApp(readOnlyDoc());
     await gotoSection(user, /Decision Inbox/);
-    const who = screen.getByLabelText("Signed in principal");
-    expect(within(who).getByText("service")).toBeInTheDocument();
-    expect(within(who).getByText("read-only")).toBeInTheDocument();
+    expect(screen.getByText(/This principal has no actions: the daemon offers service principals read-only access here/)).toBeInTheDocument();
 
     const card = screen.getByRole("article", { name: /Keep legacy v1/ });
-    expect(within(card).queryByRole("group", { name: /Choices for/ })).toBeNull();
-    expect(within(card).getByText("You cannot resolve this decision.")).toBeInTheDocument();
+    expect(within(card).queryByRole("listbox")).toBeNull();
+    expect(within(card).getByRole("list", { name: "Choices (read-only)" })).toBeInTheDocument();
     // choices are still readable, just not buttons
     expect(within(card).getByText(/1\. Keep v1 compat/)).toBeInTheDocument();
-    expect(within(card).queryAllByRole("button").map((b) => b.textContent)).toEqual(["task_CORE-184"]); // the task link only
+    expect(within(card).queryAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Open task task_CORE-184"]); // the task link only
 
     await gotoSection(user, /Task Board/);
     expect(screen.queryAllByRole("group", { name: /Actions for/ })).toHaveLength(0);
@@ -78,7 +76,7 @@ describe("allowedActions gating", () => {
     await gotoSection(user, /Decision Inbox/);
     const mine = screen.getByRole("article", { name: /Keep legacy v1/ });
     const other = screen.getByRole("article", { name: /Other project call/ });
-    expect(within(mine).getByRole("group", { name: /Choices/ })).toBeInTheDocument();
-    expect(within(other).queryByRole("group", { name: /Choices/ })).toBeNull();
+    expect(within(mine).getByRole("listbox")).toBeInTheDocument();
+    expect(within(other).queryByRole("listbox")).toBeNull();
   });
 });

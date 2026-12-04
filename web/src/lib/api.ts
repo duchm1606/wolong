@@ -3,6 +3,8 @@ import type {
   HostCommand,
   HostCommandResult,
   ResolveOutcome,
+  SeatsParams,
+  SeatsResponse,
   StatsResponse,
   TailView,
   TaskCommand,
@@ -146,6 +148,20 @@ export class WolongClient {
     if (params.until !== undefined) q.set("until", String(params.until));
     const qs = q.toString();
     return this.json<StatsResponse>(`/v1/stats${qs ? `?${qs}` : ""}`, { signal });
+  }
+
+  /** GET /v1/seats. A daemon older than M12 answers 404: callers show that the roster is not served, not an empty one. */
+  getSeats(params: SeatsParams = {}, signal?: AbortSignal): Promise<SeatsResponse> {
+    const q = new URLSearchParams();
+    if (params.project) q.set("project", params.project);
+    if (params.host) q.set("host", params.host);
+    if (params.task) q.set("task", params.task);
+    if (params.state && params.state !== "all") q.set("state", params.state);
+    if (params.since !== undefined) q.set("since", String(params.since));
+    if (params.limit !== undefined) q.set("limit", String(params.limit));
+    if (params.cursor) q.set("cursor", params.cursor);
+    const qs = q.toString();
+    return this.json<SeatsResponse>(`/v1/seats${qs ? `?${qs}` : ""}`, { signal });
   }
 
   getTail(taskId: string, opts: { seat?: string; afterSeq?: number } = {}, signal?: AbortSignal): Promise<TailView> {

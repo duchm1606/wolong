@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createProxyHandler, resolveApiTarget } from "../proxy.mjs";
+import { createProxyHandler, resolveApiTarget, resolveOperatorToken } from "../proxy.mjs";
 import { createAppServer, DEFAULT_PORT } from "../server.mjs";
 
 // A local stand-in for `wolong serve`. It records what reached it and speaks the real wire shapes.
@@ -346,5 +346,96 @@ describe("server.mjs: static files + /v1 proxy", () => {
       expect(new TextDecoder().decode((await r.read()).value)).toBe("event: view_changed\ndata: {}\n\n");
       ac.abort();
     });
+  });
+});
+
+describe("server-held token: the page opens without asking for one", () => {
+  /** A raw request, so Host / Origin can be set the way a browser (or an attacker's page) would. */
+  const raw = (base: string, opts: { method?: string; path?: string; headers?: Record<string, string>; body?: string } = {}) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const u = new URL(base);
+      const req = http.request({ host: u.hostname, port: u.port, method: opts.method ?? "GET", path: opts.path ?? "/v1/view", headers: opts.headers }, (res) => {
+        let body = "";
+        res.on("data", (c) => (body += c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      });
+      req.on("error", reject);
+      req.end(opts.body);
+    });
+
+  async function withSignedInProxy<T>(fn: (base: string) => Promise<T>): Promise<T> {
+    const proxy = http.createServer(createProxyHandler({ target: resolveApiTarget(upstreamUrl), token: "good" }));
+    const base = await listen(proxy);
+    try {
+      return await fn(base);
+    } finally {
+      await close(proxy);
+    }
+  }
+
+  it("signs the request in itself, replacing whatever the browser sent", async () => {
+    await withSignedInProxy(async (base) => {
+      expect((await raw(base)).status).toBe(200);
+      expect(seen[0]!.headers.authorization).toBe("Bearer good");
+      expect((await raw(base, { headers: { authorization: "Bearer server-session" } })).status).toBe(200);
+      expect(seen[1]!.headers.authorization).toBe("Bearer good");
+    });
+  });
+
+  it("accepts a same-origin request and refuses one another origin started, before it reaches the daemon", async () => {
+    await withSignedInProxy(async (base) => {
+      const host = new URL(base).host;
+      expect((await raw(base, { headers: { origin: `http://${host}` } })).status).toBe(200);
+      seen = [];
+      const evil = await raw(base, { method: "POST", path: "/v1/decisions/dec_1/resolve", headers: { origin: "https://evil.example", "content-type": "text/plain" }, body: '{"expectedDecisionRevision":1,"choiceId":"x"}' });
+      expect(evil.status).toBe(403);
+      expect(JSON.parse(evil.body).error.code).toBe("cross_origin");
+      expect((await raw(base, { headers: { origin: "null" } })).status).toBe(403);
+      expect((await raw(base, { headers: { "sec-fetch-site": "cross-site" } })).status).toBe(403);
+      expect(seen).toHaveLength(0);
+    });
+  });
+
+  it("answers only as localhost, so a rebound DNS name cannot borrow the token", async () => {
+    await withSignedInProxy(async (base) => {
+      const rebound = await raw(base, { headers: { host: "attacker.example:4173" } });
+      expect(rebound.status).toBe(403);
+      expect(JSON.parse(rebound.body).error.code).toBe("host_not_allowed");
+      expect(seen).toHaveLength(0);
+      expect((await raw(base, { headers: { host: "localhost:4173" } })).status).toBe(200);
+    });
+  });
+
+  it("tells the web app which mode it is in, and stays in the paste-a-token mode by default", async () => {
+    const dist = fs.mkdtempSync(path.join(os.tmpdir(), "wolong-web-auth-"));
+    fs.writeFileSync(path.join(dist, "index.html"), "<!doctype html>");
+    for (const [token, mode] of [["good", "proxy"], [null, "token"]] as const) {
+      const app = createAppServer({ distDir: dist, api: upstreamUrl, token });
+      const base = await listen(app);
+      try {
+        const res = await fetch(`${base}/auth-mode.json`);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(await res.json()).toEqual({ mode });
+        if (!token) expect((await fetch(`${base}/v1/view`)).status).toBe(401); // nothing is added for the browser
+      } finally {
+        await close(app);
+      }
+    }
+    fs.rmSync(dist, { recursive: true, force: true });
+  });
+
+  it("reads the token from WOLONG_TOKEN, a token file, or the daemon's local tokens file", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wolong-web-token-"));
+    const plain = path.join(dir, "token");
+    const tokens = path.join(dir, "wolong-local-tokens.json");
+    fs.writeFileSync(plain, "tok-plain\n");
+    fs.writeFileSync(tokens, JSON.stringify({ human: { token: "tok-human" }, service: { token: "tok-service" } }));
+    expect(resolveOperatorToken({})).toBeNull();
+    expect(resolveOperatorToken({ WOLONG_TOKEN: " tok-env " })).toBe("tok-env");
+    expect(resolveOperatorToken({ WOLONG_TOKEN_FILE: plain })).toBe("tok-plain");
+    expect(resolveOperatorToken({ WOLONG_TOKEN_FILE: tokens })).toBe("tok-human");
+    fs.writeFileSync(tokens, "{}");
+    expect(() => resolveOperatorToken({ WOLONG_TOKEN_FILE: tokens })).toThrow(/no operator token/);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

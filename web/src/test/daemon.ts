@@ -1,6 +1,6 @@
 import { vi } from "vitest";
 import { normalizeEtag } from "../lib/api";
-import type { StatsResponse, TailView, ViewDoc } from "../lib/types";
+import type { SeatsResponse, StatsResponse, TailView, ViewDoc } from "../lib/types";
 
 export interface Call {
   method: string;
@@ -34,6 +34,8 @@ export function createMockDaemon(initial: ViewDoc) {
     token: TOKEN,
     stats: undefined as StatsResponse | undefined,
     tail: undefined as TailView | ((c: Call) => TailView | Response) | undefined,
+    /** GET /v1/seats; undefined answers 404, as a daemon older than the roster does. */
+    seats: undefined as SeatsResponse | ((c: Call) => SeatsResponse | Response) | undefined,
     /** Responds to POSTs; default 200 {}. */
     post: ((_c: Call) => undefined) as (c: Call) => Response | undefined,
     sseStatus: 200,
@@ -85,6 +87,11 @@ export function createMockDaemon(initial: ViewDoc) {
       const t = typeof state.tail === "function" ? state.tail(call) : state.tail;
       if (t instanceof Response) return t;
       return t ? json(200, t, { "Cache-Control": "no-store" }) : apiError(404, "unknown_task", "task does not exist");
+    }
+    if (call.method === "GET" && call.path === "/v1/seats") {
+      const r = typeof state.seats === "function" ? state.seats(call) : state.seats;
+      if (r instanceof Response) return r;
+      return r ? json(200, r) : apiError(404, "not_found", "no route");
     }
     if (call.method === "POST") return state.post(call) ?? json(200, {});
     return apiError(404, "not_found", "no route");

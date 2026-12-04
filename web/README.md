@@ -24,8 +24,9 @@ so `wolong serve` needs no CORS changes.
 
 ## Token
 
-Paste an Operator API token on the sign-in screen and pick where it lives: this tab's
-memory (default), `sessionStorage`, or `localStorage`. It is sent only as
+The sign-in screen asks for one access key (the daemon's Operator API token) and offers
+"Remember this key". Without the tick the key lives in `sessionStorage` (survives a reload,
+gone when the tab closes); with it, in `localStorage` until you sign out. It is sent only as
 `Authorization: Bearer ...` (SSE uses `fetch()` streaming because `EventSource` cannot
 set headers, and `?token=` is rejected by the daemon). Nothing is hardcoded. A 401 or a
 credential-level 403 (`unknown_principal`, `wrong_credential_type`) returns to the sign-in
@@ -60,8 +61,8 @@ current over SSE (`src/lib/orchestration.ts`, pure and unit-tested):
 - *Live monitors*: tasks holding an active seat (at most 6, most recently updated) poll their curated
   `TailView` every 4s with `afterSeq`. The polls go through `WolongClient`, are aborted when the view is left,
   the task finishes, or you sign out, and stop on a refused (401/403) endpoint.
-- *Inline decisions*: open decisions resolve in place (routine tier: decision card; irreversible /
-  policy-loosening: risk-framed approval card). Same contract as the inbox: exactly
+- *Inline decisions*: open decisions resolve in place, all on the same decision card (an irreversible or
+  policy-loosening one carries a red risk badge). Same contract as the inbox: exactly
   `{expectedDecisionRevision, choiceId}`, 409 `stale_revision` / `decision_closed` stay visible, and a
   principal without `resolve_decision` sees the choices as inert text.
 
@@ -70,7 +71,6 @@ Clicking any task title, fleet node or queue chip opens the full `TaskDetail` + 
 ## Components and licensing
 
 `src/components/confluence/` holds (1) unmodified MIT-licensed free components from
-[Confluence UI](https://github.com/cavaldos/confluenceUI), with `AFFECTUI-LICENSE.txt`, and (2) six adapted
-AI-agent components (`agent-fleet`, `agent-monitor`, `agent-queue`, `thinking-state`, `approval-card`,
-`decision-card`) that are **not** MIT-covered upstream and are used under the project owner's authorization.
+[Confluence UI](https://github.com/cavaldos/confluenceUI), with `AFFECTUI-LICENSE.txt`, and (2) five adapted
+AI-agent components (`agent-fleet`, `agent-monitor`, `agent-queue`, `thinking-state`, `decision-card`) that are **not** MIT-covered upstream and are used under the project owner's authorization.
 Read `NOTICE.md` before redistributing. Light/dark `--aui-*` tokens live in `src/styles/theme.css`.

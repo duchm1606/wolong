@@ -58,7 +58,7 @@ export function useDecisionResolver(onOutcome?: (n: ResolveNotice) => void): Dec
           setError(id, closed);
           onOutcome?.({ tone: "warning", ...closed });
         } else if (e instanceof ApiError && e.status === 409 && e.code === "stale_revision") {
-          setError(id, { title: "This decision changed while you were looking at it", text: "Nothing was recorded. The card has been refreshed to the latest revision — review it and choose again." });
+          setError(id, { title: "This decision changed while you were looking at it", text: "Nothing was recorded. The card now shows the latest revision. Review it and choose again." });
         } else if (e instanceof ApiError && e.isAuth) {
           setError(id, { title: e.status === 403 ? "Not permitted to resolve this decision" : "Token rejected", text: describeError(e) });
         } else {

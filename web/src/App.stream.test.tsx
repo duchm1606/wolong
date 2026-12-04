@@ -72,9 +72,9 @@ describe("live view over fetch-based SSE", () => {
     });
     daemon.state.sseStatus = 503;
     daemon.dropStream();
-    expect(await screen.findByText("Live updates paused — reconnecting")).toBeInTheDocument();
+    expect(await screen.findByText("Live updates paused, reconnecting")).toBeInTheDocument();
     daemon.state.sseStatus = 200;
-    await waitFor(() => expect(screen.queryByText("Live updates paused — reconnecting")).toBeNull(), { timeout: 3000 });
+    await waitFor(() => expect(screen.queryByText("Live updates paused, reconnecting")).toBeNull(), { timeout: 3000 });
   });
 
   it("aborts the stream and stops fetching when the app unmounts", async () => {
@@ -106,36 +106,103 @@ describe("live view over fetch-based SSE", () => {
       if (String(i).endsWith("/v1/view")) throw new TypeError("Failed to fetch");
       return orig(i, init);
     });
-    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    // While the stream is live the page refreshes itself: there is no button to press.
+    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
+    expect(screen.queryByText(/^updated /)).toBeNull();
+    daemon.viewChanged("etag-next");
     expect(await screen.findByText(/stale: Cannot reach the Wolong daemon/)).toBeInTheDocument();
     expect(screen.getByText("Keep legacy v1 webhook payload compatibility?")).toBeInTheDocument();
+    // Once a read has failed, the age of what is shown and a manual retry appear.
+    expect(screen.getByText(/^updated /)).toBeInTheDocument();
+    daemon.fetch.mockImplementation(orig);
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByText(/stale: /)).toBeNull());
+    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
+  });
+
+  it("has one theme toggle that flips what is showing and remembers it", async () => {
+    const { user } = await mountApp();
+    const toggle = screen.getByRole("button", { name: "Toggle light or dark theme" });
+    expect(document.documentElement).toHaveAttribute("data-theme", "light"); // follows the system until pressed
+    await user.click(toggle);
+    expect(document.documentElement).toHaveAttribute("data-theme", "dark");
+    expect(window.localStorage.getItem("wolong.theme")).toBe("dark");
+    await user.click(toggle);
+    expect(document.documentElement).toHaveAttribute("data-theme", "light");
+    expect(window.localStorage.getItem("wolong.theme")).toBe("light");
   });
 });
 
 describe("authentication", () => {
-  it("shows the token gate when there is no token, and never preloads one", () => {
+  it("shows the token gate when there is no token, and never preloads one", async () => {
     render(<App />);
-    expect(screen.getByLabelText("Operator token")).toHaveValue("");
-    expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
+    expect(await screen.findByLabelText("Access key")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeDisabled();
   });
 
   it.each([
-    ["memory", null, null],
-    ["session", TOKEN, null],
-    ["local", null, TOKEN],
-  ] as const)("storage choice %s persists the token only where chosen", async (mode, session, local) => {
+    [false, TOKEN, null],
+    [true, null, TOKEN],
+  ] as const)("remember=%s keeps the key only where chosen", async (remember, session, local) => {
     const daemon = createMockDaemon(viewDoc());
     vi.stubGlobal("fetch", daemon.fetch);
     const user = userEvent.setup();
     render(<App />);
-    await user.type(screen.getByLabelText("Operator token"), TOKEN);
-    await user.click(screen.getByRole("radio", { name: new RegExp({ memory: "This tab only", session: "Until the tab closes", local: "Remember on this device" }[mode]) }));
-    await user.click(screen.getByRole("button", { name: "Connect" }));
-    expect(await screen.findByLabelText("Signed in principal")).toHaveTextContent("usr_alice");
+    const key = await screen.findByLabelText("Access key");
+    expect(key).toHaveAttribute("type", "password");
+    await user.type(key, TOKEN);
+    const box = screen.getByRole("checkbox", { name: /Remember this key/ });
+    expect(box).not.toBeChecked();
+    if (remember) await user.click(box);
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBe(session);
     expect(window.localStorage.getItem("wolong.operatorToken")).toBe(local);
     expect(daemon.calls.every((c) => !c.search.includes(TOKEN) && !c.path.includes(TOKEN))).toBe(true);
     expect(document.body.innerHTML).not.toContain(TOKEN);
+  });
+
+  it("can show the key while typing, and hides it again", async () => {
+    vi.stubGlobal("fetch", createMockDaemon(viewDoc()).fetch);
+    const user = userEvent.setup();
+    render(<App />);
+    const key = await screen.findByLabelText("Access key");
+    await user.type(key, "abc");
+    await user.click(screen.getByRole("button", { name: "Show password" }));
+    expect(key).toHaveAttribute("type", "text");
+    await user.click(screen.getByRole("button", { name: "Hide password" }));
+    expect(key).toHaveAttribute("type", "password");
+  });
+
+  describe("when the web server signs in for the browser", () => {
+    /** The mock daemon behind a web server that holds the token: /auth-mode.json says so, and the server's token is the valid one. */
+    function serverSignedIn(valid = true) {
+      const daemon = createMockDaemon(viewDoc());
+      daemon.state.token = valid ? "server-session" : "something-else";
+      const orig = daemon.fetch.getMockImplementation()!;
+      daemon.fetch.mockImplementation(async (i, init) => (String(i).endsWith("/auth-mode.json") ? new Response(JSON.stringify({ mode: "proxy" }), { status: 200, headers: { "Content-Type": "application/json" } }) : orig(i, init)));
+      vi.stubGlobal("fetch", daemon.fetch);
+      return daemon;
+    }
+
+    it("goes straight in: no token form, nothing stored, no sign-out", async () => {
+      serverSignedIn();
+      render(<App />);
+      expect(await screen.findByRole("region", { name: "Operational summary" })).toBeInTheDocument();
+      // Nobody signed in here, so the header names nobody.
+      expect(within(screen.getByRole("heading", { level: 1, name: "Wolong Operator" }).parentElement!).queryByText("usr_alice")).toBeNull();
+      expect(screen.queryByLabelText("Access key")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+      expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
+      expect(window.localStorage.getItem("wolong.operatorToken")).toBeNull();
+    });
+
+    it("says so when the daemon refuses the server's token, instead of asking for one it would ignore", async () => {
+      serverSignedIn(false);
+      render(<App />);
+      expect(await screen.findByRole("alert")).toHaveTextContent(/refused the token this web server is configured with \(401/);
+      expect(screen.queryByLabelText("Access key")).toBeNull();
+    });
   });
 
   it("a 401 clears the stored token, returns to the gate and says why", async () => {
@@ -145,7 +212,7 @@ describe("authentication", () => {
     window.localStorage.setItem("wolong.operatorToken", TOKEN);
     render(<App />);
     expect(await screen.findByRole("alert")).toHaveTextContent(/rejected this token \(401\)/);
-    expect(screen.getByLabelText("Operator token")).toHaveValue("");
+    expect(screen.getByLabelText("Access key")).toHaveValue("");
     expect(window.localStorage.getItem("wolong.operatorToken")).toBeNull();
     await new Promise((r) => setTimeout(r, 50));
     expect(daemon.callsTo("GET", "/v1/view/events").length).toBeLessThanOrEqual(1); // no retry storm
@@ -159,7 +226,7 @@ describe("authentication", () => {
       return orig(i, init);
     });
     await gotoSection(user, /Stats/);
-    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Access key")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(/rejected this token \(401\)/);
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
   });
@@ -181,7 +248,7 @@ describe("authentication", () => {
     const { daemon, user } = await mountApp();
     const signal = daemon.callsTo("GET", "/v1/view/events")[0]!.signal!;
     await user.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Access key")).toBeInTheDocument();
     expect(signal.aborted).toBe(true);
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
     expect(within(document.body).queryByText("usr_alice")).toBeNull();

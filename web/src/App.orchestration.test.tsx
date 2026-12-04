@@ -34,8 +34,11 @@ function fleetDoc(): ViewDoc {
 const tailFor = (n: number, taskId: string): TailView => tailView({ taskId, seatId: "lead", lines: [{ at: NOW - 1000, kind: "output", text: `${taskId} line ${n}`, seq: n * 10 }] });
 const tailCalls = (d: MockDaemon) => d.calls.filter((c) => /^\/v1\/tasks\/[^/]+\/tail$/.test(c.path));
 const tailTask = (c: Call) => c.path.split("/")[3]!;
-const card = (taskId: string) => screen.getByRole("article", { name: `Pipeline ${taskId}` });
-const currentStage = (taskId: string) => within(card(taskId)).getByRole("listitem", { current: "step" });
+const inbox = () => screen.getByTestId("task-inbox");
+const taskRow = (taskId: string) => inbox().querySelector<HTMLElement>(`li[data-id="${taskId}"]`)!;
+const lane = (name: string) => within(inbox()).getByRole("region", { name });
+const laneIds = (name: string) => [...lane(name).querySelectorAll("li[data-id]")].map((li) => li.getAttribute("data-id"));
+const fleetOf = () => screen.getByText("Hosts and their seats").closest(".ui-agfc") as HTMLElement;
 
 describe("Orchestration is the landing section", () => {
   it("opens on Orchestration, with the other sections still reachable", async () => {
@@ -57,128 +60,168 @@ describe("Orchestration is the landing section", () => {
   });
 });
 
-describe("pipeline stage and overlays", () => {
-  it("shows each task's stage next to its overlay, with placement and evidence facts", async () => {
+describe("task list: one row per task, grouped by who moves next", () => {
+  it("puts each task in its lane and says where it stands", async () => {
     await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    expect(laneIds("Needs you")).toEqual(["task_D"]);
+    expect(laneIds("Running").sort()).toEqual(["task_B", "task_C"]);
 
-    // parked_needs_decision while a read-only scout seat runs: both are reported
-    expect(currentStage("task_A")).toHaveTextContent("Scout");
-    expect(currentStage("task_A")).toHaveTextContent("running");
-    const a = card("task_A");
-    expect(within(a).getByText(/Parked \/ Needs Decision/)).toBeInTheDocument();
-    expect(within(a).getByText("home host").nextElementSibling).toHaveTextContent("host_1");
-    expect(within(a).getByText("lease epoch").nextElementSibling).toHaveTextContent("4");
-    expect(within(a).getByText("active seat").nextElementSibling).toHaveTextContent("scout");
-    expect(within(a).getByText("active seat").nextElementSibling).toHaveTextContent("read-only");
-
-    expect(currentStage("task_B")).toHaveTextContent("Builder [Worktree]");
-    expect(currentStage("task_B")).toHaveTextContent("running");
-    expect(within(card("task_B")).getByText("topology").nextElementSibling).toHaveTextContent("single builder");
-    expect(within(card("task_B")).queryByText(/Parked|Blocked|Frozen|Waiting/)).toBeNull(); // no overlay on a plain active task
-
-    expect(currentStage("task_C")).toHaveTextContent("Independent Review [Evidence Floor]");
-    const c = card("task_C");
-    expect(within(c).getByText("evidence floor").nextElementSibling).toHaveTextContent("team of reviewers");
-    expect(within(c).getByText("floor status").nextElementSibling).toHaveTextContent("pending before acceptance");
-    expect(within(c).getByText("active seat").nextElementSibling).toHaveTextContent("verifier-1");
-
-    expect(currentStage("task_D")).toHaveTextContent("Builder [Worktree]");
-    expect(currentStage("task_D")).toHaveTextContent("queued"); // write authority but no lead seat running
-    const d = card("task_D");
-    expect(within(d).getByText(/Frozen Partition/)).toHaveTextContent(/host partitioned/);
-    expect(within(d).getByText(/Frozen Partition/)).toHaveTextContent(/TTL in 2h/);
+    // task_A waits on a ruling: it is shown once, as its decision card under the name the operator knows it by
+    expect(taskRow("task_A")).toBeNull();
+    const ruling = within(screen.getByTestId("decisions")).getByRole("article", { name: /Keep legacy v1/ });
+    expect(within(ruling).getByRole("button", { name: "Open task task_A" })).toHaveTextContent("Scout me");
+    // the line under the title says where the task is; the status word says what state it is in, once
+    expect(taskRow("task_B")).toHaveTextContent("Build, step 3 of 6 · on host_1 · 1 seat");
+    expect(taskRow("task_B")).toHaveTextContent(/Running ·/);
+    expect(taskRow("task_C")).toHaveTextContent("Review, step 5 of 6 · on host_2 · 1 seat");
+    expect(taskRow("task_D")).toHaveTextContent("Build, step 3 of 6 · on host_2");
+    expect(taskRow("task_D")).toHaveTextContent("Frozen");
+    expect(taskRow("task_D")).not.toHaveTextContent(/seat|Failed/); // no seat runs there, and the upstream word is gone
   });
 
-  it("lists all six stages on every card and counts tasks per stage", async () => {
-    await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
-    const stages = within(card("task_A")).getByRole("list", { name: /Pipeline stages for task_A/ });
-    expect(within(stages).getAllByRole("listitem").map((li) => li.getAttribute("data-stage-id"))).toEqual(["intake", "scout", "builder", "verify", "review", "delivery"]);
-    const counts = screen.getByRole("list", { name: "Tasks per pipeline stage" });
-    const n = (id: string) => counts.querySelector(`[data-stage-count="${id}"]`)!.textContent;
-    expect(n("scout")).toContain("1");
-    expect(n("builder")).toContain("2"); // B and D
-    expect(n("review")).toContain("1");
-    expect(n("delivery")).toContain("0"); // done tasks hidden by default
-  });
-
-  it("hides done tasks until asked, then puts them at Delivery/Done", async () => {
+  it("hides done tasks until asked, then lists them as delivered", async () => {
     const { user } = await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
-    expect(screen.queryByRole("article", { name: "Pipeline task_E" })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Show done (1)" }));
-    expect(currentStage("task_E")).toHaveTextContent("Delivery/Done");
+    expect(taskRow("task_E")).toBeNull();
+    expect(within(inbox()).queryByRole("region", { name: "Done" })).toBeNull();
+    const fold = screen.getByRole("button", { name: /^Done/ });
+    expect(fold).toHaveAttribute("aria-expanded", "false");
+    expect(fold).toHaveTextContent(/1$/);
+    await user.click(fold);
+    expect(fold).toHaveAttribute("aria-expanded", "true");
+    const done = screen.getByTestId("done-tasks");
+    expect([...done.querySelectorAll("li[data-id]")].map((li) => li.getAttribute("data-id"))).toEqual(["task_E"]);
+    expect(done.querySelector('li[data-id="task_E"]')).toHaveTextContent("Delivered");
+    // The fold sits above the group it opens, so closing it never means scrolling past the list.
+    expect(fold.compareDocumentPosition(done) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await user.click(fold);
+    expect(screen.queryByTestId("done-tasks")).toBeNull();
   });
 
-  it("renders blocked and waiting overlays", async () => {
+  it("counts filter matches inside the folded Done group", async () => {
+    const { user } = await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    await user.type(screen.getByRole("textbox", { name: "Filter tasks" }), "no-such-task");
+    expect(screen.getByRole("button", { name: /^Done/ })).toHaveTextContent(/0$/);
+    await user.clear(screen.getByRole("textbox", { name: "Filter tasks" }));
+    await user.type(screen.getByRole("textbox", { name: "Filter tasks" }), "task_E");
+    expect(screen.getByRole("button", { name: /^Done/ })).toHaveTextContent(/1$/);
+  });
+
+  it("says why a task is blocked or waiting", async () => {
     const doc = fleetDoc();
     doc.board.rows = [row({ taskId: "task_X", title: "Stuck", status: "parked_blocked", waitingReason: "ci_red", allowedActions: [] }), row({ taskId: "task_Y", title: "Idle", status: "parked_waiting", waitingReason: "quota", allowedActions: [] })];
     doc.decisionInbox = [];
     doc.details = { task_X: seats(), task_Y: seats() };
     await mountApp(doc);
-    expect(within(card("task_X")).getByText(/^Blocked/)).toHaveTextContent("ci red");
-    expect(within(card("task_Y")).getByText(/^Waiting/)).toHaveTextContent("quota");
+    expect(laneIds("Needs you")).toEqual(["task_X"]);
+    expect(taskRow("task_X")).toHaveTextContent("Blocked");
+    expect(taskRow("task_X")).not.toHaveTextContent("Failed");
+    expect(taskRow("task_Y")).toHaveTextContent(/step \d of 6 .*waiting for quota/);
+    expect(taskRow("task_Y")).toHaveTextContent(/Waiting ·/);
+  });
+
+  it("a row unfolds to the task id and the latest ledger events, in words", async () => {
+    const doc = fleetDoc();
+    doc.details.task_B = { activeSeats: ["lead"], recordedAssumptions: [], recentEvents: [{ seq: 7, kind: "task.facts_recorded", at: NOW - 5000, summary: "ignored free text" }] };
+    const { user } = await mountApp(doc, (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    await user.click(within(taskRow("task_B")).getByRole("button", { expanded: false }));
+    expect(taskRow("task_B")).toHaveTextContent("Task facts recorded");
+    expect(taskRow("task_B")).toHaveTextContent("#7");
+    expect(taskRow("task_B")).not.toHaveTextContent("ignored free text");
   });
 });
 
-describe("agent fleet and queue", () => {
-  it("renders hosts with slot utilisation and the parked / queued work", async () => {
+describe("running now: fleet and live monitors", () => {
+  it("shows every host with its slots, and under it only the tasks that hold a seat", async () => {
     await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
-    const fleet = screen.getByText("Hosts → tasks → seats").closest(".ui-agfc") as HTMLElement;
+    const fleet = fleetOf();
     expect(within(fleet).getByText("box-one")).toBeInTheDocument();
     expect(within(fleet).getByText("box-two")).toBeInTheDocument();
     expect(within(fleet).getByText("2/4 seat slots")).toBeInTheDocument();
     expect(within(fleet).getByText("Online")).toBeInTheDocument();
     expect(within(fleet).getByText("Partitioned")).toBeInTheDocument();
-    // the first host with work is open: its tasks and their running seats are visible
+    // the first host with work is open: its seated tasks and their seats are visible
     expect(within(fleet).getByRole("button", { name: "Open Scout me" })).toBeInTheDocument();
     expect(within(fleet).getByRole("button", { name: "Open scout" })).toBeInTheDocument();
+    expect(within(fleet).queryByRole("button", { name: "Open Frozen one" })).toBeNull(); // parked, no seat: it is in the task list, not here
     expect(within(fleet).queryByText(/\$\d/)).toBeNull(); // the ViewDoc has no cost: none is invented
+  });
 
-    const queue = screen.getByText("Capacity & queue").closest(".ui-agq") as HTMLElement;
-    expect(within(queue).getByText("Seat slots").nextElementSibling).toHaveTextContent("3/6");
-    expect(within(queue).getByText("2/4 slots")).toBeInTheDocument();
-    const needs = within(queue).getByRole("region", { name: /Needs decision: 1/ });
-    expect(within(needs).getByRole("button", { name: "Open Scout me" })).toBeInTheDocument();
-    expect(within(queue).getByRole("region", { name: /Frozen partition: 1/ })).toBeInTheDocument();
+  it("says in one line when nothing is running, instead of drawing an empty fleet", async () => {
+    const doc = fleetDoc();
+    doc.details = Object.fromEntries(Object.keys(doc.details).map((k) => [k, seats()]));
+    await mountApp(doc);
+    expect(screen.getByTestId("nothing-running")).toHaveTextContent("No seat is running. 2 hosts online, 3 of 6 seat slots in use.");
+    expect(screen.queryByText("Hosts and their seats")).toBeNull();
+    expect(document.querySelector('[data-testid^="monitor-"]')).toBeNull();
   });
 
   it("shows live elapsed timers that keep counting", async () => {
     await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
-    const timer = within(card("task_A")).getByTestId("live-elapsed");
-    expect(timer).toHaveTextContent("1m 5s");
+    expect(taskRow("task_B")).toHaveTextContent("30s");
     const clock = within(screen.getByTestId("monitor-task_A")).getByTestId("monitor-clock");
     expect(clock).toHaveTextContent("1:05");
     vi.setSystemTime(NOW + 10_000); // only Date is faked: the components' own 1s intervals pick the new time up
-    await waitFor(() => expect(timer).toHaveTextContent("1m 15s"), { timeout: 3000 });
+    await waitFor(() => expect(taskRow("task_B")).toHaveTextContent("40s"), { timeout: 3000 });
     await waitFor(() => expect(clock).toHaveTextContent("1:15"), { timeout: 3000 });
     expect(within(screen.getByTestId("monitor-task_A")).getByText("Working").parentElement).toHaveTextContent(/Working\s*\d+[ms]/);
   });
 
-  it("drills down from a pipeline title, a fleet task, a fleet seat and a queue chip into the full TaskDetail / tail", async () => {
+  it("drills down from a task row, a fleet task and a fleet seat into the full TaskDetail / tail", async () => {
     const { user } = await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
     expect(screen.queryByTestId("task-detail")).toBeNull();
 
-    await user.click(within(card("task_B")).getByRole("button", { name: "Open Build me" }));
+    await user.click(within(taskRow("task_B")).getByRole("button", { expanded: false }));
+    await user.click(within(taskRow("task_B")).getByRole("button", { name: "Open detail" }));
     expect(await screen.findByRole("region", { name: "Task task_B" })).toBeInTheDocument();
     expect(await within(screen.getByTestId("task-detail")).findByTestId("tail-lines")).toBeInTheDocument();
 
-    const fleet = screen.getByText("Hosts → tasks → seats").closest(".ui-agfc") as HTMLElement;
-    await user.click(within(fleet).getByRole("button", { name: "Open Scout me" }));
+    await user.click(within(fleetOf()).getByRole("button", { name: "Open Scout me" }));
     expect(await screen.findByRole("region", { name: "Task task_A" })).toBeInTheDocument();
-    await user.click(within(fleet).getByRole("button", { name: "Open scout" }));
+    await user.click(within(fleetOf()).getByRole("button", { name: "Open scout" }));
     expect(screen.getByRole("region", { name: "Task task_A" })).toBeInTheDocument();
 
-    const queue = screen.getByText("Capacity & queue").closest(".ui-agq") as HTMLElement;
-    await user.click(within(queue).getByRole("button", { name: "Open Frozen one" }));
+    await user.click(within(taskRow("task_D")).getByRole("button", { expanded: false }));
+    await user.click(within(taskRow("task_D")).getByRole("button", { name: "Open detail" }));
     expect(await screen.findByRole("region", { name: "Task task_D" })).toBeInTheDocument();
     expect(await within(screen.getByTestId("task-detail")).findByText("task_D line 1")).toBeInTheDocument();
   });
 
-  it("task controls follow allowedActions on the pipeline cards and monitors", async () => {
+  it("Decide on a row whose decision is not in this principal's inbox opens the task; it never rules", async () => {
+    const doc = fleetDoc();
+    doc.decisionInbox = []; // task_A may be decided, but its decision is not visible here, so it stays a row
+    const { user, daemon } = await mountApp(doc, (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    await user.click(within(taskRow("task_A")).getByRole("button", { expanded: false }));
+    await user.click(within(taskRow("task_A")).getByRole("button", { name: "Decide" }));
+    expect(await screen.findByRole("region", { name: "Task task_A" })).toBeInTheDocument();
+    expect(daemon.calls.filter((c) => c.method === "POST")).toHaveLength(0);
+  });
+
+  it("offers Decide only on a task the daemon lets you decide, and says when a blocked task was aborted", async () => {
+    const doc = fleetDoc();
+    doc.board.rows = [
+      row({ taskId: "task_X", title: "Still blocked", status: "parked_blocked", waitingReason: "needs_decision", allowedActions: ["decide", "stop"] }),
+      row({ taskId: "task_Z", title: "Aborted one", status: "parked_blocked", waitingReason: "", allowedActions: ["archive", "stop"] }),
+    ];
+    doc.decisionInbox = []; // neither decision is in this inbox, so both stay rows
+    doc.details = { task_X: seats(), task_Z: { activeSeats: [], recordedAssumptions: [], recentEvents: [{ seq: 8, kind: "decision.closed", at: NOW - 2000, summary: "" }, { seq: 9, kind: "task.aborted", at: NOW - 1000, summary: "" }] } };
+    const { user } = await mountApp(doc);
+    for (const id of ["task_X", "task_Z"]) await user.click(within(taskRow(id)).getByRole("button", { expanded: false }));
+    expect(within(taskRow("task_X")).getByRole("button", { name: "Decide" })).toBeInTheDocument();
+    expect(taskRow("task_X")).toHaveTextContent("Blocked");
+    expect(within(taskRow("task_Z")).queryByRole("button", { name: "Decide" })).toBeNull();
+    expect(within(taskRow("task_Z")).getByRole("button", { name: "Open detail" })).toBeInTheDocument();
+    expect(taskRow("task_Z")).toHaveTextContent(/step \d of 6 .*ready to archive/);
+    expect(taskRow("task_Z")).toHaveTextContent("Aborted");
+    expect(taskRow("task_Z")).not.toHaveTextContent(/Blocked|Failed/);
+  });
+
+  it("task controls follow allowedActions on the live monitors", async () => {
     await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
     const buttons = (g: HTMLElement) => within(g).getAllByRole("button").map((b) => b.textContent);
-    expect(buttons(within(card("task_B")).getByRole("group", { name: "Actions for task_B" }))).toEqual(["Pause", "Stop"]);
-    expect(buttons(within(card("task_A")).getByRole("group", { name: "Actions for task_A" }))).toEqual(["Decide", "Stop"]);
-    expect(within(card("task_C")).queryByRole("group", { name: /Actions for/ })).toBeNull(); // nothing offered
+    const monitor = (id: string) => screen.getByTestId(`monitor-${id}`);
+    expect(buttons(within(monitor("task_B")).getByRole("group", { name: "Actions for task_B" }))).toEqual(["Pause", "Stop"]);
+    expect(buttons(within(monitor("task_A")).getByRole("group", { name: "Actions for task_A" }))).toEqual(["Decide", "Stop"]);
+    expect(within(monitor("task_C")).queryByRole("group", { name: /Actions for/ })).toBeNull(); // nothing offered
     expect(document.body.textContent).not.toMatch(/update_quota|update quota/i);
     expect(screen.queryByRole("button", { name: /quota|drain|declare/i })).toBeNull(); // host commands live on the Hosts tab only
   });
@@ -189,10 +232,11 @@ describe("agent fleet and queue", () => {
     doc.board.rows = doc.board.rows.map((r) => ({ ...r, allowedActions: [] }));
     doc.decisionInbox = doc.decisionInbox.map((i) => ({ ...i, allowedActions: [] }));
     doc.hosts = doc.hosts.map((h) => ({ ...h, allowedActions: [] }));
-    await mountApp(doc, (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    const { user } = await mountApp(doc, (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    await user.click(within(taskRow("task_D")).getByRole("button", { expanded: false }));
     expect(screen.queryAllByRole("group", { name: /Actions for/ })).toHaveLength(0);
-    for (const name of ["Pause", "Resume", "Stop", "Decide", "Archive", "Reopen", "Drain"]) expect(screen.queryByRole("button", { name })).toBeNull();
-    expect(screen.getByText("Scout me", { selector: "button" })).toBeInTheDocument(); // still readable and drillable
+    for (const name of ["Pause", "Resume", "Stop", "Decide", "Approve", "Reject", "Retry", "Archive", "Reopen", "Drain"]) expect(screen.queryByRole("button", { name })).toBeNull();
+    expect(within(taskRow("task_D")).getByRole("button", { name: "Open detail" })).toBeInTheDocument(); // still readable and drillable
   });
 });
 
@@ -206,7 +250,7 @@ describe("live TailView previews are bounded", () => {
     expect(tailCalls(daemon).every((c) => c.headers.get("Authorization") === "Bearer tok-test-123")).toBe(true);
     const mon = screen.getByTestId("monitor-task_B");
     expect(await within(mon).findByText("task_B line 1")).toBeInTheDocument();
-    expect(within(mon).getByText(/Curated seat activity — untrusted external text/)).toBeInTheDocument();
+    expect(within(mon).getByText(/Curated seat activity, untrusted external text/)).toBeInTheDocument();
   });
 
   it("never previews more than 6 tasks however many hold a seat", async () => {
@@ -250,7 +294,7 @@ describe("live TailView previews are bounded", () => {
     const fresh = tailCalls(daemon).slice(3);
     expect(fresh.every((c) => c.signal?.aborted === false)).toBe(true);
     await user.click(screen.getByRole("button", { name: "Sign out" }));
-    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Access key")).toBeInTheDocument();
     expect(fresh.every((c) => c.signal?.aborted === true)).toBe(true);
   });
 });
@@ -258,14 +302,14 @@ describe("live TailView previews are bounded", () => {
 describe("auth errors from preview polls go through the client", () => {
   it("a 401 on a preview poll signs out and clears the stored token", async () => {
     await mountApp(fleetDoc(), (d) => (d.state.tail = () => apiError(401, "invalid_token", "bearer token is not valid for this daemon")));
-    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Access key")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(/rejected this token \(401\)/);
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
   });
 
   it("a credential-level 403 (unknown_principal) signs out everywhere", async () => {
     await mountApp(fleetDoc(), (d) => (d.state.tail = () => apiError(403, "unknown_principal", "authenticated principal is not known to the ledger")));
-    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Access key")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(/refused this token \(403\)/);
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
   });
@@ -274,16 +318,16 @@ describe("auth errors from preview polls go through the client", () => {
     await mountApp(fleetDoc(), (d) => (d.state.tail = () => apiError(403, "no_authority", "principal has no authority over this task")));
     const mon = await screen.findByTestId("monitor-task_B");
     expect(await within(mon).findByText(/Tail unavailable/)).toHaveTextContent(/no_authority/);
-    expect(screen.getByLabelText("Signed in principal")).toHaveTextContent("usr_alice");
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument(); // still signed in
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBe("tok-test-123");
-    expect(card("task_A")).toBeInTheDocument();
+    expect(taskRow("task_D")).toBeInTheDocument();
   });
 });
 
 describe("inline decisions", () => {
   const resolved = () => new Response(JSON.stringify({ outcome: "resolved", decisionId: "dec_01J9X", revision: 4, choiceId: "opt_drop_v1" }), { status: 200, headers: { "Content-Type": "application/json" } });
   const posts = (d: MockDaemon) => d.calls.filter((c) => c.method === "POST");
-  const decisions = () => screen.getByTestId("inline-decisions");
+  const decisions = () => screen.getByTestId("decisions");
 
   it("resolves in place with exactly {expectedDecisionRevision, choiceId}", async () => {
     const { user, daemon } = await mountApp(fleetDoc(), (d) => {
@@ -292,6 +336,7 @@ describe("inline decisions", () => {
     });
     expect(within(decisions()).getByText("Keep legacy v1 webhook payload compatibility?")).toBeInTheDocument();
     await user.click(within(decisions()).getByRole("option", { name: /2\. Drop v1, update failing tests/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     await waitFor(() => expect(posts(daemon)).toHaveLength(1));
     const call = posts(daemon)[0]!;
     expect(call.path).toBe("/v1/decisions/dec_01J9X/resolve");
@@ -299,6 +344,26 @@ describe("inline decisions", () => {
     expect(call.headers.get("Authorization")).toBe("Bearer tok-test-123");
     expect(await screen.findByText("Resolved dec_01J9X")).toBeInTheDocument();
     await waitFor(() => expect(daemon.callsTo("GET", "/v1/view").length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("choosing an option only stages it: Cancel sends nothing, Confirm takes focus so Enter rules", async () => {
+    const { user, daemon } = await mountApp(fleetDoc(), (d) => {
+      d.state.tail = (c) => tailFor(1, tailTask(c));
+      d.state.post = resolved;
+    });
+    await user.click(within(decisions()).getByRole("option", { name: /2\. Drop v1/ }));
+    const bar = within(decisions()).getByRole("group", { name: "Confirm the ruling for dec_01J9X" });
+    expect(bar).toHaveTextContent("Rule 2. Drop v1, update failing tests? This cannot be undone.");
+    expect(posts(daemon)).toHaveLength(0);
+    await user.click(within(bar).getByRole("button", { name: "Cancel" }));
+    expect(within(decisions()).queryByRole("group", { name: /Confirm the ruling/ })).toBeNull();
+    expect(posts(daemon)).toHaveLength(0);
+
+    await user.click(within(decisions()).getByRole("option", { name: /1\. Keep v1 compat/ }));
+    expect(within(decisions()).getByRole("button", { name: "Confirm" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(posts(daemon)).toHaveLength(1));
+    expect(posts(daemon)[0]!.body).toStrictEqual({ expectedDecisionRevision: 3, choiceId: "opt_keep_compat" });
   });
 
   it("digit shortcuts only move the selection; they never resolve", async () => {
@@ -317,6 +382,7 @@ describe("inline decisions", () => {
     });
     const before = daemon.callsTo("GET", "/v1/view").length;
     await user.click(within(decisions()).getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     expect(await within(decisions()).findByText("This decision changed while you were looking at it")).toBeInTheDocument();
     expect(within(decisions()).getByText(/Nothing was recorded/)).toBeInTheDocument();
     expect(within(decisions()).getByRole("option", { name: /1\. Keep v1 compat/ })).toBeEnabled(); // can choose again
@@ -333,6 +399,7 @@ describe("inline decisions", () => {
     gone.decisionInbox = [];
     daemon.setDoc(gone);
     await user.click(within(decisions()).getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     expect(await screen.findByText("dec_01J9X was already closed")).toBeInTheDocument();
     expect(screen.getAllByText("Closed by usr_bob via Slack: chose opt_drop_v1").length).toBeGreaterThan(0);
     await waitFor(() => expect(screen.queryByTestId("inline-decisions")).toBeNull()); // card gone, notice remains
@@ -345,8 +412,9 @@ describe("inline decisions", () => {
       d.state.post = () => apiError(403, "no_authority", "principal has no authority over this decision");
     });
     await user.click(within(decisions()).getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     expect(await within(decisions()).findByText("Not permitted to resolve this decision")).toBeInTheDocument();
-    expect(screen.getByLabelText("Signed in principal")).toHaveTextContent("usr_alice");
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument(); // still signed in
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBe("tok-test-123");
   });
 
@@ -356,7 +424,8 @@ describe("inline decisions", () => {
       d.state.post = () => apiError(401, "invalid_token", "bearer token is not valid for this daemon");
     });
     await user.click(within(decisions()).getByRole("option", { name: /1\. Keep v1 compat/ }));
-    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByLabelText("Access key")).toBeInTheDocument();
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
   });
 
@@ -370,13 +439,14 @@ describe("inline decisions", () => {
       return orig(i, init);
     });
     await user.click(within(decisions()).getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     expect(within(decisions()).getByRole("option", { name: /2\. Drop v1/ })).toBeDisabled();
     release();
     await waitFor(() => expect(within(decisions()).getByRole("option", { name: /2\. Drop v1/ })).toBeEnabled());
     expect(posts(daemon)).toHaveLength(1);
   });
 
-  it("an irreversible / policy-loosening decision gets the risk-framed approval card and resolves the same way", async () => {
+  it("an irreversible / policy-loosening decision uses the same card with a risk badge, and resolves the same way", async () => {
     const doc = fleetDoc();
     doc.decisionInbox = [inboxItem({ authorityTier: "irreversible", summary: "Force-push to main?", choices: [{ choiceId: "c_yes", label: "Approve push" }, { choiceId: "c_no", label: "Deny push" }], defaultChoiceId: "c_no" })];
     const { user, daemon } = await mountApp(doc, (d) => {
@@ -384,16 +454,20 @@ describe("inline decisions", () => {
       d.state.post = resolved;
     });
     const group = within(decisions()).getByRole("group", { name: "Force-push to main?" });
-    expect(within(group).getByText("High")).toBeInTheDocument();
-    expect(within(group).getByRole("button", { name: "Deny push" })).toHaveClass("ui-apc__btn--primary"); // the daemon's default
+    expect(within(group).getByText("High risk")).toBeInTheDocument();
+    expect(within(group).queryByText("Needs you")).toBeNull();
+    expect(within(group).getByText("Authority tier")).toBeInTheDocument();
+    expect(within(group).getByRole("option", { name: /Deny push/ })).toHaveAttribute("aria-selected", "true"); // the daemon's default
     await user.keyboard("{Escape}");
     expect(posts(daemon)).toHaveLength(0); // no keyboard auto-deny
-    await user.click(within(group).getByRole("button", { name: "Approve push" }));
+    await user.click(within(group).getByRole("option", { name: /Approve push/ }));
+    expect(posts(daemon)).toHaveLength(0); // choosing only stages the ruling
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     await waitFor(() => expect(posts(daemon)).toHaveLength(1));
     expect(posts(daemon)[0]!.body).toStrictEqual({ expectedDecisionRevision: 3, choiceId: "c_yes" });
   });
 
-  it("a principal without resolve_decision sees the choices as inert text, in both card kinds", async () => {
+  it("a principal without resolve_decision sees the choices as inert text, risky or routine", async () => {
     const doc = readOnlyDoc();
     doc.decisionInbox = [inboxItem({ allowedActions: [] }), inboxItem({ decisionId: "dec_hi", authorityTier: "policy_loosen", summary: "Loosen the policy?", allowedActions: [] })];
     const { daemon } = await mountApp(doc, (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
@@ -412,11 +486,13 @@ describe("inline decisions", () => {
   it("a decision the principal may not rule on stays inert beside one it may", async () => {
     const doc = fleetDoc();
     doc.decisionInbox = [inboxItem(), inboxItem({ decisionId: "dec_other", summary: "Other project call", allowedActions: [] })];
-    const { user } = await mountApp(doc, (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
-    expect(within(decisions()).getAllByRole("option").length).toBeGreaterThan(0);
-    await user.click(within(decisions()).getByRole("button", { name: "Next decision" }));
-    expect(within(decisions()).getByText("Other project call")).toBeInTheDocument();
-    expect(within(decisions()).queryByRole("option")).toBeNull();
+    await mountApp(doc, (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    // every open decision is on screen at once: no pager hides one behind another
+    const mine = within(decisions()).getByRole("article", { name: /Keep legacy v1/ });
+    const other = within(decisions()).getByRole("article", { name: /Other project call/ });
+    expect(within(mine).getAllByRole("option").length).toBeGreaterThan(0);
+    expect(within(other).queryByRole("option")).toBeNull();
+    expect(within(decisions()).queryByRole("button", { name: /Next decision|Previous decision/ })).toBeNull();
   });
 });
 
@@ -435,5 +511,77 @@ describe("Task Board section badge (carried P3)", () => {
     expect(screen.getByRole("heading", { name: "Task Board" }).parentElement).toHaveTextContent(/4/); // visible rows
     await user.click(screen.getByRole("button", { name: "Show done (1)" }));
     expect(tab).toHaveTextContent(/Task Board\s*4$/); // showing done rows does not change the section badge
+  });
+});
+
+describe("finding a task and moving between decisions", () => {
+  const filter = () => screen.getByRole("textbox", { name: "Filter tasks" });
+  const posts = (d: MockDaemon) => d.calls.filter((c) => c.method === "POST");
+
+  it("the filter narrows the task list, says how many are shown, and Escape clears it", async () => {
+    const { user } = await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    expect(inbox().querySelectorAll("li[data-id]")).toHaveLength(3); // B, C, D; task_A is a decision card
+    await user.type(filter(), "frozen");
+    expect([...inbox().querySelectorAll("li[data-id]")].map((li) => li.getAttribute("data-id"))).toEqual(["task_D"]);
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3 tasks");
+    await user.keyboard("{Escape}");
+    expect(filter()).toHaveValue("");
+    expect(inbox().querySelectorAll("li[data-id]")).toHaveLength(3);
+  });
+
+  it("says so when nothing matches and offers the way back", async () => {
+    const { user } = await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    await user.type(filter(), "no-such-task");
+    expect(screen.queryByTestId("task-inbox")).toBeNull();
+    expect(screen.getByText(/No task matches “no-such-task”/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Clear the filter" }));
+    expect(inbox().querySelectorAll("li[data-id]")).toHaveLength(3);
+  });
+
+  it("the same filter follows you to the Task Board", async () => {
+    const { user } = await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    await user.type(filter(), "build me");
+    await gotoSection(user, /Task Board/);
+    expect(filter()).toHaveValue("build me");
+    expect(screen.getAllByRole("article").map((a) => a.getAttribute("data-task-id"))).toEqual(["task_B"]);
+  });
+
+  it("slash focuses the filter from anywhere, and letters typed into it are text, not shortcuts", async () => {
+    const { user } = await mountApp(fleetDoc(), (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    await user.keyboard("/");
+    expect(filter()).toHaveFocus();
+    await user.keyboard("np");
+    expect(filter()).toHaveValue("np"); // n and p did not jump to a decision
+    await user.keyboard("{Escape}{Escape}");
+    expect(filter()).not.toHaveFocus();
+
+    await gotoSection(user, /Hosts & Connections/); // a section with no filter: slash goes to the task list first
+    await user.keyboard("/");
+    await waitFor(() => expect(filter()).toHaveFocus());
+    expect(screen.getByRole("tab", { name: /Orchestration/ })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("n and p move focus between the open decisions and never rule on one", async () => {
+    const doc = fleetDoc();
+    doc.decisionInbox = [inboxItem({ taskId: "task_A" }), inboxItem({ decisionId: "dec_two", taskId: "task_D", summary: "Second call?" })];
+    const { user, daemon } = await mountApp(doc, (d) => (d.state.tail = (c) => tailFor(1, tailTask(c))));
+    const card = (id: string) => document.querySelector<HTMLElement>(`[data-decision-id="${id}"]`)!;
+    expect(screen.getByTestId("decisions")).toHaveTextContent(/next.*previous/); // the shortcut is said where it applies
+
+    await user.keyboard("n");
+    expect(card("dec_01J9X")).toContainElement(document.activeElement as HTMLElement);
+    await user.keyboard("n");
+    expect(card("dec_two")).toContainElement(document.activeElement as HTMLElement);
+    await user.keyboard("n"); // already on the last one: stays
+    expect(card("dec_two")).toContainElement(document.activeElement as HTMLElement);
+    await user.keyboard("p");
+    expect(card("dec_01J9X")).toContainElement(document.activeElement as HTMLElement);
+    expect(posts(daemon)).toHaveLength(0);
+
+    await gotoSection(user, /Task Board/); // no decision cards here: n goes to the inbox first
+    await user.keyboard("n");
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Decision Inbox/ })).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(card("dec_01J9X")).toContainElement(document.activeElement as HTMLElement));
+    expect(posts(daemon)).toHaveLength(0);
   });
 });

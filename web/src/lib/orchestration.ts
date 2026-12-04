@@ -18,15 +18,17 @@ export type StageId = "intake" | "scout" | "builder" | "verify" | "review" | "de
 export interface StageDef {
   id: StageId;
   label: string;
+  /** One word, for dense rows. */
+  short: string;
 }
 
 export const PIPELINE_STAGES: readonly StageDef[] = [
-  { id: "intake", label: "Intake/Gate" },
-  { id: "scout", label: "Scout" },
-  { id: "builder", label: "Builder [Worktree]" },
-  { id: "verify", label: "Verify" },
-  { id: "review", label: "Independent Review [Evidence Floor]" },
-  { id: "delivery", label: "Delivery/Done" },
+  { id: "intake", label: "Intake/Gate", short: "Intake" },
+  { id: "scout", label: "Scout", short: "Scout" },
+  { id: "builder", label: "Builder [Worktree]", short: "Build" },
+  { id: "verify", label: "Verify", short: "Verify" },
+  { id: "review", label: "Independent Review [Evidence Floor]", short: "Review" },
+  { id: "delivery", label: "Delivery/Done", short: "Deliver" },
 ];
 
 export type OverlayKind = "needs_decision" | "blocked" | "waiting" | "frozen_partition";

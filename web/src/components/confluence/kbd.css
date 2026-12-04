@@ -1,0 +1,68 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-kbdc {
+  @apply [--ui-kbdc-bg:color-mix(in_srgb,_currentColor_7%,_transparent)];
+  @apply [--ui-kbdc-edge:color-mix(in_srgb,_currentColor_6%,_transparent)];
+  @apply [--h:16px];
+  @apply [--pad:4px];
+
+  @apply [display:inline-flex];
+  @apply [flex:none];
+  @apply [align-items:center];
+  @apply [justify-content:center];
+  @apply [box-sizing:border-box];
+  @apply [min-width:var(--h)];
+  @apply [height:var(--h)];
+  @apply [margin:0];
+  @apply [padding:0_var(--pad)];
+  @apply [border-radius:calc(var(--aui-radius-sm,_5px)_-_1px)];
+  @apply [background:var(--ui-kbdc-bg)];
+  @apply [box-shadow:inset_0_0_0_0.5px_var(--ui-kbdc-edge)];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:10.5px];
+  @apply [font-weight:500];
+  @apply [font-style:normal];
+  @apply [line-height:1];
+  @apply [letter-spacing:0.02em];
+  @apply [white-space:nowrap];
+  @apply [vertical-align:middle];
+  @apply [font-variant-numeric:tabular-nums];
+  @apply [-webkit-font-smoothing:antialiased];
+  @apply [user-select:none];
+}
+.ui-kbdc[data-size="md"] {
+  @apply [--h:20px];
+  @apply [--pad:5px];
+  @apply [border-radius:var(--aui-radius-sm,_5px)];
+  @apply [font-size:12px];
+}
+.ui-kbdc__keys {
+  @apply [display:inline-flex];
+  @apply [align-items:center];
+  @apply [gap:1px];
+  @apply [direction:ltr];
+  @apply [unicode-bidi:isolate];
+}
+.ui-kbdc[data-os="other"] .ui-kbdc__keys { @apply [gap:3px]; }
+.ui-kbdc__key[data-glyph] { @apply [font-size:1.1em]; }
+.ui-kbdc__sr {
+  @apply [position:absolute];
+  @apply [width:1px];
+  @apply [height:1px];
+  @apply [margin:-1px];
+  @apply [padding:0];
+  @apply [overflow:hidden];
+  @apply [clip-path:inset(50%)];
+  @apply [white-space:nowrap];
+  @apply [border:0];
+}
+.ui-kbdc:has(.ui-kbdc__sr) { @apply [position:relative]; }
+@media (forced-colors: active) {
+  .ui-kbdc { @apply [border:1px_solid_CanvasText]; }
+}
+:where(.dark, [data-theme="dark"]) .ui-kbdc {
+  @apply [--ui-kbdc-bg:color-mix(in_srgb,_currentColor_10%,_transparent)];
+  @apply [--ui-kbdc-edge:color-mix(in_srgb,_currentColor_8%,_transparent)];
+}
+

@@ -1,11 +1,29 @@
 /**
- * Operator token persistence. The token is never hardcoded or bundled: the
- * operator pastes it at runtime and chooses where it lives.
- *   memory  - this tab's JS heap only; gone on reload (default, safest)
- *   session - sessionStorage; survives reload, gone when the tab closes
- *   local   - localStorage; survives restarts (any script on this origin can read it)
+ * Access key persistence. The key is never hardcoded or bundled: whoever opens the page types it in.
+ *   session - sessionStorage; survives a reload, gone when the tab closes (the default)
+ *   local   - localStorage; "Remember this key": survives restarts (any script on this origin can read it)
  */
-export type StorageMode = "memory" | "session" | "local";
+export type StorageMode = "session" | "local";
+
+/** Sent as the bearer token when the web server signs in for us: the proxy replaces it with the real one. */
+export const SERVER_SESSION = "server-session";
+
+export type AuthMode = "token" | "proxy";
+
+/**
+ * Asks the web server whether it signs in on the browser's behalf (it was started with an operator token).
+ * Anything but a clear "proxy" answer means the operator pastes a token, which is the default and safest reading.
+ */
+export async function fetchAuthMode(signal?: AbortSignal): Promise<AuthMode> {
+  try {
+    const res = await fetch("/auth-mode.json", { signal, headers: { Accept: "application/json" }, cache: "no-store" });
+    if (!res.ok) return "token";
+    const body = (await res.json()) as { mode?: unknown };
+    return body.mode === "proxy" ? "proxy" : "token";
+  } catch {
+    return "token";
+  }
+}
 
 const KEY = "wolong.operatorToken";
 
@@ -27,7 +45,6 @@ export function loadStoredToken(): { token: string; mode: StorageMode } | null {
 
 export function persistToken(token: string, mode: StorageMode): void {
   clearStoredToken();
-  if (mode === "memory") return;
   store(mode)?.setItem(KEY, token);
 }
 

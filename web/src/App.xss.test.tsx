@@ -61,7 +61,7 @@ describe("untrusted text is rendered as inert text", () => {
     expect(within(card).getByText(`S ${IMG}`)).toBeInTheDocument();
     expect(within(card).getByText(`E1 ${SCRIPT}`)).toBeInTheDocument();
     expect(within(card).getByText(`E2 ${SVG}`)).toBeInTheDocument();
-    expect(within(card).getByRole("button", { name: `L ${SCRIPT}` })).toBeInTheDocument();
+    expect(within(card).getByRole("option", { name: (n) => n.includes(`L ${SCRIPT}`) })).toBeInTheDocument();
     expect(within(card).getByText(`C ${IMG}`)).toBeInTheDocument();
     const amend = within(card).getByText(`A ${SCRIPT}`).closest("[data-untrusted]");
     expect(amend).toHaveTextContent("Untrusted external text");

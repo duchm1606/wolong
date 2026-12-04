@@ -87,7 +87,7 @@ export function TaskMonitor({ row, orch, detail }: { row: Row; orch: TaskOrchest
             <TaskActions row={row} />
           </>
         }>
-        <Untrusted label="Curated seat activity — untrusted external text" className="mt-1">
+        <Untrusted label="Curated seat activity, untrusted external text" className="mt-1">
           {feed.error && <div role="alert" className="mb-1 text-danger">Tail unavailable: {feed.error}</div>}
           {feed.meta && feed.meta.availability !== "available" && <div className="mb-1 text-warning">Availability: {humanize(feed.meta.availability)}</div>}
           {thinking.length === 0 && !feed.error ? (

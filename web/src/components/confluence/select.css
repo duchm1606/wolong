@@ -1,0 +1,206 @@
+@reference "tailwindcss";
+
+/* Affect UI styling, MIT. Import after Tailwind CSS v4. See AFFECTUI-LICENSE.txt. */
+.ui-selc {
+  @apply [--ui-selc-title:var(--aui-ink,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-selc-ink:var(--aui-ink,_rgba(0,_0,_0,_0.88))];
+  @apply [--ui-selc-subtle:var(--aui-muted,_rgba(0,_0,_0,_0.45))];
+  @apply [--ui-selc-faint:var(--aui-placeholder,_rgba(0,_0,_0,_0.3))];
+  @apply [--ui-selc-icon:var(--aui-muted,_rgba(0,_0,_0,_0.447))];
+  @apply [--ui-selc-surface:var(--aui-surface,_#ffffff)];
+  @apply [--ui-selc-menu:var(--aui-surface,_#ffffff)];
+  @apply [--ui-selc-glow:rgba(0,_0,_0,_0.045)];
+  @apply [--ui-selc-readonly:rgba(0,_0,_0,_0.02)];
+  @apply [--ui-selc-shadow:0_0_0_0.5px_var(--aui-border,_rgba(0,_0,_0,_0.08)),_0_1px_1px_-1px_rgba(0,_0,_0,_0.1),_0_1px_2px_0_rgba(0,_0,_0,_0.05)];
+  @apply [--ui-selc-shadow-hover:0_0_0_0.5px_var(--aui-border-strong,_rgba(0,_0,_0,_0.13)),_0_1px_1px_-1px_rgba(0,_0,_0,_0.12),_0_1px_2px_0_rgba(0,_0,_0,_0.06)];
+  @apply [--ui-selc-shadow-open:0_0_0_1px_var(--aui-border-strong,_rgba(0,_0,_0,_0.28)),_0_1px_2px_0_rgba(0,_0,_0,_0.06)];
+  @apply [--ui-selc-shadow-menu:0_0_0_0.5px_rgba(0,_0,_0,_0.08),_0_8px_24px_-6px_rgba(0,_0,_0,_0.14),_0_2px_6px_-2px_rgba(0,_0,_0,_0.06)];
+  @apply [--ui-selc-danger:var(--aui-danger,_#c4320a)];
+  @apply [--ui-selc-danger-edge:color-mix(in_srgb,_var(--aui-red,_#f04438)_55%,_transparent)];
+  @apply [--ui-selc-focus:var(--aui-focus,_rgba(0,_96,_226,_0.7))];
+  @apply [--ui-selc-ease:cubic-bezier(0.22,_1,_0.36,_1)];
+
+  @apply [--h:32px];
+  @apply [--px:10px];
+  @apply [--fs:13px];
+  @apply [--radius:var(--aui-radius,_7px)];
+
+  @apply [display:flex];
+  @apply [flex-direction:column];
+  @apply [gap:6px];
+  @apply [min-width:0];
+  @apply [font-family:var(--aui-font,_"Inter",_"InterVariable",_ui-sans-serif,_system-ui,_-apple-system,_"Segoe_UI",_Roboto,_sans-serif)];
+  @apply [font-size:13px];
+  @apply [line-height:20px];
+  @apply [color:var(--ui-selc-ink)];
+  @apply [-webkit-font-smoothing:antialiased];
+}
+.ui-selc[data-size="sm"] { @apply [--h:28px]; @apply [--px:8px]; @apply [--radius:calc(var(--aui-radius,_7px)_-_1px)]; }
+.ui-selc[data-size="lg"] { @apply [--h:36px]; @apply [--px:12px]; @apply [--fs:14px]; @apply [--radius:calc(var(--aui-radius,_7px)_+_1px)]; }
+@media (pointer: coarse) {
+  .ui-selc { @apply [--fs:16px]; }
+  .ui-selc[data-size="sm"] { @apply [--h:34px]; }
+  .ui-selc[data-size="md"] { @apply [--h:38px]; }
+  .ui-selc[data-size="lg"] { @apply [--h:40px]; }
+}
+
+.ui-selc__head { @apply [display:flex]; @apply [align-items:baseline]; @apply [gap:6px]; @apply [min-width:0]; }
+.ui-selc__label { @apply [min-width:0]; @apply [font-weight:500]; @apply [color:var(--ui-selc-title)]; @apply [overflow-wrap:anywhere]; @apply [cursor:default]; }
+.ui-selc__optional { @apply [flex:none]; @apply [font-size:12px]; @apply [line-height:16px]; @apply [color:var(--ui-selc-subtle)]; }
+.ui-selc__trigger {
+  @apply [display:flex];
+  @apply [align-items:center];
+  @apply [gap:8px];
+  @apply [box-sizing:border-box];
+  @apply [width:100%];
+  @apply [height:var(--h)];
+  @apply [min-width:0];
+  @apply [margin:0];
+  @apply [padding:0_calc(var(--px)_-_2px)_0_var(--px)];
+  @apply [border:0];
+  @apply [border-radius:var(--radius)];
+  @apply [background:var(--ui-selc-surface)];
+  @apply [box-shadow:var(--ui-selc-shadow)];
+  @apply [font:inherit];
+  @apply [font-size:var(--fs)];
+  @apply [color:var(--ui-selc-ink)];
+  @apply [text-align:start];
+  @apply [cursor:pointer];
+  @apply [-webkit-tap-highlight-color:transparent];
+  @apply [transition:box-shadow_140ms_ease,_background-color_140ms_ease];
+}
+.ui-selc__trigger:hover { @apply [box-shadow:var(--ui-selc-shadow-hover)]; }
+.ui-selc[data-open] .ui-selc__trigger { @apply [box-shadow:var(--ui-selc-shadow-open)]; }
+.ui-selc__trigger:focus-visible { @apply [outline:2px_solid_var(--ui-selc-focus)]; @apply [outline-offset:2px]; }
+.ui-selc[data-invalid] .ui-selc__trigger { @apply [box-shadow:0_0_0_1px_var(--ui-selc-danger-edge),_0_1px_2px_0_rgba(0,_0,_0,_0.05)]; }
+.ui-selc__trigger:disabled { @apply [background:var(--ui-selc-readonly)]; @apply [box-shadow:0_0_0_0.5px_rgba(0,_0,_0,_0.06)]; @apply [cursor:not-allowed]; }
+.ui-selc[data-disabled] { @apply [opacity:0.55]; }
+
+.ui-selc__value { @apply [flex:1]; @apply [min-width:0]; @apply [overflow:hidden]; @apply [white-space:nowrap]; @apply [text-overflow:ellipsis]; }
+.ui-selc__value[data-empty] { @apply [color:var(--ui-selc-faint)]; }
+.ui-selc__icon { @apply [display:grid]; @apply [flex:none]; @apply [place-items:center]; @apply [width:16px]; @apply [height:16px]; @apply [color:var(--ui-selc-icon)]; }
+.ui-selc__icon > svg, .ui-selc__icon > img { @apply [display:block]; @apply [width:16px]; @apply [height:16px]; }
+.ui-selc__chevron { @apply [display:grid]; @apply [flex:none]; @apply [place-items:center]; @apply [width:16px]; @apply [height:16px]; @apply [color:var(--ui-selc-icon)]; @apply [transition:transform_240ms_var(--ui-selc-ease)]; }
+.ui-selc[data-open] .ui-selc__chevron { @apply [transform:rotate(180deg)]; }
+.ui-selc__list {
+  @apply [position:fixed];
+  @apply [inset:auto];
+  @apply [z-index:1000];
+  @apply [box-sizing:border-box];
+  @apply [margin:0];
+  @apply [padding:4px];
+  @apply [border:0];
+  @apply [border-radius:10px];
+  @apply [background:var(--ui-selc-menu)];
+  @apply [box-shadow:var(--ui-selc-shadow-menu)];
+  @apply [color:var(--ui-selc-ink)];
+  @apply [font:inherit];
+  @apply [overflow-y:auto];
+  @apply [overscroll-behavior:contain];
+  @apply [scrollbar-width:thin];
+  @apply [transform-origin:top_center];
+  @apply [animation:ui-selc-in_200ms_var(--ui-selc-ease)_both];
+}
+.ui-selc__list[data-up] { @apply [transform-origin:bottom_center]; }
+.ui-selc__list::backdrop { @apply [display:none]; }
+.ui-selc__glow {
+  @apply [position:absolute];
+  @apply [top:0];
+  @apply [left:4px];
+  @apply [right:4px];
+  @apply [border-radius:6px];
+  @apply [background:var(--ui-selc-glow)];
+  @apply [pointer-events:none];
+  @apply [transition:transform_180ms_var(--ui-selc-ease),_height_180ms_var(--ui-selc-ease)];
+}
+
+.ui-selc__option {
+  @apply [position:relative];
+  @apply [display:flex];
+  @apply [align-items:center];
+  @apply [gap:8px];
+  @apply [min-height:32px];
+  @apply [padding:6px_8px];
+  @apply [box-sizing:border-box];
+  @apply [border-radius:6px];
+  @apply [font-size:13px];
+  @apply [line-height:20px];
+  @apply [cursor:pointer];
+  @apply [user-select:none];
+}
+.ui-selc__option[aria-disabled] { @apply [color:var(--ui-selc-faint)]; @apply [cursor:default]; }
+.ui-selc__option[aria-disabled] .ui-selc__icon { @apply [opacity:0.5]; }
+.ui-selc__text { @apply [display:grid]; @apply [flex:1]; @apply [min-width:0]; }
+.ui-selc__option-label { @apply [overflow:hidden]; @apply [white-space:nowrap]; @apply [text-overflow:ellipsis]; }
+.ui-selc__option[aria-selected="true"] .ui-selc__option-label { @apply [font-weight:500]; }
+.ui-selc__option-hint { @apply [overflow:hidden]; @apply [font-size:12px]; @apply [line-height:16px]; @apply [white-space:nowrap]; @apply [text-overflow:ellipsis]; @apply [color:var(--ui-selc-subtle)]; }
+.ui-selc__check { @apply [display:grid]; @apply [flex:none]; @apply [place-items:center]; @apply [width:16px]; @apply [height:16px]; @apply [color:var(--ui-selc-ink)]; }
+.ui-selc__tick { @apply [stroke-dasharray:1]; @apply [animation:ui-selc-draw_280ms_40ms_var(--ui-selc-ease)_both]; }
+@media (pointer: coarse) {
+  .ui-selc__option { @apply [min-height:40px]; @apply [font-size:15px]; }
+}
+
+.ui-selc__message { @apply [margin:0]; @apply [font-size:12px]; @apply [line-height:16px]; @apply [color:var(--ui-selc-subtle)]; @apply [overflow-wrap:anywhere]; @apply [animation:ui-selc-message_260ms_var(--ui-selc-ease)]; }
+.ui-selc[data-invalid] .ui-selc__message { @apply [color:var(--ui-selc-danger)]; }
+.ui-selc__list[data-up] { @apply [animation-name:ui-selc-in-up]; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-selc *, .ui-selc__list { @apply [animation-duration:1ms]!; }
+  .ui-selc__glow, .ui-selc__chevron, .ui-selc__trigger { @apply [transition-duration:1ms]; }
+}
+:where(.dark, [data-theme="dark"]) .ui-selc {
+  @apply [--ui-selc-title:var(--aui-ink,_rgba(255,_255,_255,_0.92))];
+  @apply [--ui-selc-ink:var(--aui-ink,_rgba(255,_255,_255,_0.9))];
+  @apply [--ui-selc-subtle:var(--aui-muted,_rgba(255,_255,_255,_0.46))];
+  @apply [--ui-selc-faint:var(--aui-placeholder,_rgba(255,_255,_255,_0.3))];
+  @apply [--ui-selc-icon:var(--aui-muted,_rgba(255,_255,_255,_0.5))];
+  @apply [--ui-selc-surface:var(--aui-surface,_#1c1c1e)];
+  @apply [--ui-selc-menu:var(--aui-surface,_#1f1f22)];
+  @apply [--ui-selc-glow:rgba(255,_255,_255,_0.07)];
+  @apply [--ui-selc-readonly:rgba(255,_255,_255,_0.03)];
+  @apply [--ui-selc-shadow:0_0_0_0.5px_var(--aui-border,_rgba(255,_255,_255,_0.14)),_0_1px_2px_0_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-selc-shadow-hover:0_0_0_0.5px_var(--aui-border-strong,_rgba(255,_255,_255,_0.2)),_0_1px_2px_0_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-selc-shadow-open:0_0_0_1px_var(--aui-border-strong,_rgba(255,_255,_255,_0.3)),_0_1px_2px_0_rgba(0,_0,_0,_0.4)];
+  @apply [--ui-selc-shadow-menu:0_0_0_0.5px_rgba(255,_255,_255,_0.12),_0_12px_32px_-8px_rgba(0,_0,_0,_0.6)];
+  @apply [--ui-selc-danger:var(--aui-danger,_#ff8a7a)];
+  @apply [--ui-selc-danger-edge:color-mix(in_srgb,_var(--aui-red,_#ff6b5f)_50%,_transparent)];
+  @apply [--ui-selc-focus:var(--aui-focus,_rgba(77,_141,_255,_0.8))];
+}
+@theme static {
+
+@keyframes ui-selc-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+}
+@keyframes ui-selc-in-up {
+  from { opacity: 0; transform: translateY(4px) scale(0.98); }
+}
+@keyframes ui-selc-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes ui-selc-message {
+  from { opacity: 0; transform: translateY(-3px); filter: blur(2px); }
+}
+}
+[style*="--aui-tw-bottom:"] {
+  @apply [bottom:var(--aui-tw-bottom)]!;
+}
+[style*="--aui-tw-height:"] {
+  @apply [height:var(--aui-tw-height)]!;
+}
+[style*="--aui-tw-left:"] {
+  @apply [left:var(--aui-tw-left)]!;
+}
+[style*="--aui-tw-max-height:"] {
+  @apply [max-height:var(--aui-tw-max-height)]!;
+}
+[style*="--aui-tw-top:"] {
+  @apply [top:var(--aui-tw-top)]!;
+}
+[style*="--aui-tw-transform:"] {
+  @apply [transform:var(--aui-tw-transform)]!;
+}
+[style*="--aui-tw-width:"] {
+  @apply [width:var(--aui-tw-width)]!;
+}
+

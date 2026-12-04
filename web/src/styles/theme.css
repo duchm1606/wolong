@@ -6,13 +6,22 @@
  * the vendored component stylesheets key off. The dark selector must out-rank
  * `:root` (a :where() selector would lose to it).
  */
+/* Inter variable, self-hosted (SIL OFL 1.1, see src/assets/fonts/INTER-LICENSE.txt). The server's CSP allows only same-origin fonts. */
+@font-face {
+  font-family: Inter;
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../assets/fonts/inter.woff2") format("woff2");
+}
+
 :root {
   color-scheme: light;
   --wl-bg: #f5f5f6;
   --aui-surface: #ffffff;
   --aui-ink: rgba(0, 0, 0, 0.88);
   --aui-muted: rgba(0, 0, 0, 0.61);
-  --aui-placeholder: rgba(0, 0, 0, 0.38);
+  --aui-placeholder: rgba(0, 0, 0, 0.6);
   --aui-border: rgba(0, 0, 0, 0.08);
   --aui-border-strong: rgba(0, 0, 0, 0.16);
   --aui-subtle: rgba(0, 0, 0, 0.05);
@@ -20,17 +29,25 @@
   --aui-primary: rgba(0, 0, 0, 0.88);
   --aui-on-primary: #fcfcfc;
   --aui-overlay: #ffffff;
-  --aui-info: #006dcb;
+  --aui-info: #005fb2;
   --aui-info-soft: #008ff519;
-  --aui-success: #007d2e;
+  --aui-success: #006b27;
   --aui-success-soft: #00a43319;
   --aui-warning: #9a5200;
   --aui-warning-soft: #ff9c0029;
-  --aui-danger: #c4320a;
+  --aui-danger: #b42d09;
   --aui-danger-soft: #f52b0018;
   --aui-red: #f04438;
   --aui-blue: #4fb0fe;
   --aui-purple: #a651f0;
+  /* Chart fills. One hue for magnitude; the four status hues are validated as an adjacent set
+     (CVD and normal-vision separation) against this surface, and always ship with a labelled legend. */
+  --wl-viz-bar: #3d8ad6;
+  --wl-viz-done: #1e8a4f;
+  --wl-viz-active: #0190fe;
+  --wl-viz-needs: #d99400;
+  --wl-viz-blocked: #f04438;
+  --wl-viz-neutral: #a3a8b1;
 }
 
 :root.dark,
@@ -40,7 +57,7 @@
   --aui-surface: #1b1b1e;
   --aui-ink: rgba(255, 255, 255, 0.92);
   --aui-muted: rgba(255, 255, 255, 0.62);
-  --aui-placeholder: rgba(255, 255, 255, 0.34);
+  --aui-placeholder: rgba(255, 255, 255, 0.55);
   --aui-border: rgba(255, 255, 255, 0.1);
   --aui-border-strong: rgba(255, 255, 255, 0.2);
   --aui-subtle: rgba(255, 255, 255, 0.07);
@@ -59,6 +76,12 @@
   --aui-red: #ff6b5f;
   --aui-blue: #4fb0fe;
   --aui-purple: #b98af0;
+  --wl-viz-bar: #3a8fe0;
+  --wl-viz-done: #2fa066;
+  --wl-viz-active: #2b8fe6;
+  --wl-viz-needs: #c98f0a;
+  --wl-viz-blocked: #e5534b;
+  --wl-viz-neutral: #6f747d;
 }
 
 @theme inline {

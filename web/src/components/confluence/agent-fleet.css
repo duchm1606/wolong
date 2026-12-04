@@ -18,7 +18,7 @@
   --ui-agfc-warn-bg: #ff9c0029;
   --ui-agfc-warn-fg: var(--aui-warning, #b25e00);
   --ui-agfc-danger-bg: #f52b0018;
-  --ui-agfc-danger-fg: #d72400da;
+  --ui-agfc-danger-fg: var(--aui-danger, #b42d09); /* Wolong: was #d72400da, 3.8:1 on its tint */
   --ui-agfc-well: var(--aui-subtle, rgba(0, 0, 0, 0.035));
   --ui-agfc-dim: 0.5;
   --ui-agfc-focus: var(--aui-focus, rgba(0, 96, 226, 0.7));
@@ -881,7 +881,7 @@
   --ui-agfc-warn-bg: #ff9c0029;
   --ui-agfc-warn-fg: var(--aui-warning, #b25e00);
   --ui-agfc-danger-bg: #f52b0018;
-  --ui-agfc-danger-fg: #d72400da;
+  --ui-agfc-danger-fg: var(--aui-danger, #b42d09); /* Wolong: was #d72400da, 3.8:1 on its tint */
   --ui-agfc-well: var(--aui-subtle, rgba(0, 0, 0, 0.035));
   --ui-agfc-dim: 0.5;
   --ui-agfc-focus: var(--aui-focus, rgba(0, 96, 226, 0.7));

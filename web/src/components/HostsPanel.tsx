@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ApiError } from "../lib/api";
-import { ago, dateTime, humanize } from "../lib/format";
+import { ago, dateTime, sentence } from "../lib/format";
 import { HOST_COMMANDS, type Connection, type Host, type HostCommand } from "../lib/types";
 import { describeError, useOperator } from "../state/operator";
 import { Badge } from "./confluence/badge";
@@ -36,13 +36,13 @@ function Meter({ label, used, limit }: { label: string; used: number; limit: num
   const tone = limit > 0 && used >= limit ? "bg-danger" : pct >= 75 ? "bg-warning" : "bg-info";
   return (
     <div className="min-w-0">
-      <div className="mb-0.5 flex justify-between text-[12px]">
+      <div className="mb-0.5 flex justify-between text-xs">
         <span className="text-muted">{label}</span>
         <span>
           {used} / {limit || "∞"}
         </span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-subtle" role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={limit} aria-valuenow={used}>
+      <div className="h-1.5 overflow-hidden rounded-full bg-subtle" role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={limit > 0 ? limit : undefined} aria-valuenow={used} aria-valuetext={`${used} of ${limit || "no limit"}`}>
         <div className={`h-full ${tone}`} style={{ width: `${pct}%` }} />
       </div>
     </div>
@@ -79,7 +79,7 @@ export function HostCard({ host }: { host: Host }) {
           <Meter label="Seat quota" used={host.quotaUsed} limit={host.quotaLimit} />
           <Meter label="Open tasks" used={host.openTasksCount} limit={host.openTasksLimit} />
         </div>
-        <dl className="m-0 grid grid-cols-1 gap-y-0.5 text-[12px]">
+        <dl className="m-0 grid grid-cols-1 gap-y-0.5 text-xs">
           <Meta k="heartbeat">
             <span title={dateTime(host.lastHeartbeatAt)}>{ago(host.lastHeartbeatAt, op.now)}</span>
           </Meta>
@@ -132,8 +132,8 @@ export function ConnectionCard({ c }: { c: Connection }) {
       />
       <CardContent className="gap-2">
         <div className="flex flex-wrap gap-1.5">
-          <Badge tone={circuitTone(c.circuitState)}>circuit {humanize(c.circuitState || "unknown")}</Badge>
-          <Badge tone="neutral">queue {c.queueDepth}</Badge>
+          <Badge tone={circuitTone(c.circuitState)}>Circuit {sentence(c.circuitState || "unknown").toLowerCase()}</Badge>
+          <Badge tone="neutral">Queue {c.queueDepth}</Badge>
           {c.deliveryUncertainCount > 0 && <Badge tone="warning">{c.deliveryUncertainCount} delivery uncertain</Badge>}
         </div>
         {c.lastError && (
@@ -149,13 +149,13 @@ export function ConnectionCard({ c }: { c: Connection }) {
 
 export function HostsPanel({ hosts, connections }: { hosts: Host[]; connections: Connection[] }) {
   return (
-    <div className="flex flex-col gap-6">
+    <div className="grid grid-cols-1 items-start gap-6 @4xl:grid-cols-2">
       <section aria-labelledby="hosts-title">
         <SectionTitle id="hosts-title" title="Hosts" count={hosts.length} />
         {hosts.length === 0 ? (
           <EmptyState title="No hosts registered" text="Hosts appear after they register and send a heartbeat." />
         ) : (
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3">
             {hosts.map((h) => (
               <HostCard key={h.hostId} host={h} />
             ))}
@@ -167,7 +167,7 @@ export function HostsPanel({ hosts, connections }: { hosts: Host[]; connections:
         {connections.length === 0 ? (
           <EmptyState title="No connections" text="Connector bindings and their circuit-breaker health show up here." />
         ) : (
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3">
             {connections.map((c) => (
               <ConnectionCard key={c.connectionId} c={c} />
             ))}

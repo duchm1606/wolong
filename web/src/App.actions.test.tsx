@@ -12,7 +12,8 @@ describe("decision resolution", () => {
       d.state.post = () => new Response(JSON.stringify({ outcome: "resolved", decisionId: "dec_01J9X", revision: 4, choiceId: "opt_drop_v1" }), { status: 200, headers: { "Content-Type": "application/json" } });
     });
     await gotoSection(user, /Decision Inbox/);
-    await user.click(screen.getByRole("button", { name: "2. Drop v1, update failing tests" }));
+    await user.click(screen.getByRole("option", { name: /2\. Drop v1/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     await waitFor(() => expect(posts(daemon)).toHaveLength(1));
     const call = posts(daemon)[0]!;
     expect(call.path).toBe("/v1/decisions/dec_01J9X/resolve");
@@ -30,12 +31,13 @@ describe("decision resolution", () => {
     });
     await gotoSection(user, /Decision Inbox/);
     const before = daemon.callsTo("GET", "/v1/view").length;
-    await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
+    await user.click(screen.getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     const card = screen.getByRole("article", { name: /Keep legacy v1/ });
     expect(await within(card).findByText("This decision changed while you were looking at it")).toBeInTheDocument();
     expect(within(card).getByText(/Nothing was recorded/)).toBeInTheDocument();
     expect(card).toBeInTheDocument();
-    expect(within(card).getByRole("button", { name: "1. Keep v1 compat (recommended)" })).toBeEnabled(); // can choose again
+    expect(within(card).getByRole("option", { name: /1\. Keep v1 compat/ })).toBeEnabled(); // can choose again
     await waitFor(() => expect(daemon.callsTo("GET", "/v1/view").length).toBeGreaterThan(before));
   });
 
@@ -49,7 +51,8 @@ describe("decision resolution", () => {
     gone.snapshotEtag = "etag_2";
     gone.decisionInbox = [];
     daemon.setDoc(gone);
-    await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
+    await user.click(screen.getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     expect(await screen.findByText("dec_01J9X was already closed")).toBeInTheDocument();
     expect(screen.getByText("Closed by usr_bob via Slack: chose opt_drop_v1")).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("article", { name: /Keep legacy v1/ })).toBeNull()); // card gone, notice remains
@@ -67,10 +70,11 @@ describe("decision resolution", () => {
       if (init?.method === "POST") await gate;
       return orig(i, init);
     });
-    await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
-    expect(screen.getByRole("button", { name: "2. Drop v1, update failing tests" })).toBeDisabled();
+    await user.click(screen.getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(screen.getByRole("option", { name: /2\. Drop v1/ })).toBeDisabled();
     release();
-    await waitFor(() => expect(screen.getByRole("button", { name: "2. Drop v1, update failing tests" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("option", { name: /2\. Drop v1/ })).toBeEnabled());
     expect(posts(daemon)).toHaveLength(1);
   });
 
@@ -79,8 +83,9 @@ describe("decision resolution", () => {
       d.state.post = () => apiError(401, "invalid_token", "bearer token is not valid for this daemon");
     });
     await gotoSection(user, /Decision Inbox/);
-    await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
-    expect(await screen.findByLabelText("Operator token")).toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByLabelText("Access key")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(/rejected this token \(401\)/);
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBeNull();
   });
@@ -90,11 +95,12 @@ describe("decision resolution", () => {
       d.state.post = () => apiError(403, "no_authority", "principal has no authority over this decision");
     });
     await gotoSection(user, /Decision Inbox/);
-    await user.click(screen.getByRole("button", { name: "1. Keep v1 compat (recommended)" }));
+    await user.click(screen.getByRole("option", { name: /1\. Keep v1 compat/ }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     const card = screen.getByRole("article", { name: /Keep legacy v1/ });
     expect(await within(card).findByText("Not permitted to resolve this decision")).toBeInTheDocument();
     expect(within(card).getByText(/no_authority/)).toBeInTheDocument();
-    expect(screen.getByLabelText("Signed in principal")).toHaveTextContent("usr_alice");
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument(); // still signed in
     expect(window.sessionStorage.getItem("wolong.operatorToken")).toBe("tok-test-123");
   });
 });

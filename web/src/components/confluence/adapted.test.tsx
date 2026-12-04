@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import AgentFleet, { type FleetAgent } from "./agent-fleet";
 import AgentMonitor from "./agent-monitor";
 import AgentQueue from "./agent-queue";
-import ApprovalCard from "./approval-card";
 import DecisionCard from "./decision-card";
 import ThinkingState from "./thinking-state";
 
@@ -46,37 +45,6 @@ describe("thinking-state: every href goes through safeHttpUrl", () => {
     expect(screen.getByText("5s")).toBeInTheDocument();
     rerender(<ThinkingState status="done" since={1000} until={66_000} steps={[{ kind: "step", label: "one" }]} />);
     expect(screen.getAllByText("Worked for 1m 05s").length).toBeGreaterThan(0);
-  });
-});
-
-describe("approval-card (adapted)", () => {
-  const choices = [{ id: "a", label: "Allow it" }, { id: "b", label: "Hold off", primary: true }];
-
-  it("offers exactly the caller's choices, marks the default as primary and only acts on a click", async () => {
-    const onChoose = vi.fn();
-    const user = userEvent.setup();
-    render(<ApprovalCard title="Force push?" risk="high" choices={choices} onChoose={onChoose} />);
-    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Allow it", "Hold off"]);
-    expect(screen.getByRole("button", { name: "Hold off" })).toHaveClass("ui-apc__btn--primary");
-    await user.keyboard("{Escape}{Control>}{Enter}{/Control}");
-    screen.getByRole("group", { name: "Force push?" }).focus();
-    await user.keyboard("{Escape}");
-    expect(onChoose).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Allow it" }));
-    expect(onChoose).toHaveBeenCalledExactlyOnceWith("a");
-  });
-
-  it("is inert when read-only and when busy", () => {
-    const { rerender } = render(<ApprovalCard title="t" choices={choices} readOnly onChoose={() => {}} />);
-    expect(screen.queryAllByRole("button")).toHaveLength(0);
-    expect(screen.getByText(/Hold off/)).toBeInTheDocument();
-    rerender(<ApprovalCard title="t" choices={choices} busyChoiceId="a" onChoose={() => {}} />);
-    for (const b of screen.getAllByRole("button")) expect(b).toBeDisabled();
-  });
-
-  it("renders title, description and details as plain text", () => {
-    const { container } = render(<ApprovalCard title="<img src=x onerror=alert(1)>" description="<script>1</script>" details={[{ label: "<b>k</b>", value: "<i>v</i>" }]} choices={choices} onChoose={() => {}} />);
-    expect(container.querySelector("img, script, b, i")).toBeNull();
   });
 });
 

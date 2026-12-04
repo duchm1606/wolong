@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { ago, dateTime, humanize, stopStateLabel, until } from "../lib/format";
+import { ago, dateTime, humanize, sentence, stopStateLabel, until } from "../lib/format";
+import { matchesTask } from "../lib/taskFilter";
 import { TASK_COMMANDS, type Row, type TaskCommand, type ViewDoc } from "../lib/types";
 import { describeError, useOperator } from "../state/operator";
 import { Badge } from "./confluence/badge";
@@ -8,7 +9,8 @@ import { Card, CardContent, CardFooter, CardHeader } from "./confluence/card";
 import { EmptyState } from "./confluence/empty-state";
 import { SegmentedControl } from "./confluence/segmented-control";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { ExternalRefLink, Meta, SectionTitle, StatusBadge, taskStatusTone } from "./ui";
+import { NoMatch, TaskFilter } from "./TaskFilter";
+import { ExternalRefLink, Meta, SectionTitle, StatusBadge, taskStatusLabel, taskStatusTone } from "./ui";
 
 const LABEL: Record<TaskCommand, string> = { pause: "Pause", resume: "Resume", stop: "Stop", archive: "Archive", unarchive: "Unarchive", reopen: "Reopen" };
 
@@ -76,7 +78,7 @@ export function TaskCard({ row }: { row: Row }) {
       <CardHeader
         titleAs="h4"
         title={
-          <button type="button" className="text-left font-medium hover:underline" onClick={() => op.openTask(row.taskId)}>
+          <button type="button" className="min-h-6 text-left font-medium hover:underline" onClick={() => op.openTask(row.taskId)}>
             {row.title || row.taskId}
           </button>
         }
@@ -89,12 +91,12 @@ export function TaskCard({ row }: { row: Row }) {
       />
       <CardContent className="gap-2">
         <div className="flex flex-wrap gap-1.5">
-          <StatusBadge value={row.status} tone={taskStatusTone(row.status)} />
-          <Badge tone="neutral">{humanize(row.lifecycleTier)}</Badge>
+          <StatusBadge value={row.status} tone={taskStatusTone(row.status)} label={taskStatusLabel(row.status)} />
+          <Badge tone="neutral">{sentence(row.lifecycleTier)}</Badge>
           {stop && <Badge tone={row.stopState === "host_confirmed_stopped" ? "success" : "warning"}>{stop}</Badge>}
-          {row.writeAuthority ? <Badge tone="success">write authority</Badge> : <Badge tone="neutral">no write authority</Badge>}
+          <Badge tone="neutral">{row.writeAuthority ? "Write authority" : "No write authority"}</Badge>
         </div>
-        <dl className="m-0 grid grid-cols-1 gap-x-4 gap-y-0.5 text-[12px] sm:grid-cols-2">
+        <dl className="m-0 grid grid-cols-1 gap-x-4 gap-y-0.5 text-xs sm:grid-cols-2">
           <Meta k="project">{row.projectId}</Meta>
           {row.homeHostId && <Meta k="home host">{row.homeHostId}</Meta>}
           <Meta k="lease epoch">{row.leaseEpoch}</Meta>
@@ -107,7 +109,7 @@ export function TaskCard({ row }: { row: Row }) {
               )}
             </Meta>
           )}
-          {row.waitingReason && <Meta k="waiting">{humanize(row.waitingReason)}</Meta>}
+          {row.waitingReason && <Meta k="reason">{humanize(row.waitingReason)}</Meta>}
           {row.waitDeadlineAt != null && (
             <Meta k={row.status === "frozen_partition" ? "partition TTL" : "deadline"}>
               <span title={dateTime(row.waitDeadlineAt)}>{until(row.waitDeadlineAt, op.now)}</span>
@@ -127,8 +129,6 @@ export function TaskCard({ row }: { row: Row }) {
 
 export function TaskBoard({ doc }: { doc: ViewDoc }) {
   const op = useOperator();
-  // With the detail panel open the board only has half the width: stack the columns instead of squeezing cards.
-  const compact = op.selectedTaskId !== null;
   const [tab, setTab] = useState("all");
   const [showDone, setShowDone] = useState(false);
   const { columns, rows } = doc.board;
@@ -136,16 +136,21 @@ export function TaskBoard({ doc }: { doc: ViewDoc }) {
 
   const scoped = useMemo(() => (tab === "all" ? rows : tab === "archived" ? [] : rows.filter((r) => r.projectId === tab)), [rows, tab]);
   const doneCount = scoped.filter((r) => r.status === "done").length;
-  const visible = useMemo(() => (showDone ? scoped : scoped.filter((r) => r.status !== "done")), [scoped, showDone]);
+  const unfiltered = useMemo(() => (showDone ? scoped : scoped.filter((r) => r.status !== "done")), [scoped, showDone]);
+  const visible = useMemo(() => unfiltered.filter((r) => matchesTask(r, op.taskQuery)), [unfiltered, op.taskQuery]);
 
   // Columns come from the server; a status it did not list still gets a column (never drop tasks).
   const known = new Set(columns.map((c) => c.status));
   const extra = [...new Set(visible.map((r) => r.status).filter((s) => !known.has(s)))].map((s) => ({ status: s, label: humanize(s) }));
-  const cols = [...columns, ...extra];
+  const cols = [...columns, ...extra].map((c) => ({ ...c, rows: visible.filter((r) => r.status === c.status) }));
+  // A column with tasks is drawn; the empty ones are named in one line instead of each taking a box.
+  const filled = cols.filter((c) => c.rows.length > 0);
+  const empty = cols.filter((c) => c.rows.length === 0);
 
   return (
     <section aria-labelledby="board-title" className="flex flex-col gap-3">
       <SectionTitle id="board-title" title="Task Board" count={visible.length}>
+        {tab !== "archived" && <TaskFilter shown={visible.length} total={unfiltered.length} />}
         {doneCount > 0 && (
           <Button size="sm" variant="secondary" aria-pressed={showDone} onClick={() => setShowDone((v) => !v)}>
             {showDone ? "Hide done" : "Show done"} ({doneCount})
@@ -162,23 +167,31 @@ export function TaskBoard({ doc }: { doc: ViewDoc }) {
       />
       {tab === "archived" ? (
         <EmptyState title="Archived tasks are not listed" text={`${doc.summary.tasksArchivedRecent} tasks were archived recently. Unarchive and reopen apply to tasks the server offers them for.`} />
+      ) : unfiltered.length > 0 && visible.length === 0 ? (
+        <NoMatch />
       ) : visible.length === 0 ? (
         <EmptyState title="No tasks" text="Tasks appear here once a connector ingests work for a project you can see." />
       ) : (
-        <div className={`grid grid-cols-1 gap-4 ${compact ? "" : "lg:grid-cols-2 xl:grid-cols-3"}`}>
-          {cols.map((col) => {
-            const colRows = visible.filter((r) => r.status === col.status);
-            return (
+        <>
+          <div className={`grid grid-cols-1 items-start gap-4 ${filled.length >= 3 ? "@3xl:grid-cols-2 @6xl:grid-cols-3" : filled.length === 2 ? "@3xl:grid-cols-2" : ""}`}>
+            {filled.map((col) => (
               <div key={col.status} role="region" aria-label={`${col.label} column`} data-column={col.status} className="flex min-w-0 flex-col gap-2">
                 <div className="flex items-center gap-2">
-                  <h3 className="m-0 text-[12px] font-semibold uppercase tracking-wide text-muted">{col.label}</h3>
-                  <Badge count={colRows.length} tone={colRows.length ? taskStatusTone(col.status) : "neutral"} />
+                  <h3 className="m-0 text-[13px] font-semibold text-ink">{sentence(col.label)}</h3>
+                  <Badge count={col.rows.length} tone={taskStatusTone(col.status)} />
                 </div>
-                {colRows.length === 0 ? <div className="rounded-md border border-dashed border-line px-3 py-4 text-center text-muted">Empty</div> : colRows.map((r) => <TaskCard key={r.taskId} row={r} />)}
+                {col.rows.map((r) => (
+                  <TaskCard key={r.taskId} row={r} />
+                ))}
               </div>
-            );
-          })}
-        </div>
+            ))}
+          </div>
+          {empty.length > 0 && (
+            <p className="m-0 text-xs text-muted" data-testid="empty-columns">
+              Nothing in {empty.map((c) => sentence(c.label)).join(", ")}.
+            </p>
+          )}
+        </>
       )}
     </section>
   );

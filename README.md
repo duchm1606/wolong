@@ -171,6 +171,15 @@ WOLONG_API=http://<tailscale-ip>:7420 npm run dev
 WOLONG_API=http://<tailscale-ip>:7420 npm run serve
 ```
 
+To open the UI without pasting a token, give the web server the operator token instead. It then signs every `/v1/*` request in itself and the page goes straight to the dashboard:
+
+```sh
+WOLONG_TOKEN_FILE=./data/wolong-local-tokens.json WOLONG_API=http://127.0.0.1:7420 npm run serve
+# or WOLONG_TOKEN=<operator token>; a file holding only the token works too
+```
+
+In this mode anyone who can open the page acts as that operator, so the server only answers as `localhost` / `127.0.0.1`, refuses requests another origin started, and will not start on a non-loopback `HOST` unless `WOLONG_ALLOW_OPEN=1` is set. Without `WOLONG_TOKEN` / `WOLONG_TOKEN_FILE` nothing changes: the browser asks for a token and the server never holds one.
+
 Verification commands for `web/` are:
 
 ```sh

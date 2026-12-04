@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { costLabel, reportedRunCount } from "./format";
+import { costLabel, eventLabel, reportedRunCount, sentence } from "./format";
 
 describe("usage run and cost accounting", () => {
   it("counts only usage-reporting runs as reported runs", () => {
@@ -12,5 +12,26 @@ describe("usage run and cost accounting", () => {
     expect(cost.kind).toBe("partial");
     expect(cost.text).toBe("≥ $5.00");
     expect(cost.note).toContain("8 of 10");
+  });
+});
+
+describe("sentence", () => {
+  it("turns wire values and server labels into sentence case", () => {
+    expect(sentence("PARKED")).toBe("Parked");
+    expect(sentence("half_open")).toBe("Half open");
+    expect(sentence("online")).toBe("Online");
+    expect(sentence("Needs Decision")).toBe("Needs decision");
+    expect(sentence("")).toBe("");
+  });
+
+  it("leaves acronyms inside mixed-case text alone", () => {
+    expect(sentence("Waiting (CI / Quota)")).toBe("Waiting (CI / quota)");
+  });
+});
+
+describe("eventLabel", () => {
+  it("reads a ledger event kind as words", () => {
+    expect(eventLabel("task.facts_recorded")).toBe("Task facts recorded");
+    expect(eventLabel("")).toBe("Event");
   });
 });

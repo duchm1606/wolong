@@ -10,7 +10,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createProxyHandler, resolveApiTarget } from "./proxy.mjs";
+import { AUTH_MODE_PATH, createProxyHandler, resolveApiTarget, resolveOperatorToken, sendAuthMode } from "./proxy.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -41,10 +41,14 @@ function isProxyPath(url) {
   return url === "/v1" || url.startsWith("/v1/") || url.startsWith("/v1?");
 }
 
-/** @param {{ distDir?: string, api?: string }} options */
-export function createAppServer({ distDir = path.join(here, "dist"), api } = {}) {
+/**
+ * @param {{ distDir?: string, api?: string, token?: string | null, allowHosts?: string[] }} options
+ * token: an operator token the server signs in with, so the page opens without asking for one. Defaults to
+ * WOLONG_TOKEN / WOLONG_TOKEN_FILE; pass null to force the paste-a-token flow.
+ */
+export function createAppServer({ distDir = path.join(here, "dist"), api, token = resolveOperatorToken(), allowHosts = [] } = {}) {
   const root = path.resolve(distDir);
-  const proxy = createProxyHandler({ target: resolveApiTarget(api ?? process.env.WOLONG_API) });
+  const proxy = createProxyHandler({ target: resolveApiTarget(api ?? process.env.WOLONG_API), token, allowHosts });
 
   function statFile(file, callback) {
     try {
@@ -76,6 +80,7 @@ export function createAppServer({ distDir = path.join(here, "dist"), api } = {})
   return http.createServer((req, res) => {
     const url = req.url ?? "/";
     if (isProxyPath(url)) return proxy(req, res);
+    if (req.method === "GET" && url.split("?")[0] === AUTH_MODE_PATH) return sendAuthMode(res, token);
     if (req.method !== "GET" && req.method !== "HEAD") {
       res.writeHead(405, { allow: "GET, HEAD", ...SECURITY_HEADERS });
       return res.end();
@@ -104,8 +109,16 @@ if (isMain) {
   const host = process.env.HOST || "127.0.0.1";
   const port = Number(process.env.PORT || DEFAULT_PORT);
   let server;
+  let token = null;
   try {
-    server = createAppServer({});
+    token = resolveOperatorToken();
+    // Signing in for the browser turns "can open this page" into "is the operator". That is fine on loopback;
+    // on any other interface it must be asked for explicitly.
+    const loopback = ["127.0.0.1", "localhost", "::1"].includes(host);
+    if (token && !loopback && process.env.WOLONG_ALLOW_OPEN !== "1") {
+      throw new Error(`refusing to sign in automatically on ${host}: everyone who can reach this port would be the operator. Bind HOST=127.0.0.1, unset WOLONG_TOKEN/WOLONG_TOKEN_FILE, or set WOLONG_ALLOW_OPEN=1 to accept that.`);
+    }
+    server = createAppServer({ token, allowHosts: loopback ? [] : [host] });
   } catch (e) {
     console.error(e instanceof Error ? e.message : e);
     process.exit(1);
@@ -113,6 +126,7 @@ if (isMain) {
   server.listen(port, host, () => {
     const target = resolveApiTarget(process.env.WOLONG_API);
     console.log(`wolong-web listening on http://${host}:${port}  (/v1/* -> ${target.origin})`);
+    if (token) console.log("signing in with the configured operator token: the page opens without asking for one");
   });
   const stop = () => {
     server.close(() => process.exit(0));

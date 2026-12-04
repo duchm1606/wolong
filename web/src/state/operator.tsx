@@ -10,7 +10,7 @@ export interface Notice {
   text?: string;
 }
 
-export type SectionId = "orchestration" | "inbox" | "board" | "hosts" | "alerts" | "stats";
+export type SectionId = "orchestration" | "inbox" | "board" | "seats" | "hosts" | "alerts" | "stats";
 
 export interface Operator {
   client: WolongClient;
@@ -25,6 +25,9 @@ export interface Operator {
   goto: (s: SectionId) => void;
   selectedTaskId: string | null;
   openTask: (taskId: string | null) => void;
+  /** The task filter text, shared by the task list and the Task Board so it survives a tab switch. */
+  taskQuery: string;
+  setTaskQuery: (q: string) => void;
   /** Sends a task command; notifies on success, refreshes always, rethrows ApiError so the caller can surface it. */
   runTaskCommand: (taskId: string, command: TaskCommand) => Promise<void>;
   /** Sends a host command; same contract as runTaskCommand. */
@@ -55,6 +58,7 @@ export function OperatorProvider(props: { client: WolongClient; principal: Princ
   const [notices, setNotices] = useState<Notice[]>([]);
   const [section, setSection] = useState<SectionId>(props.initialSection ?? "orchestration");
   const [selectedTaskId, setSelected] = useState<string | null>(null);
+  const [taskQuery, setTaskQuery] = useState("");
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
@@ -103,10 +107,12 @@ export function OperatorProvider(props: { client: WolongClient; principal: Princ
       goto: setSection,
       selectedTaskId,
       openTask: setSelected,
+      taskQuery,
+      setTaskQuery,
       runTaskCommand,
       runHostCommand,
     }),
-    [client, principal, now, notices, notify, dismissNotice, section, selectedTaskId, runTaskCommand, runHostCommand],
+    [client, principal, now, notices, notify, dismissNotice, section, selectedTaskId, taskQuery, runTaskCommand, runHostCommand],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Badge, type BadgeTone } from "./confluence/badge";
-import { humanize } from "../lib/format";
+import { sentence } from "../lib/format";
 import { safeHttpUrl } from "../lib/safe-url";
 import type { ExternalRef } from "../lib/types";
 
@@ -17,6 +17,26 @@ export function taskStatusTone(status: string): BadgeTone {
       return "success";
     default:
       return "neutral";
+  }
+}
+
+/** A task status in an operator's words. Unknown wire values still render, humanized. */
+export function taskStatusLabel(status: string): string {
+  switch (status) {
+    case "active":
+      return "Active";
+    case "parked_needs_decision":
+      return "Needs decision";
+    case "parked_blocked":
+      return "Blocked";
+    case "parked_waiting":
+      return "Waiting";
+    case "frozen_partition":
+      return "Frozen partition";
+    case "done":
+      return "Done";
+    default:
+      return sentence(status || "unknown");
   }
 }
 
@@ -66,10 +86,10 @@ export function severityTone(sev: string): BadgeTone {
 }
 
 /** An enum-like wire value as a badge: unknown values still render (humanized). */
-export function StatusBadge({ value, tone, dot = true, live }: { value: string; tone: BadgeTone; dot?: boolean; live?: boolean }) {
+export function StatusBadge({ value, tone, dot = true, live, label }: { value: string; tone: BadgeTone; dot?: boolean; live?: boolean; label?: string }) {
   return (
     <Badge tone={tone} dot={dot} live={live}>
-      {humanize(value || "unknown")}
+      {label ?? sentence(value || "unknown")}
     </Badge>
   );
 }
@@ -82,8 +102,10 @@ export function StatusBadge({ value, tone, dot = true, live }: { value: string; 
 export function Untrusted({ label, children, className = "" }: { label: string; children: ReactNode; className?: string }) {
   return (
     <div data-untrusted="" className={`rounded-md border border-dashed border-line-strong bg-subtle px-2.5 py-1.5 ${className}`}>
-      <div className="mb-0.5 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-warning">
-        <span aria-hidden="true">⚠</span>
+      <div className="mb-0.5 flex items-center gap-1.5 text-xs text-muted">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M2 2.75h8v5.5H6.4L4 10.25v-2H2z" />
+        </svg>
         <span>{label}</span>
       </div>
       <div className="whitespace-pre-wrap break-words text-ink">{children}</div>
@@ -113,7 +135,7 @@ export function ExternalRefLink({ ref_ }: { ref_: ExternalRef }) {
 export function Meta({ k, children }: { k: string; children: ReactNode }) {
   return (
     <div className="flex min-w-0 items-baseline gap-1.5">
-      <dt className="shrink-0 text-muted">{k}</dt>
+      <dt className="shrink-0 text-muted first-letter:uppercase">{k}</dt>
       <dd className="m-0 min-w-0 break-words text-ink">{children}</dd>
     </div>
   );
@@ -122,7 +144,7 @@ export function Meta({ k, children }: { k: string; children: ReactNode }) {
 export function SectionTitle({ id, title, count, children }: { id?: string; title: string; count?: number; children?: ReactNode }) {
   return (
     <div className="mb-3 flex items-center gap-2">
-      <h2 id={id} className="m-0 text-[15px] font-semibold text-ink">
+      <h2 id={id} className="m-0 text-[17px] font-semibold leading-6 text-ink">
         {title}
       </h2>
       {count !== undefined && <Badge count={count} tone="neutral" aria-label={`${count} items`} />}

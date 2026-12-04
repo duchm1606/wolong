@@ -108,13 +108,13 @@ const offsets = (element: HTMLElement, stop: HTMLElement | null) => {
 
 const phrase = (agent: FleetAgent) => {
   const subs = flatten(agent).slice(1);
-  if (!subs.length) return { text: "No sub-agents" };
+  if (!subs.length) return { text: "Nothing running" };
   const count = (status: FleetStatus) => subs.filter((sub) => sub.status === status).length;
   if (count("waiting")) return { text: `${number.format(count("waiting"))} needs you`, kind: "waiting" };
   if (count("failed")) return { text: `${number.format(count("failed"))} failed`, kind: "failed" };
   if (count("running")) return { text: `${number.format(count("running"))}/${number.format(subs.length)} running`, kind: "running" };
   if (count("done") === subs.length) return { text: subs.length === 1 ? "Done" : `All ${number.format(subs.length)} done` };
-  return { text: subs.length === 1 ? "1 sub-agent" : `${number.format(subs.length)} sub-agents` };
+  return { text: subs.length === 1 ? "1 below" : `${number.format(subs.length)} below` };
 };
 
 const depthOf = (agent: FleetAgent, id: string, at = 0): number => {

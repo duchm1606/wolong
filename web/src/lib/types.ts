@@ -267,3 +267,60 @@ export interface HostCommandResult {
   command: string;
   applied: boolean;
 }
+
+/** GET /v1/seats (M12): one record per seat slot, newest first, plus each host's live capacity. */
+export interface SeatUsage {
+  source: string; // reported | unavailable
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens?: number;
+  /** Absent when any report behind the seat has no price: unknown, never free. */
+  costUsd?: number;
+}
+
+export interface SeatRecord {
+  slotId: string;
+  taskId: string;
+  projectId: string;
+  hostId: string;
+  seatId: string;
+  role: string; // lead | scout | verifier | reviewer | ... ; "" when the ledger does not know
+  driverId: string;
+  model?: string;
+  readOnly: boolean;
+  state: string; // active | released
+  startedAt: number;
+  releasedAt?: number;
+  durationMs: number;
+  /** Absent when no host reported on the seat. */
+  usage?: SeatUsage;
+}
+
+export interface SeatHost {
+  hostId: string;
+  label: string;
+  status: string; // online | draining | partitioned | dead
+  draining: boolean;
+  quotaUsed: number;
+  quotaLimit: number;
+  quotaIdle: number;
+}
+
+export interface SeatsResponse {
+  asOf: number;
+  seats: SeatRecord[];
+  hosts: SeatHost[];
+  nextCursor?: string;
+}
+
+export interface SeatsParams {
+  project?: string;
+  host?: string;
+  task?: string;
+  state?: "active" | "released" | "all";
+  since?: number;
+  limit?: number;
+  cursor?: string;
+}
