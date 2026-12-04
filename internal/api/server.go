@@ -2,7 +2,7 @@
 // ingress API and host API. The three surfaces use pairwise-disjoint
 // credentials. Operator tokens map to ledger principals (the principal kind is
 // always loaded by Core from the ledger, never trusted from a client) and are
-// accepted only on /v1/view (and /v1/view/events), /v1/stats, /v1/decisions/*,
+// accepted only on /v1/view (and /v1/view/events), /v1/stats, /v1/seats, /v1/decisions/*,
 // /v1/tasks/*, /v1/hosts/{id}/commands and /v1/config/*. Connector tokens are bound to the connectionIds they may
 // speak for and are accepted only on /v1/ingress/* and /v1/outbound/*. Host
 // tokens are bound to the hostIds they may speak for and are accepted only on
@@ -17,6 +17,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -145,6 +146,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /v1/view", s.operatorOnly(s.handleView))
 	mux.HandleFunc("GET /v1/view/events", s.operatorOnly(s.handleViewEvents))
 	mux.HandleFunc("GET /v1/stats", s.operatorOnly(s.handleStats))
+	mux.HandleFunc("GET /v1/seats", s.operatorOnly(s.handleSeats))
 	mux.HandleFunc("POST /v1/decisions/{decisionId}/resolve", s.operatorOnly(s.handleResolve))
 	mux.HandleFunc("POST /v1/decisions/{decisionId}/amend", s.operatorOnly(s.handleAmend))
 	mux.HandleFunc("POST /v1/ingress/signals", s.connectorOnly(s.handleIngressSignal))
@@ -483,6 +485,63 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, stats)
+}
+
+// ---- Seats -----------------------------------------------------------------
+
+// parseSeatsQuery maps the query string to a SeatsQuery. Each parameter may be
+// given at most once; project, host and task read as absent when empty (as
+// project does on /v1/stats), every other parameter must carry a value. What
+// the values may be (state, ranges, cursor) is Core's to judge.
+func parseSeatsQuery(r *http.Request) (contract.SeatsQuery, string) {
+	var q contract.SeatsQuery
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return q, "query string is malformed"
+	}
+	for name, vals := range values {
+		if len(vals) > 1 {
+			return q, "query parameter " + name + " must be given at most once"
+		}
+	}
+	q.ProjectID, q.HostID, q.TaskID = values.Get("project"), values.Get("host"), values.Get("task")
+	for name, dst := range map[string]*string{"state": &q.State, "cursor": &q.Cursor} {
+		if raw, present := values[name]; present {
+			if raw[0] == "" {
+				return q, "query parameter " + name + " must not be empty"
+			}
+			*dst = raw[0]
+		}
+	}
+	if raw, present := values["since"]; present {
+		n, err := strconv.ParseInt(raw[0], 10, 64)
+		if err != nil || n < 0 {
+			return q, "query parameter since must be a non-negative integer Unix millisecond value"
+		}
+		q.Since = n
+	}
+	if raw, present := values["limit"]; present {
+		n, err := strconv.Atoi(raw[0])
+		if err != nil || n <= 0 || n > contract.SeatsMaxLimit {
+			return q, "query parameter limit must be an integer between 1 and " + strconv.Itoa(contract.SeatsMaxLimit)
+		}
+		q.Limit = n
+	}
+	return q, ""
+}
+
+func (s *Server) handleSeats(w http.ResponseWriter, r *http.Request) {
+	q, invalid := parseSeatsQuery(r)
+	if invalid != "" {
+		writeError(w, http.StatusBadRequest, "invalid", "bad_seats_query", invalid, nil)
+		return
+	}
+	seats, err := s.engine.Seats(r.Context(), core.Caller{PrincipalID: principalFrom(r.Context())}, q)
+	if err != nil {
+		writeCoreError(w, err, nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, seats)
 }
 
 // ---- Decisions -------------------------------------------------------------

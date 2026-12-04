@@ -222,10 +222,15 @@ Core does **not** copy full raw LLM transcripts into its primary database; durab
 **End-User Auth Invariant:** External portals MUST forward the end-user's authenticated credential to Core. A portal's own service account (`principalKind: "service"`) is **never** accepted as a `human` principal for high-authority decisions, policy loosening, or `declare_dead`.
 
 1. **Read & Invalidate (v1 Minimal):**
-   - `GET /v1/view` → full principal-scoped `ViewDoc` snapshot (supports `If-None-Match: <snapshotEtag>`).
-   - `GET /v1/view/events` (SSE) → lightweight `view_changed` invalidation signals scoped to the caller's projects; client refreshes via `GET /v1/view` (no complex cross-project delta patching required in v1).
-   - `GET /v1/tasks/{taskId}/tail` → `TailView`.
-   - `GET /v1/config/{routing|policy|connections|identity-bindings}` → returns current `configRev`, effective config, and any pending next-boundary changes.
+
+   | Method and route | Purpose |
+   |---|---|
+   | `GET /v1/view` | Full principal-scoped `ViewDoc` snapshot (supports `If-None-Match: <snapshotEtag>`) |
+   | `GET /v1/view/events` (SSE) | Lightweight `view_changed` invalidation signals scoped to the caller's projects; client refreshes via `GET /v1/view` (no complex cross-project delta patching required in v1) |
+   | `GET /v1/tasks/{taskId}/tail` | `TailView` |
+   | `GET /v1/seats` | Bounded, keyset-paged Operator Seat Roster (implemented contract in §11) |
+   | `GET /v1/config/{routing\|policy\|connections\|identity-bindings}` | Returns current `configRev`, effective config, and any pending next-boundary changes |
+
 2. **Write-Through Commands (Synchronous Validation + Optimistic Concurrency + Audit):**
    - `POST /v1/decisions/{decisionId}/resolve` — submit structured choice (`expectedDecisionRevision`, `choiceId`). Closes atomically if decision is `open` at that revision.
    - `POST /v1/decisions/{decisionId}/amend` — open a superseding amendment decision for a closed decision (authorized principal only).
@@ -246,6 +251,7 @@ The built-in `wolong` CLI talks directly to Core's HTTP Operator API using an in
 |---|---|---|
 | `wolong top` | Live TUI rendered directly from `ViewDoc` + `view_changed` SSE | Read (project-scoped) |
 | `wolong ps [--json\|--view]` | One-shot snapshot (`--view` prints raw `ViewDoc` JSON) | Read |
+| `wolong seats [--project ID] [--host ID] [--task ID] [--state active\|released\|all] [--since UNIX_MS] [--limit N] [--cursor C] [--json]` | Seat roster, newest first, with per-seat usage and per-host capacity | Read (project-scoped) |
 | `wolong tail <task\|seat> [-f]` | Curated `TailView` stream | Read (project-scoped) |
 | `wolong why <task\|decision>` | Explains exact gate/floor/quota/authority rule blocking progress | Read |
 | `wolong doctor` | Surfaces stalls, frozen partitions, `delivery_uncertain`, orphan processes/worktrees | Read |
@@ -257,7 +263,7 @@ The built-in `wolong` CLI talks directly to Core's HTTP Operator API using an in
 
 ## 8. Implemented Operator Telemetry: `GET /v1/stats` and `wolong stats` (M9)
 
-> **Implementation note (M7–M9):** Sections 8–10 describe contracts implemented by the Go control plane. They are additive to the normative ViewDoc rules above and never relax their authority, evidence, or stop-state invariants.
+> **Implementation note (M7–M12):** Sections 8–11 describe contracts implemented by the Go control plane. They are additive to the normative ViewDoc rules above and never relax their authority, evidence, or stop-state invariants.
 
 ### 8.1 HTTP Query Contract
 
@@ -534,3 +540,176 @@ These implemented behaviors are additive and keep every authority, fencing, and 
 - **Redaction.** Every curated seat activity line is masked of credential-shaped substrings by the runner before it is sent and by Core before it is written (and again when a tail is built). A live codex session's output is curated text only: never a JSONL event frame, mid-run or on an exit without a message.
 - **ViewDoc.** `details.<taskId>.activeSeats` lists the seats holding a live slot, read in the same snapshot. `details.<taskId>.recentEvents` leaves out `seat.activity.output` lines (they belong to the tail), so lifecycle and decision events stay visible. A task waiting on several open decisions has a `waitingReason` naming them (for example `Waiting on dec_a, dec_b (2 open decisions)`) and the earliest `waitDeadlineAt`; a `frozen_partition` task keeps `host_partitioned` and its partition deadline.
 - **Telemetry.** A Claude `modelUsage` entry whose `costBasis` is `"unknown"` keeps the tokens and leaves the run unpriced (`costUsd` null). An invalid codex token figure makes the report `unavailable` instead of a reported `0`. `wolong stats` prints `-`, not `0`, for token totals of a group with no reported run.
+
+---
+
+## 11. Implemented Operator Seat Roster: `GET /v1/seats` and `wolong seats` (M12)
+
+### 11.1 Scope, Authentication, and Authorization
+
+`GET /v1/seats` is the Operator Seat Roster: a read-only, bounded, newest-first read of the seat ledger answering which seats ran, where, on what, for how long, and what each consumed, plus each host's live capacity. It reads the existing ledger and writes nothing. It is deliberately separate from `ViewDoc v1` so the view stays small and its ETag stable.
+
+`ViewDoc v1` is unchanged and backward compatible. In particular, `details.<taskId>.activeSeats[]` continues to list the seats holding a live slot in the same snapshot. The seat roster adds no fields to `ViewDoc`, and existing v1 clients require no migration.
+
+The route is **Operator-only** and uses the common error envelope. An Operator API token of either principal kind (`human` or `service`) may use it, subject to the principal's project grants:
+
+- a missing or malformed bearer token receives `401` with kind `unauthenticated`, code `missing_token`; an unknown token receives `401` with kind `unauthenticated`, code `invalid_token`;
+- a valid connector or host credential receives `403` with kind `denied`, code `wrong_credential_type` — credentials are never silently upgraded across surfaces;
+- an authenticated principal unknown to the ledger receives `403` with kind `denied`, code `unknown_principal`;
+- asking for a `project` in which the principal holds no grant receives `403` with kind `denied`, code `no_authority`.
+
+Without `project`, the roster contains only seats of tasks in projects where the principal holds a grant. `project` narrows that set to one granted project. `task` narrows inside the already-authorized project scope and never widens it: naming a task outside the caller's visible projects yields an empty seat list, not a leak and not authorization. With no `project` filter, a principal with zero grants receives `200` with `seats: []` and `hosts: []` (both real arrays, never `null`). Query validation happens before ledger authorization, so malformed input is a `400` even when the principal would otherwise be denied.
+
+Hosts are not project-owned. For a caller with at least one grant, `hosts[]` reports the live capacity of every host — narrowed only by the `host` query parameter — and `quotaUsed` counts active slots across every project, including projects the caller cannot see.
+
+### 11.2 Query Parameters and Pagination
+
+The implemented optional query parameters are:
+
+| Query parameter | Wire type | Meaning |
+|---|---|---|
+| `project` | project id string | Restrict seat rows to one project; the caller must hold a grant in it. Omitted or empty means every granted project |
+| `host` | host id string | Restrict seat rows and `hosts[]` to one host id. Omitted or empty means no host bound |
+| `task` | task id string | Restrict seat rows to one task inside the authorized project scope; it never widens that scope. Omitted or empty means no task bound |
+| `state` | `active` \| `released` \| `all` | Restrict by slot state. Omitted or `all` means both states; values are case-sensitive |
+| `since` | non-negative integer Unix milliseconds | Inclusive lower bound on `startedAt`; omitted or `0` means no lower bound |
+| `limit` | integer `1..500` | Seats per page. Omitted means the server default `100`; the maximum is `500` |
+| `cursor` | opaque cursor string | Continue after the `nextCursor` of a previous page |
+
+`host` and `task` are filters, not lookup or authorization checks: an unknown id yields empty seat rows (and, for `host`, empty `hosts[]`), not `404`. Only `project` is an authorization boundary.
+
+Every query parameter may be given at most once; a duplicate receives `400` with kind `invalid`, code `bad_seats_query`. `state` and `cursor` must be non-empty when present. `since` must parse as a non-negative integer Unix millisecond value. `limit` must be an integer from `1` through `500`; unlike an omitted limit, an explicit `limit=0` is invalid. An unknown or malformed `state`, a malformed cursor, or any of the preceding violations likewise receives `400 invalid bad_seats_query`. A singleton parameter outside the table is ignored by the current implementation, but clients must not rely on that tolerance.
+
+Seat rows are ordered by `(startedAt DESC, slotId DESC)`. `nextCursor` is present only when another page exists. It is an opaque base64url keyset cursor on that ordering: clients must treat it as opaque, pass it back unchanged as `cursor`, and repeat the same filters with it. Because it is a keyset position rather than an offset, a seat that starts after an earlier page was read does not shift the next page.
+
+### 11.3 Response Wire Shape and Field Semantics
+
+The response is the implemented `SeatsResponse` shape:
+
+```json
+{
+  "asOf": 1795434482000,
+  "seats": [
+    {
+      "slotId": "sl_01J...",
+      "taskId": "task_CORE-184",
+      "projectId": "proj_core_app",
+      "hostId": "host_mac_mini_01",
+      "seatId": "lead",
+      "role": "lead",
+      "driverId": "claude-code",
+      "model": "claude-sonnet-4-5",
+      "readOnly": false,
+      "state": "active",
+      "startedAt": 1795434400000,
+      "durationMs": 82000,
+      "usage": {
+        "source": "reported",
+        "inputTokens": 100,
+        "outputTokens": 50,
+        "cacheReadTokens": 10,
+        "cacheWriteTokens": 5,
+        "totalTokens": 165,
+        "costUsd": 0.25
+      }
+    }
+  ],
+  "hosts": [
+    {
+      "hostId": "host_mac_mini_01",
+      "label": "mac-mini-01",
+      "status": "online",
+      "draining": false,
+      "quotaUsed": 2,
+      "quotaLimit": 4,
+      "quotaIdle": 2
+    }
+  ],
+  "nextCursor": "eyJ..."
+}
+```
+
+Top-level fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `asOf` | integer Unix milliseconds | The ledger snapshot time of the response; active-seat durations run to this instant |
+| `seats` | array | One page of `SeatRecord` values, newest first; always an array, even when empty |
+| `hosts` | array | `SeatHost` capacity rows ordered by `hostId`; always an array, even when empty |
+| `nextCursor` | string | Opaque next-page cursor; present only when another page exists |
+
+Each `seats[]` entry has these fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `slotId` | string | Ledger id of the seat slot |
+| `taskId` | string | Task the seat served |
+| `projectId` | string | Project owning the task |
+| `hostId` | string | Host holding the slot |
+| `seatId` | string | Seat identity within the task |
+| `role` | string | Derived role, or the empty string when unknown; derivation is exact and never guesses |
+| `driverId` | string | Driver recorded on the slot, or the latest non-empty driver reported in usage when the slot has none |
+| `model` | string | Dispatch model, or the latest non-empty model reported in usage when dispatch has none; omitted when empty |
+| `readOnly` | boolean | Whether the slot held a read-only seat |
+| `state` | string | `active` or `released` |
+| `startedAt` | integer Unix milliseconds | When the slot started |
+| `releasedAt` | integer Unix milliseconds | When the slot was released; present for a released seat and omitted while it is active |
+| `durationMs` | integer milliseconds | Non-negative time the seat held its slot: to `releasedAt` when released, to `asOf` while active |
+| `usage` | object | Usage attributed to this slot; omitted entirely when nobody reported usage for it |
+
+Role derivation precedence is: the dispatch's own role; `lead` when `seatId` is exactly `lead`; the latest non-empty role reported in usage; `scout`, `verifier`, or `reviewer` when `seatId` is exactly that role or starts with that role followed by `-`; otherwise the empty string. `model` prefers the dispatch's non-empty model over usage reports. `driverId` prefers the slot's non-empty driver over usage reports. A usage report's latest non-empty value wins within its tier.
+
+Usage reports do not carry a slot id. Core attributes each report for one `(task, host, seat, lease epoch)` to exactly one slot: the latest slot of that tuple that had started when the report was recorded, or the first slot when the report predates them all. A report is therefore never counted twice; one that arrives only after a later slot of the same tuple started is attributed to that later slot because the ledger cannot tell them apart.
+
+A present `usage` object has these fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `source` | string | `reported` when at least one attributed report carried reported figures; `unavailable` when reports exist but none carried reported figures |
+| `inputTokens` | integer | Sum of reported input tokens; present only with `source: "reported"` |
+| `outputTokens` | integer | Sum of reported output tokens; present only with `source: "reported"` |
+| `cacheReadTokens` | integer | Sum of reported cache-read tokens; present only with `source: "reported"` |
+| `cacheWriteTokens` | integer | Sum of reported cache-write tokens; present only with `source: "reported"` |
+| `totalTokens` | integer | Sum of the four token fields; present only with `source: "reported"` |
+| `costUsd` | number | Sum of prices on the attributed usage reports. With `source: "reported"`, present when every such report has a price; omitted when any report is unpriced |
+
+The zero/unknown distinctions are part of the contract:
+
+- no `usage` member means nobody reported on the seat;
+- `usage: { "source": "unavailable" }` means usage was reported as unavailable and carries no figures — the numeric fields are absent, never zero;
+- with `source: "reported"`, all four token fields and `totalTokens` are present even when they are truly `0`;
+- `costUsd: 0` is a real reported price of zero, while omitted `costUsd` means unknown cost and is never free.
+
+Each `hosts[]` entry has these fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `hostId` | string | Host id |
+| `label` | string | Human-facing host label |
+| `status` | string | Effective status: `online`, `draining`, `partitioned`, or `dead` |
+| `draining` | boolean | The host's stored drain flag |
+| `quotaUsed` | integer | Active slots on the host across every project |
+| `quotaLimit` | integer | Configured slot capacity |
+| `quotaIdle` | integer | Room available for new seats: `max(quotaLimit-quotaUsed, 0)` only when the host is effectively `online` and not draining; otherwise `0` |
+
+Effective host status precedence is `dead` over `partitioned` over `draining` over `online`. A draining, partitioned, or dead host therefore reports `quotaIdle: 0` even when `quotaUsed` is below `quotaLimit`; an over-quota online host also reports `0`. Capacity is live and global rather than filtered by project, task, state, or time.
+
+### 11.4 Untrusted Text Warning
+
+> **Warning — untrusted text:** `seatId` and all host-supplied strings — `hostId`, host `label`, `role`, `driverId`, and `model` — are untrusted text for clients. They may contain terminal escapes, newlines, NUL or other control characters, bidirectional controls, HTML, markup, or misleading lookalike text. JSON string encoding does not make a value safe in a terminal, shell, HTML, Markdown, or UI rendering context.
+>
+> CLI consumers MUST sanitize or escape control characters before printing these values. Web and other UI clients MUST escape them and render them as plain text — never execute them, interpolate them into shells, or interpret them as HTML, Markdown, or another markup language. Treating them as trusted identifiers, commands, or markup is a client-side injection vulnerability.
+
+The implemented `wolong seats` text renderer follows this rule by escaping non-printing and control runes in server-supplied strings. `--json` prints the raw API JSON for machine consumption; any client rendering or reprinting values from it remains responsible for context-appropriate escaping.
+
+### 11.5 CLI Contract
+
+The implemented command is:
+
+```text
+wolong seats [--project ID] [--host ID] [--task ID] [--state active|released|all] [--since UNIX_MS] [--limit N] [--cursor C] [--json]
+```
+
+The command uses an Operator API token, accepts no positional arguments, and forwards its filters to `GET /v1/seats`. `--state` must be `active`, `released`, or `all` (the default is `all`); `--since` must be a non-negative Unix millisecond value (`0` means no bound); `--limit` may be `1..500`, while `0` or omission means the server default `100` and is not sent as `limit=0`; `--cursor` continues after a prior `nextCursor`. The CLI validates these flags before calling the API.
+
+Without `--json`, the command prints a `HOSTS` section followed by a `SEATS` section, newest first. A read-only seat's state is rendered with a ` ro` suffix. Token and cost rendering preserves the contract's unknown/zero distinctions: no usage report prints `-`; unavailable usage prints `n/a` tokens and `unknown` cost; reported but unpriced usage prints `unknown` cost; a reported zero price prints `$0.0000`. When `nextCursor` is present, the text output ends with a `more: --cursor ...` continuation line. With `--json`, it prints the raw `SeatsResponse` JSON as received, adding a trailing newline when the response lacks one.
