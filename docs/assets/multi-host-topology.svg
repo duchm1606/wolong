@@ -1,0 +1,276 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="808" viewBox="0 0 1280 808" role="img" aria-labelledby="title desc">
+  <title id="title">Wolong Multi-Host 4-Tier Hub-and-Spoke Architecture</title>
+  <desc id="desc">4-tier hub-and-spoke outbound-only multi-host architecture showing External Ecosystem, Edge and Connector Plane, Single Headless Wolong Core with SQLite WAL, outbound TLS WebSocket wake-up and fenced REST channel, and Execution Host Fleet with mandatory two-UID isolation.</desc>
+  <defs>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1.1" fill="#e6e7ee"/>
+    </pattern>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <filter id="shadow-strong" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#b45309" flood-opacity="0.11"/>
+    </filter>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#64748b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#0284c7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1.5 1.5L8 5L1.5 8.5" fill="none" stroke="#d97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <clipPath id="frame">
+      <rect width="1280" height="808" rx="20"/>
+    </clipPath>
+  </defs>
+
+  <!-- Canvas -->
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="808" fill="#fafafb"/>
+    <rect width="1280" height="808" fill="url(#dots)"/>
+  </g>
+  <rect x="0.5" y="0.5" width="1279" height="807" rx="19.5" fill="none" stroke="#e5e7eb"/>
+
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+    <!-- Header -->
+    <text x="40" y="42" fill="#0f172a" font-size="18.5" font-weight="700">Wolong — Multi-Host 4-Tier Hub-and-Spoke Topology (v1.1)</text>
+    <rect x="854" y="22" width="386" height="28" rx="14" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.45"/>
+    <circle cx="870" cy="36" r="4" fill="#059669"/>
+    <text x="882" y="40.5" fill="#065f46" font-size="12" font-weight="600">Outbound-Only Control · Two-UID Wall · Single SQLite Truth</text>
+
+    <!-- ================================================================ -->
+    <!-- TIER 1: EXTERNAL ECOSYSTEM                                       -->
+    <!-- ================================================================ -->
+    <text x="40" y="75" fill="#64748b" font-size="11" font-weight="700" letter-spacing="0.06em">TIER 1 · EXTERNAL ECOSYSTEM</text>
+
+    <g filter="url(#shadow)">
+      <rect x="40" y="84" width="224" height="52" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="52" y="96" width="28" height="28" rx="8" fill="#0284c7" fill-opacity="0.10"/>
+      <rect x="60" y="103" width="12" height="14" rx="2" fill="none" stroke="#0284c7" stroke-width="1.6"/>
+      <path d="M63 107h6M63 111h6" stroke="#0284c7" stroke-width="1.4" stroke-linecap="round"/>
+      <text x="90" y="107" fill="#0f172a" font-size="13.5" font-weight="600">Issue Trackers</text>
+      <text x="90" y="123" fill="#64748b" font-size="11">Jira · Linear · GitHub Issues</text>
+    </g>
+
+    <g filter="url(#shadow)">
+      <rect x="284" y="84" width="224" height="52" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="296" y="96" width="28" height="28" rx="8" fill="#0284c7" fill-opacity="0.10"/>
+      <circle cx="310" cy="110" r="6.5" fill="none" stroke="#0284c7" stroke-width="1.6"/>
+      <path d="M307.5 110l1.8 1.8 3.5-3.8" fill="none" stroke="#0284c7" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="334" y="107" fill="#0f172a" font-size="13.5" font-weight="600">VCS / CI Checks</text>
+      <text x="334" y="123" fill="#64748b" font-size="11">PRs · Checks · Deploy Status</text>
+    </g>
+
+    <g filter="url(#shadow)">
+      <rect x="528" y="84" width="224" height="52" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="540" y="96" width="28" height="28" rx="8" fill="#0284c7" fill-opacity="0.10"/>
+      <path d="M547 105h14a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-7l-4 3v-3h-3a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z" fill="none" stroke="#0284c7" stroke-width="1.5" stroke-linejoin="round"/>
+      <text x="578" y="107" fill="#0f172a" font-size="13.5" font-weight="600">Chat Channels</text>
+      <text x="578" y="123" fill="#64748b" font-size="11">Slack · Telegram · Decision Replies</text>
+    </g>
+
+    <g filter="url(#shadow)">
+      <rect x="772" y="84" width="224" height="52" rx="12" fill="#ffffff" stroke="#0284c7" stroke-opacity="0.4"/>
+      <rect x="784" y="96" width="28" height="28" rx="8" fill="#0284c7" fill-opacity="0.10"/>
+      <rect x="790" y="103" width="16" height="14" rx="2.5" fill="none" stroke="#0284c7" stroke-width="1.5"/>
+      <path d="M790 108h16M796 108v9" stroke="#0284c7" stroke-width="1.3"/>
+      <text x="822" y="107" fill="#0f172a" font-size="13.5" font-weight="600">&lt;org-portal&gt;</text>
+      <text x="822" y="123" fill="#0284c7" font-size="11" font-weight="500">Web UI · IdP AuthN · ViewDoc v1</text>
+    </g>
+
+    <g filter="url(#shadow)">
+      <rect x="1016" y="84" width="224" height="52" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="1028" y="96" width="28" height="28" rx="8" fill="#0f172a" fill-opacity="0.07"/>
+      <path d="M1036 106l4 4-4 4M1043 114h6" fill="none" stroke="#0f172a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="1066" y="107" fill="#0f172a" font-size="13.5" font-weight="600">Break-Glass CLI/TUI</text>
+      <text x="1066" y="123" fill="#64748b" font-size="11">wolong top · doctor · decide · stop</text>
+    </g>
+
+    <!-- Arrows Tier 1 -> Tier 2 / Core -->
+    <path d="M152 136v18q0 6 6 6h238v16" fill="none" stroke="#64748b" stroke-width="1.5"/>
+    <path d="M396 136v40" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow-slate)"/>
+    <path d="M640 136v18q0 6-6 6H396" fill="none" stroke="#64748b" stroke-width="1.5"/>
+    <path d="M884 136v40" fill="none" stroke="#0284c7" stroke-width="1.6" marker-end="url(#arrow-cyan)"/>
+    <!-- Break-glass CLI straight down right side to Core -->
+    <path d="M1128 136v266q0 8-8 8h-164" fill="none" stroke="#475569" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arrow-slate)"/>
+    <rect x="1032" y="218" width="184" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="1124" y="233" text-anchor="middle" fill="#334155" font-size="10.5" font-weight="600">Direct Human Operator TLS</text>
+
+    <!-- ================================================================ -->
+    <!-- TIER 2: EDGE & CONNECTOR PLANE                                   -->
+    <!-- ================================================================ -->
+    <g filter="url(#shadow)">
+      <rect x="40" y="178" width="966" height="114" rx="16" fill="#ffffff" stroke="#0284c7" stroke-opacity="0.45" stroke-width="1.5"/>
+      <rect x="40" y="178" width="966" height="32" rx="16" fill="#f0f9ff"/>
+      <rect x="40" y="198" width="966" height="12" fill="#f0f9ff"/>
+      <line x1="40" y1="210" x2="1006" y2="210" stroke="#bae6fd" stroke-width="1"/>
+      <text x="58" y="199" fill="#0369a1" font-size="12" font-weight="700" letter-spacing="0.04em">TIER 2 · EDGE &amp; CONNECTOR PLANE (STRICTLY OUTSIDE WOLONG CORE BINARY)</text>
+
+      <!-- 4 internal cards inside Tier 2 -->
+      <rect x="56" y="220" width="226" height="60" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="68" y="239" fill="#0f172a" font-size="12.5" font-weight="700">Connector Worker Pool</text>
+      <text x="68" y="255" fill="#475569" font-size="10.8">wolong worker · per-connection</text>
+      <text x="68" y="270" fill="#475569" font-size="10.8">isolated tokens · queues · RL/CB</text>
+
+      <rect x="294" y="220" width="226" height="60" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="306" y="239" fill="#0f172a" font-size="12.5" font-weight="700">Portal Compat Shim</text>
+      <text x="306" y="255" fill="#475569" font-size="10.8">Write-through Config API +</text>
+      <text x="306" y="270" fill="#475569" font-size="10.8">ViewDoc v1 adapter (transitional)</text>
+
+      <rect x="532" y="220" width="226" height="60" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="544" y="239" fill="#0f172a" font-size="12.5" font-weight="700">Edge Infra (Optional)</text>
+      <text x="544" y="255" fill="#475569" font-size="10.8">• Provider Subscription Broker</text>
+      <text x="544" y="270" fill="#475569" font-size="10.8">• Dedicated WIP Bare Mirror</text>
+
+      <rect x="770" y="220" width="220" height="60" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="782" y="239" fill="#0f172a" font-size="12.5" font-weight="700">Operator MCP Seam</text>
+      <text x="782" y="255" fill="#475569" font-size="10.8">Main Bot (service principal)</text>
+      <text x="782" y="270" fill="#475569" font-size="10.8">Read-only + scoped Tighten</text>
+    </g>
+
+    <!-- Arrows Tier 2 <-> Tier 3 -->
+    <path d="M350 294v38" fill="none" stroke="#0284c7" stroke-width="1.8" marker-start="url(#arrow-cyan)" marker-end="url(#arrow-cyan)"/>
+    <rect x="190" y="302" width="320" height="22" rx="11" fill="#ffffff" stroke="#0284c7" stroke-opacity="0.35"/>
+    <text x="350" y="317" text-anchor="middle" fill="#0369a1" font-size="10.8" font-weight="600">Connector API (/v1/ingress/*, /v1/outbound/*)</text>
+
+    <path d="M740 294v38" fill="none" stroke="#d97706" stroke-width="1.8" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)"/>
+    <rect x="576" y="302" width="328" height="22" rx="11" fill="#ffffff" stroke="#d97706" stroke-opacity="0.4"/>
+    <text x="740" y="317" text-anchor="middle" fill="#92400e" font-size="10.8" font-weight="600">Operator API &amp; ViewDoc v1 (/v1/view, /v1/config)</text>
+
+    <!-- ================================================================ -->
+    <!-- TIER 3: SINGLE HEADLESS WOLONG CORE                              -->
+    <!-- ================================================================ -->
+    <g filter="url(#shadow-strong)">
+      <rect x="160" y="336" width="792" height="148" rx="16" fill="#ffffff" stroke="#d97706" stroke-width="2"/>
+      <rect x="160" y="336" width="792" height="36" rx="16" fill="#fffbeb"/>
+      <rect x="160" y="360" width="792" height="12" fill="#fffbeb"/>
+      <line x1="160" y1="372" x2="952" y2="372" stroke="#fde68a" stroke-width="1"/>
+      <text x="180" y="359" fill="#78350f" font-size="14" font-weight="700">TIER 3 · SINGLE HEADLESS WOLONG CORE (&lt;control-plane-host&gt;)</text>
+      <rect x="748" y="343" width="188" height="22" rx="11" fill="#fef3c7" stroke="#f59e0b" stroke-opacity="0.5"/>
+      <text x="842" y="358" text-anchor="middle" fill="#92400e" font-size="10.8" font-weight="600">Pure Go · Zero Vendor Logic</text>
+
+      <!-- Deterministic Control Plane chips -->
+      <rect x="178" y="382" width="180" height="34" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="268" y="403" text-anchor="middle" fill="#0f172a" font-size="11.5" font-weight="600">Ingress &amp; Start Gate</text>
+
+      <rect x="370" y="382" width="180" height="34" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="460" y="403" text-anchor="middle" fill="#0f172a" font-size="11.5" font-weight="600">Multi-Host Scheduler</text>
+
+      <rect x="562" y="382" width="180" height="34" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="652" y="403" text-anchor="middle" fill="#0f172a" font-size="11.5" font-weight="600">Lease &amp; Gen Fences</text>
+
+      <rect x="754" y="382" width="180" height="34" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="844" y="403" text-anchor="middle" fill="#0f172a" font-size="11.5" font-weight="600">WS Hub (Ephemeral)</text>
+
+      <!-- Canonical SQLite Ledger bar -->
+      <rect x="178" y="426" width="756" height="44" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-opacity="0.55" stroke-width="1.3"/>
+      <text x="196" y="445" fill="#78350f" font-size="12.5" font-weight="700">Canonical SQLite Ledger (WAL Mode + Continuous Backup)</text>
+      <text x="196" y="461" fill="#92400e" font-size="10.2">tasks · projects · host_project_sources · host_task_residencies · task_seats · seat_inbox · task_queries · task_checkpoints · delivery_intents</text>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- OUTBOUND-ONLY TRANSPORT BAND (Tier 4 -> Tier 3)                  -->
+    <!-- ================================================================ -->
+    <!-- Clean collector bus rising from 3 hosts UP through the transport pill into Core -->
+    <path d="M364 590v-22q0-6 6-6h270v-74" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+    <path d="M640 590v-28" fill="none" stroke="#059669" stroke-width="2"/>
+    <path d="M1054 590v-22q0-6-6-6H640" fill="none" stroke="#059669" stroke-width="2"/>
+
+    <rect x="160" y="504" width="960" height="44" rx="12" fill="#ffffff" stroke="#10b981" stroke-opacity="0.6" stroke-width="1.4"/>
+    <text x="640" y="522" text-anchor="middle" fill="#065f46" font-size="11.8" font-weight="700">Outbound-Only Control Plane (Zero Inbound Worker Ports · Zero Host-to-Host Overflow Chains)</text>
+    <text x="640" y="539" text-anchor="middle" fill="#047857" font-size="10.6">TLS WS (/v1/hosts/{hostId}/ws): work_available, cancel/tighten, 4 fixed RPCs, seat_stream  |  Idempotent Fenced REST: claims, facts, verdicts, receipts</text>
+
+    <!-- ================================================================ -->
+    <!-- TIER 4: EXECUTION HOST FLEET (Mandatory Two-UID Split)           -->
+    <!-- ================================================================ -->
+    <text x="40" y="582" fill="#64748b" font-size="11" font-weight="700" letter-spacing="0.06em">TIER 4 · EXECUTION HOST FLEET (TWO-UID WALL)</text>
+
+    <!-- HOST 1: host-primary -->
+    <g filter="url(#shadow)">
+      <rect x="40" y="592" width="372" height="196" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+      <rect x="40" y="592" width="372" height="32" rx="14" fill="#f8fafc"/>
+      <rect x="40" y="612" width="372" height="12" fill="#f8fafc"/>
+      <line x1="40" y1="624" x2="412" y2="624" stroke="#e2e8f0" stroke-width="1"/>
+      <circle cx="58" cy="608" r="4.5" fill="#10b981"/>
+      <text x="70" y="612" fill="#0f172a" font-size="13" font-weight="700">host-primary</text>
+      <text x="398" y="612" text-anchor="end" fill="#64748b" font-size="10.8" font-weight="600">proj-alpha · proj-beta</text>
+
+      <!-- UID A -->
+      <rect x="52" y="632" width="348" height="62" rx="9" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.45"/>
+      <text x="64" y="650" fill="#065f46" font-size="11.5" font-weight="700">UID A · wolong-runner (Trusted Supervisor)</text>
+      <text x="64" y="666" fill="#047857" font-size="10.5">• host-token (0600) · WS/REST · /etc/wolong/profiles.json</text>
+      <text x="64" y="682" fill="#047857" font-size="10.5">• WIP mirror push/fetch · cgroup v2 KillTree · broker auth</text>
+
+      <!-- OS Security Wall -->
+      <line x1="52" y1="703" x2="400" y2="703" stroke="#e11d48" stroke-width="1.5" stroke-dasharray="5 3"/>
+      <rect x="136" y="694" width="180" height="18" rx="9" fill="#fff1f2" stroke="#fda4af"/>
+      <text x="226" y="706.5" text-anchor="middle" fill="#9f1239" font-size="9.8" font-weight="700">OS TWO-UID / SANDBOX WALL</text>
+
+      <!-- UID B -->
+      <rect x="52" y="714" width="348" height="62" rx="9" fill="#fff1f2" stroke="#fda4af" stroke-opacity="0.7"/>
+      <text x="64" y="732" fill="#9f1239" font-size="11.5" font-weight="700">UID B · wolong-seat (Untrusted Workload)</text>
+      <text x="64" y="748" fill="#881337" font-size="10.5">• Harnesses: claude-code, codex · VerifyCmd · repo code</text>
+      <text x="64" y="764" fill="#881337" font-size="10.5">• /tmp/wl/&lt;hash&gt; · pushurl=disabled · 0 read on UID A</text>
+    </g>
+
+    <!-- HOST 2: host-worker-1 -->
+    <g filter="url(#shadow)">
+      <rect x="454" y="592" width="372" height="196" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+      <rect x="454" y="592" width="372" height="32" rx="14" fill="#f8fafc"/>
+      <rect x="454" y="612" width="372" height="12" fill="#f8fafc"/>
+      <line x1="454" y1="624" x2="826" y2="624" stroke="#e2e8f0" stroke-width="1"/>
+      <circle cx="472" cy="608" r="4.5" fill="#10b981"/>
+      <text x="484" y="612" fill="#0f172a" font-size="13" font-weight="700">host-worker-1</text>
+      <text x="812" y="612" text-anchor="end" fill="#64748b" font-size="10.8" font-weight="600">proj-alpha · [linux, high-mem]</text>
+
+      <!-- UID A -->
+      <rect x="466" y="632" width="348" height="62" rx="9" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.45"/>
+      <text x="478" y="650" fill="#065f46" font-size="11.5" font-weight="700">UID A · wolong-runner (Trusted Supervisor)</text>
+      <text x="478" y="666" fill="#047857" font-size="10.5">• host-token (0600) · WS/REST · /etc/wolong/profiles.json</text>
+      <text x="478" y="682" fill="#047857" font-size="10.5">• WIP mirror push/fetch · cgroup v2 KillTree · broker auth</text>
+
+      <!-- OS Security Wall -->
+      <line x1="466" y1="703" x2="814" y2="703" stroke="#e11d48" stroke-width="1.5" stroke-dasharray="5 3"/>
+      <rect x="550" y="694" width="180" height="18" rx="9" fill="#fff1f2" stroke="#fda4af"/>
+      <text x="640" y="706.5" text-anchor="middle" fill="#9f1239" font-size="9.8" font-weight="700">OS TWO-UID / SANDBOX WALL</text>
+
+      <!-- UID B -->
+      <rect x="466" y="714" width="348" height="62" rx="9" fill="#fff1f2" stroke="#fda4af" stroke-opacity="0.7"/>
+      <text x="478" y="732" fill="#9f1239" font-size="11.5" font-weight="700">UID B · wolong-seat (Untrusted Workload)</text>
+      <text x="478" y="748" fill="#881337" font-size="10.5">• Harnesses: codex, devin · VerifyCmd · _snapshots</text>
+      <text x="478" y="764" fill="#881337" font-size="10.5">• /tmp/wl/&lt;hash&gt; · pushurl=disabled · 0 read on UID A</text>
+    </g>
+
+    <!-- HOST 3: host-worker-2 -->
+    <g filter="url(#shadow)">
+      <rect x="868" y="592" width="372" height="196" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+      <rect x="868" y="592" width="372" height="32" rx="14" fill="#f8fafc"/>
+      <rect x="868" y="612" width="372" height="12" fill="#f8fafc"/>
+      <line x1="868" y1="624" x2="1240" y2="624" stroke="#e2e8f0" stroke-width="1"/>
+      <circle cx="886" cy="608" r="4.5" fill="#10b981"/>
+      <text x="898" y="612" fill="#0f172a" font-size="13" font-weight="700">host-worker-2</text>
+      <text x="1226" y="612" text-anchor="end" fill="#64748b" font-size="10.8" font-weight="600">proj-alpha · proj-beta</text>
+
+      <!-- UID A -->
+      <rect x="880" y="632" width="348" height="62" rx="9" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.45"/>
+      <text x="892" y="650" fill="#065f46" font-size="11.5" font-weight="700">UID A · wolong-runner (Trusted Supervisor)</text>
+      <text x="892" y="666" fill="#047857" font-size="10.5">• host-token (0600) · WS/REST · /etc/wolong/profiles.json</text>
+      <text x="892" y="682" fill="#047857" font-size="10.5">• WIP mirror push/fetch · cgroup v2 / sweep · broker auth</text>
+
+      <!-- OS Security Wall -->
+      <line x1="880" y1="703" x2="1228" y2="703" stroke="#e11d48" stroke-width="1.5" stroke-dasharray="5 3"/>
+      <rect x="964" y="694" width="180" height="18" rx="9" fill="#fff1f2" stroke="#fda4af"/>
+      <text x="1054" y="706.5" text-anchor="middle" fill="#9f1239" font-size="9.8" font-weight="700">OS TWO-UID / SANDBOX WALL</text>
+
+      <!-- UID B -->
+      <rect x="880" y="714" width="348" height="62" rx="9" fill="#fff1f2" stroke="#fda4af" stroke-opacity="0.7"/>
+      <text x="892" y="732" fill="#9f1239" font-size="11.5" font-weight="700">UID B · wolong-seat (Untrusted Workload)</text>
+      <text x="892" y="748" fill="#881337" font-size="10.5">• Harnesses: claude-code, pi · VerifyCmd · _snapshots</text>
+      <text x="892" y="764" fill="#881337" font-size="10.5">• /tmp/wl/&lt;hash&gt; · pushurl=disabled · 0 read on UID A</text>
+    </g>
+  </g>
+</svg>
