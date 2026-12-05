@@ -2,7 +2,6 @@
 
 > **Purpose:** Illustrates how an organization (**Trustsoft**) adopts the neutral **Wolong OSS Core** to replace its legacy single-bridge dispatcher **without modifying Wolong Core**.
 > **OSS Hygiene Note:** Internal hostnames, private repository slugs, and secret paths are redacted into placeholders (`<org-portal-host>`, `proj-alpha`, `proj-beta`) to keep public OSS git history clean.
-> **Bilingual mirror:** [`docs/vi/trustsoft-adoption.md`](../vi/trustsoft-adoption.md)
 
 ---
 
